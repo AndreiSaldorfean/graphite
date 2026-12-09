@@ -1,0 +1,10 @@
+[package]
+name = "graphite"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = "0.38.0"
+git2 = { version = "0.21", default-features = false }
+tree-diff = { version = "0.1.0", path = "deps/tree-diff" }
