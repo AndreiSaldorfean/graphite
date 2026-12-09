@@ -24,7 +24,7 @@ apart from real changes.
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
 again. The only things it writes are what reviewing local changes needs:
-staging, unstaging, discarding and editing.
+staging, unstaging, discarding, editing and amending.
 
 ---
 
@@ -41,7 +41,15 @@ staging, unstaging, discarding and editing.
 - Vim's diff commands: `dp` stages the change under the cursor, `do`
   discards it (or unstages it, in the staged view)
 
-Planned: a merge resolver, visual mode, search, and a few lazygit favourites.
+- **Graph**: a branch picker to follow one branch, tag or commit; amend the
+  staged changes into any commit (Shift+A), like lazygit
+- Select several files, stage or **discard** them together (with a
+  confirmation)
+- A VS Code-like look: dark and light themes, list or tree views with file
+  type icons, panes you can move, split and close, and a settings pane
+
+Planned: a merge resolver, search, and more lazygit favourites. See the
+[changelog](CHANGELOG.md) for what's in each release.
 
 ---
 
@@ -54,6 +62,23 @@ Planned: a merge resolver, visual mode, search, and a few lazygit favourites.
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Anywhere | `F5` reload |
+
+---
+
+## 📦 Install
+
+Download `graphite-<version>-x86_64-linux.tar.gz` from the
+[releases](https://github.com/AndreiSaldorfean/graphite/releases), then:
+
+```sh
+tar xzf graphite-*-x86_64-linux.tar.gz
+cd graphite-*-x86_64-linux
+./install.sh                # into ~/.local (or: sudo PREFIX=/usr/local ./install.sh)
+graphite /path/to/a/repo
+```
+
+It needs `git` on your PATH (for amending). `./install.sh --uninstall` removes
+it.
 
 ---
 

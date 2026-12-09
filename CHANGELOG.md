@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to graphite are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-10
+
+The first release.
+
+### Graph
+- Commit graph of all branches, with branch, remote and tag badges.
+- Branch picker: show the history of one branch, tag or commit (any revision
+  git understands, like `HEAD~3`), or all branches.
+- Right-click a commit: show its history, copy its hash, or amend the staged
+  changes into it.
+
+### Local changes
+- Staged and unstaged files in separate, colour-coded sections (green staged,
+  amber unstaged), also in the diff header, graph and status bar.
+- Stage and unstage whole files, a selection of files, or single changes
+  (`dp` / `do` in the diff view).
+- Select several files with Ctrl+click, Shift+click, Shift+arrows or Ctrl+A.
+- Discard changes in one or more files, after a confirmation: unstaged files
+  go back to their staged version, untracked files are deleted, staged files
+  go back to HEAD.
+- Amend the staged changes into any commit (Shift+A on the graph), like
+  lazygit: a fixup commit and an autosquash rebase. Unstaged changes are kept,
+  and if the rebase would conflict nothing changes.
+- A separate Commit pane for the commit or stash picked in the graph, so local
+  changes stay visible.
+
+### Diff view
+- Side-by-side diffs from tree-diff: moves across and within files, token-level
+  highlights, whitespace-only and re-flowed lines marked as such.
+- Edit the working-tree side in place; the diff re-aligns as you type.
+- Vim keys: motions, counts, operators, text objects, insert, visual and
+  visual-line mode, undo / redo, `:w`. Or a plain editing mode with the usual
+  keys and the system clipboard.
+
+### Interface
+- A VS Code-like look, Dark Modern and Light Modern themes (or follow the
+  system).
+- Files as a list or as a folder tree, with VS Code's file type icons (Seti).
+- Panes can be moved, split, stacked and closed; the layout is remembered and
+  closed panes reopen where they belong.
+- Settings pane: theme, UI and editor fonts and sizes, Vim on or off, file
+  view.
+- App icon and desktop entry for Linux launchers.
+
+[0.1.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.1.0
