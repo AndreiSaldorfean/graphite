@@ -74,3 +74,11 @@ To install it with its icon and launcher entry (Linux):
 cargo install --path .          # puts `graphite` on your PATH
 ./scripts/install-desktop.sh    # desktop entry + icons under ~/.local/share
 ```
+
+---
+
+## 📄 License
+
+MIT, see [LICENSE](LICENSE). File type icons are VS Code's
+[Seti](https://github.com/jesseweed/seti-ui) icon theme (MIT, see
+[assets/seti/LICENSE.txt](assets/seti/LICENSE.txt)).

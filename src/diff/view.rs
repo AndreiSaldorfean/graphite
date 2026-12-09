@@ -26,12 +26,11 @@ use tree_diff::view::FileView;
 use super::analysis::Views;
 use super::rows::{self, Kind, Row};
 use crate::buffer::{Buffer, Change};
-use crate::vim::{Action, Cursor, Key, Mode, Vim};
+use crate::vim::{Action, Cursor, Key, Mode, Selection, Vim};
 
 const OLD: usize = 0;
 const NEW: usize = 1;
 const TAB: usize = 4;
-const FONT_SIZE: f32 = 13.0;
 const GAP: f32 = 26.0;
 const RULER: f32 = 14.0;
 const SCROLLOFF: f32 = 3.0;
@@ -98,6 +97,26 @@ pub struct DiffView {
     /// buffer version last sent for analysis
     pub requested_version: Option<u64>,
     hovered_button: Option<(usize, usize)>,
+    /// editor font size (the font itself is egui's monospace family)
+    pub font_size: f32,
+    /// text for the system clipboard
+    clipboard: Option<String>,
+    dragging: bool,
+}
+
+/// What the window's status bar shows for the diff view.
+pub struct Status {
+    /// NORMAL / INSERT / VISUAL... (empty without Vim)
+    pub mode: &'static str,
+    /// the Ex command being typed
+    pub command: Option<String>,
+    pub message: Option<String>,
+    pub pending: String,
+    /// "Ln 6, Col 1"
+    pub position: String,
+    /// "Change 1 of 3"
+    pub change: String,
+    pub hints: &'static str,
 }
 
 struct Mark {
@@ -165,6 +184,9 @@ impl DiffView {
             edited_at: None,
             requested_version: None,
             hovered_button: None,
+            font_size: 13.0,
+            clipboard: None,
+            dragging: false,
         };
         v.adopt(views, idx, true);
         if v.buf[NEW].lines.is_empty() {
@@ -294,6 +316,51 @@ impl DiffView {
 
     // ------------------------------------------------------------ app interface
 
+    /// Vim keys, or ordinary editing.
+    pub fn set_vim(&mut self, on: bool) {
+        if self.vim.plain == on {
+            let side = self.side;
+            self.vim.leave(&mut self.buf[side], &mut self.cur[side]);
+            self.vim.set_plain(!on);
+        }
+    }
+
+    /// The tab title: file name and what is compared.
+    pub fn title(&self) -> String {
+        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
+        let what = match self.kind {
+            DiffKind::Unstaged => "Unstaged",
+            DiffKind::Staged => "Staged",
+            DiffKind::Commit => self.views.new_label.as_str(),
+        };
+        format!("{name} · {what}{}", if self.dirty() { " ●" } else { "" })
+    }
+
+    pub fn status(&self) -> Status {
+        let c = self.cur[self.side];
+        let row = self.cursor_row();
+        let at = self.starts.iter().filter(|&&s| s <= row).count();
+        let hints = match (self.kind, self.vim.plain) {
+            (DiffKind::Unstaged, false) => "dp stage · do discard · :w",
+            (DiffKind::Staged, false) => "do unstage",
+            (DiffKind::Commit, false) => "]c [c · Tab",
+            (DiffKind::Commit, true) => "F7 next change",
+            (_, true) => "F7 next change · Ctrl+S save",
+        };
+        Status {
+            mode: self.vim.mode_name(),
+            command: match &self.vim.mode {
+                Mode::Command(s) => Some(format!(":{s}")),
+                _ => None,
+            },
+            message: self.message.clone(),
+            pending: self.vim.pending_text(),
+            position: format!("{} Ln {}, Col {}", if self.side == OLD { "Left" } else { "Right" }, c.line + 1, c.col + 1),
+            change: if self.starts.is_empty() { "No changes".into() } else { format!("Change {at} of {}", self.starts.len()) },
+            hints,
+        }
+    }
+
     pub fn take_requests(&mut self) -> Vec<Request> {
         std::mem::take(&mut self.requests)
     }
@@ -362,25 +429,27 @@ impl DiffView {
         if resp.clicked() || resp.drag_started() {
             resp.request_focus();
         }
-        let focused = resp.has_focus();
+        // a dialog over the window (a modal layer) gets the keys, not us
+        let blocked = ui.memory(|m| m.top_modal_layer().is_some_and(|l| l != ui.layer_id()));
+        let focused = resp.has_focus() && !blocked;
         if focused {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
             });
         }
 
-        let font = FontId::monospace(FONT_SIZE);
+        let font = FontId::monospace(self.font_size);
         let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
-        let rh = (FONT_SIZE * 1.45).round();
+        let rh = (self.font_size * 1.45).round();
         let pal = Palette::new(ui.visuals().dark_mode);
-        let (head_h, status_h) = (24.0, 20.0);
+        let (head_h, status_h) = (22.0, 0.0);
         let body = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top() + head_h),
             Pos2::new(rect.right() - RULER, rect.bottom() - status_h),
         );
         let m = Metrics {
             pane_w: ((body.width() - GAP) / 2.0).max(50.0),
-            gutter: (self.digits() as f32 + 1.0) * cw + 22.0,
+            gutter: (self.digits() as f32 + 1.0) * cw + 24.0,
             font,
             cw,
             rh,
@@ -405,7 +474,19 @@ impl DiffView {
         self.draw_rows(&painter, &m, &pal, focused);
         self.draw_buttons(&painter, &m, &pal);
         self.draw_ruler(&painter, &m, rect, &pal);
-        self.draw_status(&painter, &m, rect, &pal, focused);
+        if let Some(text) = self.clipboard.take() {
+            ui.ctx().copy_text(text);
+        }
+        if self.dragging {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        } else if resp.hovered()
+            && let Some(p) = resp.hover_pos()
+            && p.y > m.body.top()
+            && p.x < m.body.right()
+            && self.hovered_button.is_none()
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
     }
 
     // ------------------------------------------------------------ input
@@ -426,15 +507,36 @@ impl DiffView {
             }
         }
 
+        let on_ruler = |p: Pos2| p.x >= m.body.right() && p.y >= m.body.top();
         if let Some(p) = resp.interact_pointer_pos()
             && resp.is_pointer_button_down_on()
+            && on_ruler(p)
+            && !self.dragging
         {
-            if p.x >= m.body.right() && p.y >= m.body.top() {
-                let frac = ((p.y - m.body.top()) / m.body.height()).clamp(0.0, 1.0);
-                self.top = frac * self.rows.len() as f32 * m.rh - m.body.height() / 2.0;
-                self.keep_cursor_on_screen(m);
-            } else if resp.clicked() || resp.drag_started() {
-                self.click(p, m);
+            let frac = ((p.y - m.body.top()) / m.body.height()).clamp(0.0, 1.0);
+            self.top = frac * self.rows.len() as f32 * m.rh - m.body.height() / 2.0;
+            self.keep_cursor_on_screen(m);
+        } else if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.click(p, m);
+        } else if resp.drag_started()
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            && !on_ruler(origin)
+            && self.button_at(origin, m).is_none()
+            && self.click(origin, m)
+        {
+            let c = self.cur[self.side];
+            self.vim.start_selection((c.line, c.col));
+            self.dragging = true;
+        }
+        if self.dragging {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.drag_to(p, m);
+            }
+            if !resp.dragged() {
+                self.dragging = false;
+                self.vim.drop_empty_selection(&self.cur[self.side]);
             }
         }
 
@@ -450,7 +552,26 @@ impl DiffView {
                     }
                     continue;
                 }
+                Event::Copy => Key::Ctrl('c'),
+                Event::Cut => Key::Ctrl('x'),
+                Event::Paste(text) => {
+                    self.edit(m, |vim, buf, cur| vim.paste(&text, buf, cur));
+                    continue;
+                }
                 Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    // VS Code's next / previous change
+                    egui::Key::F7 => {
+                        self.goto_change(!modifiers.shift, 1, m);
+                        continue;
+                    }
+                    egui::Key::ArrowLeft if modifiers.shift => Key::ShiftLeft,
+                    egui::Key::ArrowRight if modifiers.shift => Key::ShiftRight,
+                    egui::Key::ArrowUp if modifiers.shift => Key::ShiftUp,
+                    egui::Key::ArrowDown if modifiers.shift => Key::ShiftDown,
+                    egui::Key::Home if modifiers.shift => Key::ShiftHome,
+                    egui::Key::End if modifiers.shift => Key::ShiftEnd,
+                    egui::Key::ArrowLeft if modifiers.ctrl => Key::WordLeft,
+                    egui::Key::ArrowRight if modifiers.ctrl => Key::WordRight,
                     egui::Key::Escape => Key::Esc,
                     egui::Key::Enter => Key::Enter,
                     egui::Key::Backspace => Key::Backspace,
@@ -467,6 +588,7 @@ impl DiffView {
                     // Ctrl-[ is Esc in Vim
                     egui::Key::OpenBracket if modifiers.ctrl => Key::Esc,
                     k if modifiers.ctrl => match k.name().chars().next() {
+                        Some(c) if k.name().len() == 1 && modifiers.shift => Key::Ctrl(c.to_ascii_uppercase()),
                         Some(c) if k.name().len() == 1 => Key::Ctrl(c.to_ascii_lowercase()),
                         _ => continue,
                     },
@@ -479,11 +601,21 @@ impl DiffView {
     }
 
     fn key(&mut self, key: Key, m: &Metrics) {
+        let page = m.page_rows();
+        self.edit(m, |vim, buf, cur| vim.feed(key, buf, cur, page));
+    }
+
+    /// Runs a Vim command on the focused pane, then follows up on its edits
+    /// and action.
+    fn edit(&mut self, m: &Metrics, f: impl FnOnce(&mut Vim, &mut Buffer, &mut Cursor) -> Option<Action>) {
         let before = self.cursor_row();
         let side = self.side;
         let mut cur = self.cur[side];
-        let action = self.vim.feed(key, &mut self.buf[side], &mut cur, m.page_rows());
+        let action = f(&mut self.vim, &mut self.buf[side], &mut cur);
         self.cur[side] = cur;
+        if let Some(text) = self.vim.take_yank() {
+            self.clipboard = Some(text);
+        }
         let changes = self.buf[side].take_changes();
         if !changes.is_empty() {
             self.message = None;
@@ -506,19 +638,8 @@ impl DiffView {
                     self.follow_cursor = false;
                 }
             }
-            Some(Action::NextChange(n)) => {
-                let row = self.cursor_row();
-                if let Some(&target) = self.starts.iter().filter(|&&s| s > row).nth(n - 1).or(self.starts.last()) {
-                    self.jump_to_change(target, m);
-                }
-            }
-            Some(Action::PrevChange(n)) => {
-                let row = self.cursor_row();
-                let before: Vec<usize> = self.starts.iter().copied().filter(|&s| s < row).collect();
-                if let Some(&target) = before.iter().rev().nth(n - 1).or(before.first()) {
-                    self.jump_to_change(target, m);
-                }
-            }
+            Some(Action::NextChange(n)) => self.goto_change(true, n, m),
+            Some(Action::PrevChange(n)) => self.goto_change(false, n, m),
             Some(Action::OtherPane) => self.other_pane(),
             Some(Action::CursorTop) => {
                 self.top = (self.cursor_row() as f32 - SCROLLOFF) * m.rh;
@@ -553,13 +674,26 @@ impl DiffView {
         }
     }
 
+    fn goto_change(&mut self, next: bool, n: usize, m: &Metrics) {
+        let row = self.cursor_row();
+        let target = if next {
+            self.starts.iter().filter(|&&s| s > row).nth(n - 1).or(self.starts.last()).copied()
+        } else {
+            let before: Vec<usize> = self.starts.iter().copied().filter(|&s| s < row).collect();
+            before.iter().rev().nth(n - 1).or(before.first()).copied()
+        };
+        if let Some(target) = target {
+            self.jump_to_change(target, m);
+        }
+    }
+
     fn other_pane(&mut self) {
         let other = 1 - self.side;
         if self.buf[other].lines.is_empty() {
             return;
         }
-        if self.vim.is_insert() {
-            self.vim.feed(Key::Esc, &mut self.buf[self.side], &mut self.cur[self.side], 1);
+        if !self.vim.plain || self.vim.selection(&self.buf[self.side], &self.cur[self.side]).is_some() {
+            self.vim.leave(&mut self.buf[self.side], &mut self.cur[self.side]);
         }
         let c = self.cur[self.side];
         let dcol = self.buf[self.side].lines.get(c.line).map_or(0, |l| display_col(l, c.col));
@@ -643,31 +777,64 @@ impl DiffView {
         }
     }
 
-    fn click(&mut self, p: Pos2, m: &Metrics) {
+    /// Clicks a gap button, or puts the cursor where clicked. Returns
+    /// whether the cursor was placed.
+    fn click(&mut self, p: Pos2, m: &Metrics) -> bool {
         if let Some((h, b)) = self.button_at(p, m) {
             let hunk = self.hunks[h].clone();
             // unstaged: [stage, discard]; staged: [unstage]
             let to_new = !(self.kind == DiffKind::Unstaged && b == 0);
             self.apply_hunk(&hunk, to_new);
-            return;
+            return false;
         }
         if p.y < m.body.top() || p.y > m.body.bottom() {
-            return;
+            return false;
         }
         let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
-        let row = ((p.y - m.body.top() + self.top) / m.rh).floor().max(0.0) as usize;
-        let Some(r) = self.rows.get(row) else { return };
-        let Some(line) = (if side == OLD { r.o } else { r.n }) else { return };
-        if line >= self.buf[side].lines.len() {
-            return;
+        let Some((line, col)) = self.point(side, p, m) else { return false };
+        let (old_side, mut c) = (self.side, self.cur[self.side]);
+        // a click ends a selection; insert mode only ends when leaving the pane
+        if self.vim.is_visual() || self.vim.plain || (side != old_side && self.vim.is_insert()) {
+            self.vim.leave(&mut self.buf[old_side], &mut c);
+            self.cur[old_side] = c;
         }
-        if side != self.side && self.vim.is_insert() {
-            self.vim.feed(Key::Esc, &mut self.buf[self.side], &mut self.cur[self.side], 1);
-        }
-        let dcol = ((p.x - m.text_x(side, &self.hscroll)) / m.cw).floor().max(0.0) as usize;
-        let col = char_at_display_col(&self.buf[side].lines[line], dcol);
         self.side = side;
         self.cur[side] = Cursor { line, col, want: col };
+        true
+    }
+
+    /// The text position under `p` in pane `side`.
+    fn point(&self, side: usize, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor().max(0.0) as usize;
+        let r = self.rows.get(row.min(self.rows.len().saturating_sub(1)))?;
+        let line = (if side == OLD { r.o } else { r.n })?;
+        let text = self.buf[side].lines.get(line)?;
+        let dcol = ((p.x - m.text_x(side, &self.hscroll)) / m.cw).round().max(0.0) as usize;
+        let col = char_at_display_col(text, dcol);
+        // plain editing can sit after the last character
+        let col = if self.vim.plain && dcol >= display_col(text, text.chars().count()) { text.chars().count() } else { col };
+        Some((line, col))
+    }
+
+    fn drag_to(&mut self, p: Pos2, m: &Metrics) {
+        // nearest line of this pane above / below a filler row
+        let side = self.side;
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor().max(0.0) as usize;
+        let row = row.min(self.rows.len().saturating_sub(1));
+        let line_of = |r: &Row| if side == OLD { r.o } else { r.n };
+        let line = self.rows[row..].iter().find_map(line_of).or_else(|| self.rows[..row].iter().rev().find_map(line_of));
+        let Some(line) = line.filter(|&l| l < self.buf[side].lines.len()) else { return };
+        let text = &self.buf[side].lines[line];
+        let dcol = ((p.x - m.text_x(side, &self.hscroll)) / m.cw).round().max(0.0) as usize;
+        let len = text.chars().count();
+        let col = if self.vim.plain && dcol >= display_col(text, len) { len } else { char_at_display_col(text, dcol) };
+        self.cur[side] = Cursor { line, col, want: col };
+        // scroll when dragging past the edges
+        if p.y < m.body.top() {
+            self.top -= m.rh;
+        } else if p.y > m.body.bottom() {
+            self.top += m.rh;
+        }
     }
 
     /// The buttons in the gap, per change: (stage, discard) or (unstage).
@@ -799,8 +966,25 @@ impl DiffView {
             new.push_str("  ● unsaved");
         }
         let texts = [caption(&view.old_path, &self.views.old_label, "(new file)"), new];
+        // which side of git this is: a coloured chip at the right
+        let chip = match self.kind {
+            DiffKind::Staged => Some(("STAGED  HEAD → index", pal.staged)),
+            DiffKind::Unstaged => Some(("UNSTAGED  index → working tree", pal.unstaged)),
+            DiffKind::Commit => None,
+        };
+        let mut chip_left = head.right();
+        if let Some((label, color)) = chip {
+            let g = painter.layout_no_wrap(label.to_string(), FontId::proportional(11.0), color);
+            let r = Rect::from_min_size(Pos2::new(head.right() - g.size().x - 22.0, head.center().y - 8.5), Vec2::new(g.size().x + 12.0, 17.0));
+            painter.rect_filled(r, 3.0, color.gamma_multiply(0.18));
+            painter.rect_stroke(r, 3.0, Stroke::new(1.0, color.gamma_multiply(0.7)), StrokeKind::Inside);
+            painter.galley(Pos2::new(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, color);
+            painter.rect_filled(Rect::from_min_size(Pos2::new(head.left(), head.bottom() - 2.0), Vec2::new(head.width(), 2.0)), 0.0, color.gamma_multiply(0.8));
+            chip_left = r.left() - 8.0;
+        }
         for (side, text) in texts.iter().enumerate() {
-            let p = painter.with_clip_rect(Rect::from_min_size(Pos2::new(m.pane_x(side), head.top()), Vec2::new(m.pane_w, head.height())));
+            let right = (m.pane_x(side) + m.pane_w).min(chip_left);
+            let p = painter.with_clip_rect(Rect::from_min_max(Pos2::new(m.pane_x(side), head.top()), Pos2::new(right, head.bottom())));
             p.text(Pos2::new(m.pane_x(side) + 10.0, head.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), pal.header_fg);
         }
         painter.line_segment([Pos2::new(head.left(), head.bottom()), Pos2::new(head.right(), head.bottom())], Stroke::new(1.0, pal.border));
@@ -821,6 +1005,7 @@ impl DiffView {
             let tx = m.text_x(side, &self.hscroll);
             let view_lines = if side == OLD { &view.old_lines } else { &view.new_lines };
             let buf = &self.buf[side];
+            let sel = if side == self.side { self.vim.selection(buf, &self.cur[side]) } else { None };
             let mut filler_from: Option<f32> = None;
 
             for i in first..end {
@@ -893,8 +1078,17 @@ impl DiffView {
                     pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
                 }
                 let is_cursor_line = side == self.side && line == self.cur[side].line;
-                if is_cursor_line && focused {
+                if is_cursor_line && focused && sel.is_none() {
                     pp.rect_filled(row_rect, 0.0, pal.cursor_line);
+                }
+                if let Some(sel) = sel
+                    && let Some((c0, c1)) = selected_cols(&sel, line, text)
+                {
+                    let x0 = tx + display_col(text, c0) as f32 * m.cw;
+                    let len = text.chars().count();
+                    let x1 = tx + display_col(text, c1.min(len)) as f32 * m.cw + if c1 > len { m.cw * 0.6 } else { 0.0 };
+                    let color = if focused { pal.selection } else { pal.selection.gamma_multiply(0.6) };
+                    tp.rect_filled(Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.rh)), 0.0, color);
                 }
                 gutter(&pp, m, row_rect, &(line + 1).to_string(), sign, if is_cursor_line { pal.fg } else { pal.line_no }, pal);
 
@@ -923,7 +1117,7 @@ impl DiffView {
                 if is_cursor_line {
                     let c = self.cur[side];
                     let x = tx + display_col(text, c.col) as f32 * m.cw;
-                    let insert = self.vim.is_insert() && focused;
+                    let insert = (self.vim.is_insert() || self.vim.plain) && focused;
                     let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(if insert { 2.0 } else { m.cw }, m.rh));
                     if focused {
                         tp.rect_filled(rect, 0.0, pal.cursor);
@@ -987,34 +1181,21 @@ impl DiffView {
         let vh = (m.body.height() / total * ruler.height()).clamp(4.0, ruler.height());
         painter.rect_filled(Rect::from_min_size(Pos2::new(ruler.left(), vy), Vec2::new(ruler.width(), vh)), 0.0, pal.ruler_view);
     }
+}
 
-    fn draw_status(&self, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette, focused: bool) {
-        let bar = Rect::from_min_max(Pos2::new(rect.left(), m.body.bottom()), rect.max);
-        painter.rect_filled(bar, 0.0, pal.header);
-        let font = FontId::monospace(12.0);
-        let c = self.cur[self.side];
-        let side = if self.side == OLD { "old" } else { "new" };
-        let left = match (&self.vim.mode, focused) {
-            (Mode::Command(s), _) => format!(":{s}"),
-            (_, false) => format!(" click to focus   {side} {}:{}", c.line + 1, c.col + 1),
-            (Mode::Insert, true) => format!(" INSERT   {side} {}:{}", c.line + 1, c.col + 1),
-            (Mode::Normal, true) => format!(" NORMAL   {side} {}:{}", c.line + 1, c.col + 1),
-        };
-        let left = match &self.message {
-            Some(msg) => format!("{left}   — {msg}"),
-            None => left,
-        };
-        painter.text(Pos2::new(bar.left() + 4.0, bar.center().y), Align2::LEFT_CENTER, left, font.clone(), pal.header_fg);
-        let row = self.cursor_row();
-        let at = self.starts.iter().filter(|&&s| s <= row).count();
-        let keys = match self.kind {
-            DiffKind::Unstaged => "dp stage  do discard  :w",
-            DiffKind::Staged => "do unstage",
-            DiffKind::Commit => "]c [c  Tab",
-        };
-        let right = format!("{}   change {at}/{}   {keys} ", self.vim.pending_text(), self.starts.len());
-        painter.text(Pos2::new(bar.right() - 4.0, bar.center().y), Align2::RIGHT_CENTER, right, font, pal.header_fg);
+/// The selected columns of `line` (end exclusive; one past the length
+/// means the newline is selected too).
+fn selected_cols(sel: &Selection, line: usize, text: &str) -> Option<(usize, usize)> {
+    if line < sel.from.0 || line > sel.to.0 {
+        return None;
     }
+    let len = text.chars().count();
+    if sel.linewise {
+        return Some((0, len + 1));
+    }
+    let c0 = if line == sel.from.0 { sel.from.1 } else { 0 };
+    let c1 = if line == sel.to.0 { sel.to.1 } else { len + 1 };
+    (c1 > c0).then_some((c0, c1))
 }
 
 fn gutter(p: &egui::Painter, m: &Metrics, row: Rect, num: &str, sign: &str, color: Color32, pal: &Palette) {
@@ -1202,6 +1383,9 @@ struct Palette {
     ruler_ins: Color32,
     ruler_view: Color32,
     button_hover: Color32,
+    selection: Color32,
+    staged: Color32,
+    unstaged: Color32,
     dark: bool,
 }
 
@@ -1213,12 +1397,12 @@ impl Palette {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
-                bg: Color32::from_rgb(0x1e, 0x1e, 0x1e),
-                fg: Color32::from_rgb(0xd4, 0xd4, 0xd4),
-                header: Color32::from_rgb(0x25, 0x25, 0x26),
-                header_fg: Color32::from_rgb(0xb0, 0xb0, 0xb0),
-                border: Color32::from_rgb(0x44, 0x44, 0x44),
-                line_no: Color32::from_rgb(0x85, 0x85, 0x85),
+                bg: Color32::from_rgb(0x1f, 0x1f, 0x1f),
+                fg: Color32::from_rgb(0xcc, 0xcc, 0xcc),
+                header: Color32::from_rgb(0x1f, 0x1f, 0x1f),
+                header_fg: Color32::from_rgb(0xa9, 0xa9, 0xa9),
+                border: Color32::from_rgb(0x2b, 0x2b, 0x2b),
+                line_no: Color32::from_rgb(0x6e, 0x76, 0x81),
                 anno: Color32::from_rgb(0x99, 0x99, 0x99),
                 cursor: rgba(0xae, 0xaf, 0xad, 0xa0),
                 cursor_line: rgba(0xff, 0xff, 0xff, 0x0a),
@@ -1236,16 +1420,19 @@ impl Palette {
                 ruler_ins: rgba(88, 160, 60, 200),
                 ruler_view: rgba(121, 121, 121, 80),
                 button_hover: rgba(128, 128, 128, 64),
+                selection: Color32::from_rgb(0x26, 0x4f, 0x78),
+                staged: Color32::from_rgb(0x81, 0xb8, 0x8b),
+                unstaged: Color32::from_rgb(0xe2, 0xc0, 0x8d),
                 dark,
             }
         } else {
             Self {
                 bg: Color32::WHITE,
                 fg: Color32::from_rgb(0x1f, 0x1f, 0x1f),
-                header: Color32::from_rgb(0xf3, 0xf3, 0xf3),
-                header_fg: Color32::from_rgb(0x55, 0x55, 0x55),
-                border: Color32::from_rgb(0xd0, 0xd0, 0xd0),
-                line_no: Color32::from_rgb(0x8a, 0x8a, 0x8a),
+                header: Color32::WHITE,
+                header_fg: Color32::from_rgb(0x61, 0x61, 0x61),
+                border: Color32::from_rgb(0xe5, 0xe5, 0xe5),
+                line_no: Color32::from_rgb(0x6e, 0x76, 0x81),
                 anno: Color32::from_rgb(0x80, 0x80, 0x80),
                 cursor: rgba(0x00, 0x00, 0x00, 0x70),
                 cursor_line: rgba(0, 0, 0, 0x08),
@@ -1263,6 +1450,9 @@ impl Palette {
                 ruler_ins: rgba(88, 140, 60, 200),
                 ruler_view: rgba(100, 100, 100, 60),
                 button_hover: rgba(0, 0, 0, 30),
+                selection: Color32::from_rgb(0xad, 0xd6, 0xff),
+                staged: Color32::from_rgb(0x58, 0x7c, 0x0c),
+                unstaged: Color32::from_rgb(0x89, 0x55, 0x03),
                 dark,
             }
         }

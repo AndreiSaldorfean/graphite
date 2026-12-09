@@ -1,123 +1,375 @@
-//! The window: the selection's files on the left (stashes too), the commit
-//! graph on top with a "Local changes" entry, the tree-diff view below.
+//! The window: an activity bar, dockable panes (source control, graph,
+//! stashes, diff, settings) and a status bar, like VS Code's workbench.
+//! This file holds the state and the git side; `ui::panes` draws the panes.
 
-use std::collections::HashMap;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Id, WidgetText};
+use egui_dock::{DockArea, DockState, NodeIndex, NodePath, SurfaceIndex, TabViewer};
 use git2::Oid;
+use serde::{Deserialize, Serialize};
 
 use crate::buffer::{Buffer, Lines};
-use crate::diff::analysis::{Analyses, Source, State};
+use crate::diff::analysis::{Analyses, Source, State as Analysis};
 use crate::diff::view::{DiffKind, DiffView, Request};
 use crate::graph;
-use crate::repo::{ChangedFile, Commit, LocalStatus, Repo, Stash, Version};
+use crate::repo::{ChangedFile, Commit, LocalStatus, Ref, Repo, Stash, Version};
+use crate::settings::{FileView, Fonts, Settings, Theme};
+use crate::ui::theme;
 
-const ROW_H: f32 = 22.0;
-const LANE_W: f32 = 14.0;
 const HISTORY_LIMIT: usize = 5000;
 /// re-run tree-diff this long after the last keystroke
 const REANALYSE_AFTER: Duration = Duration::from_millis(200);
 
-const LANE_COLORS: [Color32; 6] = [
-    Color32::from_rgb(0x4e, 0x9a, 0xf0),
-    Color32::from_rgb(0xe0, 0x8a, 0x3c),
-    Color32::from_rgb(0x5c, 0xb8, 0x6a),
-    Color32::from_rgb(0xc0, 0x6c, 0xd8),
-    Color32::from_rgb(0xd8, 0x5a, 0x5a),
-    Color32::from_rgb(0x3c, 0xb8, 0xb0),
-];
+/// The dockable panes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum Tab {
+    Changes,
+    /// the files of the commit (or stash) picked in the graph
+    Commit,
+    Graph,
+    Stashes,
+    Diff,
+    Settings,
+}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Selection {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Selection {
     Local,
     Commit(Oid),
 }
 
 /// A file of the selection, and which diff of it to show.
-#[derive(Clone, PartialEq, Eq)]
-struct FileSel {
-    source: Source,
-    path: String,
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FileSel {
+    pub source: Source,
+    pub path: String,
 }
 
-pub struct App {
-    repo: Repo,
-    commits: Vec<Commit>,
-    rows: Vec<graph::Row>,
-    stashes: Vec<Stash>,
-    status: LocalStatus,
-    selected: Option<Selection>,
+pub struct State {
+    pub repo: Repo,
+    pub branch: String,
+    pub commits: Vec<Commit>,
+    pub rows: Vec<graph::Row>,
+    pub refs: HashMap<Oid, Vec<Ref>>,
+    pub stashes: Vec<Stash>,
+    pub status: LocalStatus,
+    /// what the graph highlights
+    pub selected: Option<Selection>,
+    /// the commit or stash the Commit pane shows (stays when local changes
+    /// are picked again)
+    pub commit: Option<Oid>,
+    /// the Commit pane's files in the order shown
+    pub commit_order: Vec<FileSel>,
     /// files of the selected commit
-    files: Vec<ChangedFile>,
-    file: Option<FileSel>,
-    analyses: Analyses,
-    diff: Option<(FileSel, DiffView)>,
+    pub files: Vec<ChangedFile>,
+    pub file: Option<FileSel>,
+    pub analyses: Analyses,
+    pub diff: Option<(FileSel, DiffView)>,
     /// unsaved working-tree buffers of files not on screen
-    parked: HashMap<String, Buffer>,
-    error: Option<String>,
+    pub parked: HashMap<String, Buffer>,
+    pub error: Option<String>,
+    pub settings: Settings,
+    pub fonts: Option<Fonts>,
+    /// collapsed sections and tree folders
+    pub collapsed: HashSet<String>,
+    /// files in the order shown, for keyboard navigation
+    pub order: Vec<FileSel>,
+    /// selected files (Ctrl / Shift + click); `file` is the one shown
+    pub picked: HashSet<FileSel>,
+    /// files waiting for "discard?" to be confirmed
+    pub confirm_discard: Option<Vec<FileSel>>,
+    /// an amend waiting to be confirmed
+    pub confirm_amend: Option<crate::repo::AmendPlan>,
+    /// select this row of `order` once the lists are drawn again
+    pub pending_row: Option<usize>,
+    /// the graph shows only what this revision (branch, tag, commit) reaches
+    pub graph_focus: Option<String>,
+    /// the branch picker's search text
+    pub focus_query: String,
+    /// why the focus was dropped (the branch went away)
+    pub focus_notice: Option<String>,
+    /// open the picker on the first frame (screenshots)
+    pub open_picker: bool,
+    /// a pane to bring to the front after this frame
+    pub show: Option<Tab>,
+    pub reset_layout: bool,
     window_focused: bool,
     shot: Option<crate::devshot::Shot>,
 }
 
+pub struct App {
+    dock: DockState<Tab>,
+    state: State,
+    /// settings the fonts / theme were last set up for
+    applied: Option<Settings>,
+    saved_layout: String,
+    layout_checked: Instant,
+    /// don't touch the user's config (screenshots)
+    ephemeral: bool,
+}
+
+/// Splits a pane to put new tabs beside it.
+type SplitFn = fn(&mut egui_dock::Tree<Tab>, NodeIndex, Vec<Tab>) -> [NodeIndex; 2];
+
+fn tab_named(name: &str) -> Option<Tab> {
+    Some(match name {
+        "changes" => Tab::Changes,
+        "commit" => Tab::Commit,
+        "graph" => Tab::Graph,
+        "stashes" => Tab::Stashes,
+        "diff" => Tab::Diff,
+        "settings" => Tab::Settings,
+        _ => return None,
+    })
+}
+
+fn default_layout() -> DockState<Tab> {
+    let mut dock = DockState::new(vec![Tab::Diff]);
+    let surface = dock.main_surface_mut();
+    // fractions are the share of the left / top pane
+    let [diff, side] = surface.split_left(NodeIndex::root(), 0.24, vec![Tab::Changes]);
+    // local changes on top, the picked commit's files below, then stashes
+    let [_, commit] = surface.split_below(side, 0.48, vec![Tab::Commit]);
+    surface.split_below(commit, 0.68, vec![Tab::Stashes]);
+    surface.split_above(diff, 0.32, vec![Tab::Graph]);
+    dock
+}
+
 impl App {
     pub fn new(repo: Repo) -> Self {
+        let shot = crate::devshot::Shot::from_env();
+        let ephemeral = shot.is_some();
+        let mut settings = if ephemeral { Settings::default() } else { Settings::load() };
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        if let Some(t) = env("GRAPHITE_THEME") {
+            settings.theme = if t == "light" { Theme::Light } else { Theme::Dark };
+        }
+        if env("GRAPHITE_TREE").is_some() {
+            settings.file_view = FileView::Tree;
+        }
+        if env("GRAPHITE_NO_VIM").is_some() {
+            settings.vim = false;
+        }
+        if let Some(f) = env("GRAPHITE_EDITOR_FONT") {
+            settings.editor_font = f;
+        }
+        if let Some(f) = env("GRAPHITE_UI_FONT") {
+            settings.ui_font = f;
+        }
+        let dock = if ephemeral { None } else { crate::settings::load_json::<DockState<Tab>>("layout.json") }.unwrap_or_else(default_layout);
         let analyses = Analyses::new(repo.git_dir());
-        let mut app = Self {
+        let mut state = State {
             repo,
+            branch: String::new(),
             commits: Vec::new(),
             rows: Vec::new(),
+            refs: HashMap::new(),
             stashes: Vec::new(),
             status: LocalStatus::default(),
             selected: None,
+            commit: None,
+            commit_order: Vec::new(),
             files: Vec::new(),
             file: None,
             analyses,
             diff: None,
             parked: HashMap::new(),
             error: None,
+            settings,
+            fonts: None,
+            collapsed: HashSet::new(),
+            order: Vec::new(),
+            picked: HashSet::new(),
+            confirm_discard: None,
+            confirm_amend: None,
+            pending_row: None,
+            graph_focus: None,
+            focus_query: String::new(),
+            focus_notice: None,
+            open_picker: false,
+            show: env("GRAPHITE_SHOW").and_then(|t| tab_named(&t)),
+            reset_layout: false,
             window_focused: true,
-            shot: crate::devshot::Shot::from_env(),
+            shot,
         };
-        app.reload();
-        if let Some((commit, file)) = app.shot.as_ref().map(|s| (s.commit.clone(), s.file.clone())) {
-            if commit == "local" {
-                app.select(Selection::Local);
-                if let Some(f) = file {
-                    let (source, path) = match f.strip_prefix("staged:") {
-                        Some(p) => (Source::Staged, p.to_string()),
-                        None => (Source::Unstaged, f),
-                    };
-                    app.file = Some(FileSel { source, path });
-                }
-            } else {
-                match app.repo.resolve(&commit) {
-                    Ok(id) => {
-                        app.select(Selection::Commit(id));
-                        if let Some(path) = file {
-                            app.file = Some(FileSel { source: Source::Commit(id), path });
-                        }
-                    }
-                    Err(e) => app.error = Some(e.to_string()),
-                }
+        state.graph_focus = env("GRAPHITE_FOCUS");
+        if let Some(q) = env("GRAPHITE_PICKER") {
+            state.focus_query = if q == "1" { String::new() } else { q };
+            state.open_picker = true;
+        }
+        state.reload();
+        state.select_from_env();
+        // screenshots: ask to amend the staged changes into this commit
+        if let Some(rev) = env("GRAPHITE_AMEND")
+            && let Ok(id) = state.repo.resolve(&rev)
+        {
+            state.request_amend(id);
+        }
+        // screenshots: select these unstaged files and ask to discard them
+        if let Some(list) = env("GRAPHITE_DISCARD") {
+            let files: Vec<FileSel> = list.split(',').map(|p| FileSel { source: Source::Unstaged, path: p.to_string() }).collect();
+            state.picked = files.iter().cloned().collect();
+            state.confirm_discard = Some(files);
+        }
+        // screenshots: start with some panes closed
+        let mut dock = dock;
+        for name in env("GRAPHITE_CLOSE").unwrap_or_default().split(',') {
+            if let Some(path) = tab_named(name).and_then(|t| dock.find_tab(&t)) {
+                dock.remove_tab(path);
             }
         }
-        app
+        let saved_layout = serde_json::to_string(&dock).unwrap_or_default();
+        Self { dock, state, applied: None, saved_layout, layout_checked: Instant::now(), ephemeral }
     }
 
-    fn reload(&mut self) {
+    /// Fonts, theme and widget spacing, when the settings changed.
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        if self.applied.as_ref() == Some(&self.state.settings) {
+            return;
+        }
+        let s = &self.state.settings;
+        let fonts_changed = self.applied.as_ref().is_none_or(|a| a.editor_font != s.editor_font || a.ui_font != s.ui_font || a.ui_font_size != s.ui_font_size);
+        if fonts_changed {
+            crate::settings::apply_fonts(ctx, s);
+        }
+        ctx.set_visuals_of(egui::Theme::Dark, theme::visuals(true));
+        ctx.set_visuals_of(egui::Theme::Light, theme::visuals(false));
+        ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(8.0, 3.0);
+            style.spacing.interact_size.y = 24.0;
+        });
+        ctx.set_theme(match s.theme {
+            Theme::Dark => egui::ThemePreference::Dark,
+            Theme::Light => egui::ThemePreference::Light,
+            Theme::System => egui::ThemePreference::System,
+        });
+        if self.applied.is_some() && !self.ephemeral {
+            s.save();
+        }
+        self.applied = Some(s.clone());
+    }
+
+    /// Saves the pane layout when it changed (checked every few seconds).
+    fn save_layout(&mut self) {
+        if self.ephemeral || self.layout_checked.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.layout_checked = Instant::now();
+        if let Ok(text) = serde_json::to_string(&self.dock)
+            && text != self.saved_layout
+        {
+            crate::settings::save_json("layout.json", &self.dock);
+            self.saved_layout = text;
+        }
+    }
+
+    /// Brings `tab` to the front, opening it again if it was closed: next to
+    /// its kind of pane if one is open, else where the default layout has it.
+    fn show_tab(&mut self, tab: Tab) {
+        if let Some(path) = self.dock.find_tab(&tab) {
+            let _ = self.dock.set_active_tab(path);
+            self.dock.set_focused_node_and_surface(path.node_path());
+            return;
+        }
+        let main = SurfaceIndex::main();
+        let find = |dock: &DockState<Tab>, tabs: &[Tab]| tabs.iter().find_map(|t| dock.find_tab(t).filter(|p| p.surface == main));
+        let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
+            // editors: stack with the other editor, else below the graph
+            Tab::Diff | Tab::Settings => (&[Tab::Diff, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
+            Tab::Changes | Tab::Stashes => (&[Tab::Changes, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
+            // never stacked over local changes: below them, so both show
+            Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
+            Tab::Graph => (&[], &[Tab::Diff, Tab::Settings], |t, n, tabs| t.split_above(n, 0.32, tabs)),
+        };
+        if let Some(path) = find(&self.dock, siblings) {
+            self.dock.set_focused_node_and_surface(path.node_path());
+            self.dock.push_to_focused_leaf(tab);
+            return;
+        }
+        if self.dock.main_surface().tabs().next().is_none() {
+            self.dock.push_to_first_leaf(tab);
+            return;
+        }
+        let node = find(&self.dock, anchor).map(|p| p.node);
+        let surface = self.dock.main_surface_mut();
+        let [_, new] = match node {
+            Some(n) => split(surface, n, vec![tab]),
+            // nothing to sit next to: a column on the right (editors, graph) or left
+            None if matches!(tab, Tab::Changes | Tab::Stashes | Tab::Commit) => surface.split_left(NodeIndex::root(), 0.24, vec![tab]),
+            None => surface.split_right(NodeIndex::root(), 0.3, vec![tab]),
+        };
+        self.dock.set_focused_node_and_surface(NodePath { surface: main, node: new });
+    }
+
+    /// Panes in front in their group.
+    fn visible_tabs(&self) -> Vec<Tab> {
+        self.dock.iter_leaves().filter_map(|(_, leaf)| leaf.tabs().get(leaf.active.0).copied()).collect()
+    }
+}
+
+impl State {
+    pub fn reload(&mut self) {
+        // a focused branch is looked up again, so it follows new commits
+        let from = match self.graph_focus.clone() {
+            Some(rev) => match self.repo.resolve(&rev) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    self.focus_notice = Some(format!("{rev} no longer exists; showing all branches"));
+                    self.graph_focus = None;
+                    None
+                }
+            },
+            None => None,
+        };
         let result = (|| -> anyhow::Result<()> {
-            self.commits = self.repo.commits(HISTORY_LIMIT)?;
+            self.commits = self.repo.commits(HISTORY_LIMIT, from)?;
             let input: Vec<_> = self.commits.iter().map(|c| (c.id, c.parents.clone())).collect();
             self.rows = graph::layout(&input);
+            self.refs = self.repo.refs()?;
             self.stashes = self.repo.stashes()?;
             self.status = self.repo.status()?;
+            self.branch = self.repo.head_name();
             Ok(())
         })();
         self.error = result.err().map(|e| e.to_string());
     }
 
-    fn select(&mut self, sel: Selection) {
+    fn select_from_env(&mut self) {
+        let Some((commit, file)) = self.shot.as_ref().map(|s| (s.commit.clone(), s.file.clone())) else {
+            // start where the work is: local changes if there are any
+            if !self.status.staged.is_empty() || !self.status.unstaged.is_empty() {
+                self.select(Selection::Local);
+            } else if let Some(c) = self.commits.first() {
+                self.select(Selection::Commit(c.id));
+            }
+            return;
+        };
+        if commit == "local" {
+            self.select(Selection::Local);
+            if let Some(f) = file {
+                let (source, path) = match f.strip_prefix("staged:") {
+                    Some(p) => (Source::Staged, p.to_string()),
+                    None => (Source::Unstaged, f),
+                };
+                self.file = Some(FileSel { source, path });
+            }
+        } else {
+            match self.repo.resolve(&commit) {
+                Ok(id) => {
+                    self.select(Selection::Commit(id));
+                    if let Some(path) = file {
+                        self.file = Some(FileSel { source: Source::Commit(id), path });
+                    }
+                }
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+    }
+
+    pub fn select(&mut self, sel: Selection) {
         if self.selected == Some(sel) {
             return;
         }
@@ -130,6 +382,7 @@ impl App {
             }
             Selection::Commit(id) => match self.repo.changed_files(id) {
                 Ok(files) => {
+                    self.commit = Some(id);
                     self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
                     self.files = files;
                 }
@@ -138,8 +391,14 @@ impl App {
         }
     }
 
+    /// Opens a file's diff (and brings the diff pane to the front).
+    pub fn open(&mut self, sel: FileSel) {
+        self.file = Some(sel);
+        self.show = Some(Tab::Diff);
+    }
+
     /// Unsaved working-tree text, for analyses of local changes.
-    fn overrides(&self) -> Vec<(String, String)> {
+    pub fn overrides(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self.parked.iter().filter(|(_, b)| b.dirty()).map(|(p, b)| (p.clone(), b.text())).collect();
         if let Some((sel, d)) = &self.diff
             && d.kind == DiffKind::Unstaged
@@ -152,7 +411,7 @@ impl App {
 
     /// Git state changed (staged, saved, or changed outside): re-read the
     /// status and re-analyse local changes.
-    fn refresh_local(&mut self) {
+    pub fn refresh_local(&mut self) {
         match self.repo.status() {
             Ok(s) => self.status = s,
             Err(e) => self.error = Some(e.to_string()),
@@ -165,6 +424,60 @@ impl App {
         }
         self.analyses.request(Source::Staged, Vec::new(), || {});
         self.analyses.request(Source::Unstaged, overrides, || {});
+    }
+
+    pub fn stage_files(&mut self, paths: &[String]) {
+        let result = paths.iter().try_for_each(|p| self.repo.stage_file(p));
+        self.error = result.err().map(|e| e.to_string());
+        self.refresh_local();
+    }
+
+    /// Throws changes away (after the user confirmed): unstaged files go back
+    /// to their staged version (untracked ones are deleted), staged files go
+    /// back to HEAD. Unsaved edits of those files go too.
+    pub fn discard(&mut self, files: &[FileSel]) {
+        let staged: Vec<&str> = files.iter().filter(|f| f.source == Source::Staged).map(|f| f.path.as_str()).collect();
+        // a file picked on both sides is covered by going back to HEAD
+        let unstaged: Vec<&str> = files.iter().filter(|f| f.source == Source::Unstaged && !staged.contains(&f.path.as_str())).map(|f| f.path.as_str()).collect();
+        for f in files {
+            self.parked.remove(&f.path);
+        }
+        if self.diff.as_ref().is_some_and(|(s, _)| files.iter().any(|f| f.path == s.path)) {
+            self.diff = None;
+        }
+        let result = self.repo.discard_unstaged(&unstaged).and_then(|_| self.repo.discard_all(&staged));
+        self.error = result.err().map(|e| format!("discarding: {e:#}"));
+        self.pending_row = self.file.as_ref().and_then(|f| self.order.iter().position(|o| o == f));
+        self.picked.clear();
+        self.refresh_local();
+    }
+
+    /// Asks to amend the staged changes into `target` (or says why not).
+    pub fn request_amend(&mut self, target: Oid) {
+        match self.repo.amend_plan(target) {
+            Ok(plan) => self.confirm_amend = Some(plan),
+            Err(e) => self.error = Some(format!("can't amend: {e:#}")),
+        }
+    }
+
+    /// Amends (after the user confirmed), then shows the result.
+    pub fn amend(&mut self, plan: &crate::repo::AmendPlan) {
+        let result = self.repo.amend_into(plan);
+        self.error = result.err().map(|e| format!("amending: {e:#}"));
+        let was_local = self.commit.is_none();
+        self.reload_all();
+        // the commit got a new id: show it (it's HEAD, or as many below it)
+        if self.error.is_none() && !was_local
+            && let Ok(id) = self.repo.resolve(&format!("HEAD~{}", plan.rewrites))
+        {
+            self.select(Selection::Commit(id));
+        }
+    }
+
+    pub fn unstage_files(&mut self, paths: &[String]) {
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        self.error = self.repo.unstage_files(&paths).err().map(|e| e.to_string());
+        self.refresh_local();
     }
 
     fn close_diff(&mut self) {
@@ -226,11 +539,11 @@ impl App {
         Ok(())
     }
 
-    // ------------------------------------------------------------ panels
-
-    fn diff_ui(&mut self, ui: &mut egui::Ui) {
+    /// The diff pane: opens the selected file's diff, runs it, re-analyses
+    /// unsaved edits once typing pauses.
+    pub fn diff_ui(&mut self, ui: &mut egui::Ui) {
         let Some(sel) = self.file.clone() else {
-            ui.centered_and_justified(|ui| ui.weak("Select a commit, a stash or local changes"));
+            crate::ui::panes::placeholder(ui, "Select a commit, a stash or local changes");
             return;
         };
         if self.diff.as_ref().is_some_and(|(s, _)| *s != sel) {
@@ -239,16 +552,16 @@ impl App {
         if self.diff.is_none() {
             let ctx = ui.ctx().clone();
             let views = match self.analyses.get(sel.source, move || ctx.request_repaint()) {
-                State::Running => {
+                Analysis::Running => {
                     ui.centered_and_justified(|ui| ui.spinner());
                     return;
                 }
-                State::Failed(e) => {
+                Analysis::Failed(e) => {
                     let e = format!("tree-diff failed: {e}");
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    crate::ui::panes::placeholder(ui, &e);
                     return;
                 }
-                State::Ready(v) => v.clone(),
+                Analysis::Ready(v) => v.clone(),
             };
             let Some(idx) = views.find(&sel.path) else {
                 let what = match sel.source {
@@ -256,7 +569,7 @@ impl App {
                     Source::Unstaged => "No unstaged changes in",
                     Source::Commit(_) => "No tree-diff view for",
                 };
-                ui.centered_and_justified(|ui| ui.weak(format!("{what} {} (or a binary file)", sel.path)));
+                crate::ui::panes::placeholder(ui, &format!("{what} {} (or a binary file)", sel.path));
                 return;
             };
             let (kind, worktree) = match sel.source {
@@ -268,6 +581,8 @@ impl App {
         }
 
         let (_, d) = self.diff.as_mut().unwrap();
+        d.font_size = self.settings.editor_font_size;
+        d.set_vim(self.settings.vim);
         d.ui(ui);
         let requests = d.take_requests();
         if !requests.is_empty() {
@@ -292,177 +607,10 @@ impl App {
         }
     }
 
-    fn side_ui(&mut self, ui: &mut egui::Ui) {
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        if let Some(e) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
-        }
-        match self.selected {
-            Some(Selection::Local) => self.local_files_ui(ui),
-            Some(Selection::Commit(id)) => {
-                ui.heading("Files");
-                egui::ScrollArea::vertical().id_salt("commit-files").max_height(ui.available_height() * 0.7).show(ui, |ui| {
-                    let mut pick = None;
-                    for f in &self.files {
-                        let label = RichText::new(format!("{}  {}", f.status, f.path)).monospace();
-                        let selected = self.file.as_ref().is_some_and(|s| s.path == f.path);
-                        if ui.selectable_label(selected, label).clicked() {
-                            pick = Some(FileSel { source: Source::Commit(id), path: f.path.clone() });
-                        }
-                    }
-                    if pick.is_some() {
-                        self.file = pick;
-                    }
-                });
-            }
-            None => {
-                ui.weak("Select a commit, a stash or local changes");
-            }
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.heading("Stashes");
-        if self.stashes.is_empty() {
-            ui.weak("No stashes");
-        }
-        let mut clicked = None;
-        for s in &self.stashes {
-            let label = format!("stash@{{{}}}  {}", s.index, s.message);
-            if ui.selectable_label(self.selected == Some(Selection::Commit(s.id)), label).clicked() {
-                clicked = Some(s.id);
-            }
-        }
-        if let Some(id) = clicked {
-            self.select(Selection::Commit(id));
-        }
-    }
-
-    fn local_files_ui(&mut self, ui: &mut egui::Ui) {
-        enum Op {
-            Stage(String),
-            Unstage(String),
-            StageAll,
-            UnstageAll,
-        }
-        let mut op = None;
-        let mut pick = None;
-        let dirty: Vec<String> = self.overrides().into_iter().map(|(p, _)| p).collect();
-        let sections = [
-            (Source::Staged, "Staged", &self.status.staged, "−", "Unstage all"),
-            (Source::Unstaged, "Unstaged", &self.status.unstaged, "+", "Stage all"),
-        ];
-        egui::ScrollArea::vertical().id_salt("local-files").max_height(ui.available_height() * 0.7).show(ui, |ui| {
-            for (source, title, files, button, all) in sections {
-                ui.horizontal(|ui| {
-                    ui.strong(format!("{title} ({})", files.len()));
-                    if !files.is_empty() && ui.small_button(all).clicked() {
-                        op = Some(if source == Source::Staged { Op::UnstageAll } else { Op::StageAll });
-                    }
-                });
-                for f in files {
-                    ui.horizontal(|ui| {
-                        let tip = if source == Source::Staged { "Unstage file" } else { "Stage file" };
-                        if ui.small_button(button).on_hover_text(tip).clicked() {
-                            op = Some(if source == Source::Staged { Op::Unstage(f.path.clone()) } else { Op::Stage(f.path.clone()) });
-                        }
-                        let unsaved = if source == Source::Unstaged && dirty.contains(&f.path) { " ●" } else { "" };
-                        let label = RichText::new(format!("{}  {}{unsaved}", f.status, f.path)).monospace();
-                        let selected = self.file.as_ref().is_some_and(|s| s.source == source && s.path == f.path);
-                        if ui.selectable_label(selected, label).clicked() {
-                            pick = Some(FileSel { source, path: f.path.clone() });
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-            }
-        });
-        if pick.is_some() {
-            self.file = pick;
-        }
-        if let Some(op) = op {
-            let result = match op {
-                Op::Stage(p) => self.repo.stage_file(&p),
-                Op::Unstage(p) => self.repo.unstage_files(&[&p]),
-                Op::StageAll => self.status.unstaged.iter().try_for_each(|f| self.repo.stage_file(&f.path)),
-                Op::UnstageAll => {
-                    let paths: Vec<&str> = self.status.staged.iter().map(|f| f.path.as_str()).collect();
-                    self.repo.unstage_files(&paths)
-                }
-            };
-            self.error = result.err().map(|e| e.to_string());
-            self.refresh_local();
-        }
-    }
-
-    fn graph_ui(&mut self, ui: &mut egui::Ui) {
-        // local changes: pinned above the history
-        let (staged, unstaged) = (self.status.staged.len(), self.status.unstaged.len());
-        let label = if staged + unstaged == 0 {
-            "Local changes: working tree clean".to_string()
-        } else {
-            format!("Local changes: {staged} staged, {unstaged} unstaged")
-        };
-        let selected = self.selected == Some(Selection::Local);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
-        let painter = ui.painter_at(rect);
-        if selected {
-            painter.rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
-        } else if resp.hovered() {
-            painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-        }
-        let mid = rect.center().y;
-        painter.circle_stroke(Pos2::new(rect.left() + 8.0, mid), 4.0, Stroke::new(1.5, LANE_COLORS[0]));
-        let width = self.rows.iter().map(|r| r.width).max().unwrap_or(1) as f32 * LANE_W + 8.0;
-        painter.text(Pos2::new(rect.left() + width, mid), egui::Align2::LEFT_CENTER, label, egui::TextStyle::Body.resolve(ui.style()), ui.visuals().strong_text_color());
-        if resp.clicked() {
-            self.select(Selection::Local);
-        }
-
-        let mut clicked = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, ROW_H, self.commits.len(), |ui, range| {
-            for i in range {
-                let (c, row) = (&self.commits[i], &self.rows[i]);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
-                let painter = ui.painter_at(rect);
-                if self.selected == Some(Selection::Commit(c.id)) {
-                    painter.rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
-                } else if resp.hovered() {
-                    painter.rect_filled(rect, 0.0, ui.visuals().widgets.hovered.weak_bg_fill);
-                }
-                let x = |lane: usize| rect.left() + 8.0 + lane as f32 * LANE_W;
-                let (top, mid, bottom) = (rect.top(), rect.center().y, rect.bottom());
-                let color = |lane: usize| LANE_COLORS[lane % LANE_COLORS.len()];
-                for &(a, b) in &row.edges_in {
-                    painter.line_segment([Pos2::new(x(a), top), Pos2::new(x(b), mid)], Stroke::new(1.5, color(a)));
-                }
-                for &(a, b) in &row.edges_out {
-                    painter.line_segment([Pos2::new(x(a), mid), Pos2::new(x(b), bottom)], Stroke::new(1.5, color(b)));
-                }
-                painter.circle_filled(Pos2::new(x(row.lane), mid), 4.0, color(row.lane));
-
-                let text_x = rect.left() + width;
-                let font = egui::TextStyle::Body.resolve(ui.style());
-                let fg = ui.visuals().text_color();
-                let weak = ui.visuals().weak_text_color();
-                let id = c.id.to_string();
-                painter.text(Pos2::new(text_x, mid), egui::Align2::LEFT_CENTER, &id[..8], egui::TextStyle::Monospace.resolve(ui.style()), weak);
-                painter.text(Pos2::new(text_x + 80.0, mid), egui::Align2::LEFT_CENTER, &c.summary, font.clone(), fg);
-                painter.text(Pos2::new(rect.right() - 8.0, mid), egui::Align2::RIGHT_CENTER, &c.author, font, weak);
-                if resp.clicked() {
-                    clicked = Some(c.id);
-                }
-            }
-        });
-        if let Some(id) = clicked {
-            self.select(Selection::Commit(id));
-        }
-    }
-
     /// Back from the terminal: pick up commits, stashes and file changes.
     fn on_window_focus(&mut self) {
         self.reload();
-        if self.selected == Some(Selection::Local) {
+        {
             // a clean working-tree view reloads from disk; unsaved edits are kept
             if self.diff.as_ref().is_some_and(|(_, d)| d.kind != DiffKind::Commit && !d.dirty()) {
                 self.diff = None;
@@ -470,39 +618,139 @@ impl App {
             self.refresh_local();
         }
     }
+
+    /// Shows only the history of `rev` in the graph (None: all branches).
+    pub fn focus_graph(&mut self, rev: Option<String>) {
+        self.focus_notice = None;
+        if self.graph_focus != rev {
+            self.graph_focus = rev;
+            self.reload();
+        }
+    }
+
+    pub fn reload_all(&mut self) {
+        self.close_diff();
+        self.analyses.clear();
+        self.reload();
+        self.refresh_local();
+        // the shown commit again (it may have been rewritten away)
+        if let Some(id) = self.commit
+            && let Ok(files) = self.repo.changed_files(id)
+        {
+            self.files = files;
+        }
+    }
+}
+
+impl TabViewer for State {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> Id {
+        Id::unique(("graphite-tab", *tab))
+    }
+
+    fn title(&mut self, tab: &mut Tab) -> WidgetText {
+        match tab {
+            Tab::Changes => "Source Control".into(),
+            Tab::Commit => match self.commit {
+                Some(id) if self.stashes.iter().any(|s| s.id == id) => "Stash".into(),
+                Some(id) => format!("Commit {}", &id.to_string()[..7]).into(),
+                None => "Commit".into(),
+            },
+            Tab::Graph => "Graph".into(),
+            Tab::Stashes => "Stashes".into(),
+            Tab::Diff => match &self.diff {
+                // the file type icon, then the title in the tab's own colour
+                Some((sel, d)) => {
+                    use eframe::egui::text::{LayoutJob, TextFormat};
+                    let icon = crate::ui::file_icons::for_path(&sel.path, self.settings.theme != Theme::Light);
+                    let mut job = LayoutJob::default();
+                    let text_font = egui::FontId::proportional(self.settings.ui_font_size);
+                    let icon_format = TextFormat { font_id: crate::ui::file_icons::font(self.settings.ui_font_size + 5.0), color: icon.color.unwrap_or(egui::Color32::PLACEHOLDER), valign: egui::Align::Center, ..Default::default() };
+                    job.append(&icon.glyph.to_string(), 0.0, icon_format);
+                    let text_format = TextFormat { font_id: text_font, color: egui::Color32::PLACEHOLDER, valign: egui::Align::Center, ..Default::default() };
+                    job.append(&d.title(), 4.0, text_format);
+                    job.into()
+                }
+                None => "Diff".into(),
+            },
+            Tab::Settings => "Settings".into(),
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        let c = theme::Colors::of(ui);
+        let bg = if matches!(tab, Tab::Diff | Tab::Settings) { c.editor_bg } else { c.sidebar_bg };
+        ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
+        match tab {
+            Tab::Changes => self.changes_ui(ui),
+            Tab::Commit => self.commit_ui(ui),
+            Tab::Graph => self.graph_ui(ui),
+            Tab::Stashes => self.stashes_ui(ui),
+            Tab::Diff => self.diff_ui(ui),
+            Tab::Settings => self.settings_ui(ui),
+        }
+    }
+
+    fn is_closeable(&self, _tab: &Tab) -> bool {
+        true
+    }
+
+    fn scroll_bars(&self, _tab: &Tab) -> [bool; 2] {
+        [false, false]
+    }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        for source in self.analyses.poll() {
-            if let Some((sel, d)) = &mut self.diff
+        let ctx = ui.ctx().clone();
+        self.apply_settings(&ctx);
+        let s = &mut self.state;
+        for source in s.analyses.poll() {
+            if let Some((sel, d)) = &mut s.diff
                 && sel.source == source
-                && let State::Ready(views) = self.analyses.get(source, || {})
+                && let Analysis::Ready(views) = s.analyses.get(source, || {})
                 && !d.refresh(views.clone())
             {
-                self.close_diff();
+                s.close_diff();
             }
         }
-        let focused = ui.ctx().input(|i| i.focused);
-        if focused && !self.window_focused {
-            self.on_window_focus();
+        let focused = ctx.input(|i| i.focused);
+        if focused && !s.window_focused {
+            s.on_window_focus();
         }
-        self.window_focused = focused;
+        s.window_focused = focused;
         // F5, not a letter: letters belong to the diff view's Vim keys
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::F5)) {
-            self.close_diff();
-            self.analyses.clear();
-            self.reload();
-            if self.selected == Some(Selection::Local) {
-                self.refresh_local();
-            }
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+            s.reload_all();
         }
 
-        egui::Panel::left("side").default_size(300.0).resizable(true).show(ui, |ui| self.side_ui(ui));
-        egui::Panel::top("graph").default_size(240.0).resizable(true).show(ui, |ui| self.graph_ui(ui));
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.diff_ui(ui));
-        if let Some(shot) = &mut self.shot {
-            shot.frame(ui.ctx(), self.diff.as_mut().map(|(_, d)| d));
+        let visible = self.visible_tabs();
+        let mut clicked = None;
+        egui::Panel::bottom("status").exact_size(22.0).resizable(false).frame(egui::Frame::NONE).show(ui, |ui| self.state.status_bar(ui));
+        egui::Panel::left("activity").exact_size(48.0).resizable(false).frame(egui::Frame::NONE).show(ui, |ui| {
+            clicked = crate::ui::panes::activity_bar(ui, &visible);
+        });
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            DockArea::new(&mut self.dock)
+                .id(Id::unique("graphite-dock"))
+                .style(theme::dock_style(ui.style()))
+                .show_leaf_collapse_buttons(false)
+                .show_leaf_close_all_buttons(false)
+                .show_inside(ui, &mut self.state);
+        });
+
+        self.state.confirm_discard_ui(&ctx);
+        self.state.confirm_amend_ui(&ctx);
+        if let Some(tab) = clicked.or(self.state.show.take()) {
+            self.show_tab(tab);
         }
+        if std::mem::take(&mut self.state.reset_layout) {
+            self.dock = default_layout();
+        }
+        if let Some(shot) = &mut self.state.shot {
+            shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d));
+        }
+        self.save_layout();
     }
 }

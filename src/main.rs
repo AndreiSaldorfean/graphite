@@ -8,6 +8,8 @@ mod devshot;
 mod diff;
 mod graph;
 mod repo;
+mod settings;
+mod ui;
 mod vim;
 
 use anyhow::Context;

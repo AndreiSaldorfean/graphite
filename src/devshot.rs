@@ -33,10 +33,16 @@ impl Shot {
 
     pub fn frame(&mut self, ctx: &egui::Context, diff: Option<&mut DiffView>) {
         ctx.request_repaint();
-        let Some(diff) = diff else { return };
         self.frames += 1;
-        if let Some(keys) = self.keys.take() {
-            diff.queue_keys(&keys);
+        match diff {
+            Some(diff) => {
+                if let Some(keys) = self.keys.take() {
+                    diff.queue_keys(&keys);
+                }
+            }
+            // keys wait for the diff view; without keys, shoot anyway
+            None if self.keys.is_some() => return,
+            None => {}
         }
         // let focus, layout and any re-analysis settle
         let started = *self.started.get_or_insert_with(std::time::Instant::now);

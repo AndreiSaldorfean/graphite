@@ -1,0 +1,1084 @@
+//! The panes: source control (files of the selection, as a list or a tree),
+//! the commit graph, stashes, settings, plus the activity and status bars.
+
+use eframe::egui::{self, Align, Align2, Color32, EventFilter, FontId, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+
+use super::theme::Colors;
+use super::widgets::{self, Accent, FileRow, Icon, dir_row, file_row, icon_button, paint_icon, section_header, text_row};
+use crate::app::{FileSel, Selection, State, Tab};
+use crate::diff::analysis::Source;
+use crate::repo::{ChangedFile, RefKind};
+use crate::settings::{FileView, Fonts, Theme};
+
+const LANE_W: f32 = 14.0;
+const GRAPH_ROW_H: f32 = 24.0;
+
+/// Centred, dimmed text for an empty pane.
+pub fn placeholder(ui: &mut Ui, text: &str) {
+    let c = Colors::of(ui);
+    ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(c.fg_dim)));
+}
+
+/// A folder of the tree view (single-child folders are merged: `src/diff`).
+#[derive(Default)]
+struct Dir<'a> {
+    name: String,
+    path: String,
+    dirs: Vec<Dir<'a>>,
+    files: Vec<&'a ChangedFile>,
+}
+
+fn tree(files: &[ChangedFile]) -> Dir<'_> {
+    let mut root = Dir::default();
+    for f in files {
+        let mut d = &mut root;
+        let parts: Vec<&str> = f.path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            let i = match d.dirs.iter().position(|c| c.name == *part) {
+                Some(i) => i,
+                None => {
+                    let path = if d.path.is_empty() { part.to_string() } else { format!("{}/{part}", d.path) };
+                    d.dirs.push(Dir { name: part.to_string(), path, ..Default::default() });
+                    d.dirs.len() - 1
+                }
+            };
+            d = &mut d.dirs[i];
+        }
+        d.files.push(f);
+    }
+    fn tidy(d: &mut Dir) {
+        for c in &mut d.dirs {
+            tidy(c);
+            while c.files.is_empty() && c.dirs.len() == 1 {
+                let only = c.dirs.pop().unwrap();
+                c.name = format!("{}/{}", c.name, only.name);
+                c.path = only.path;
+                c.dirs = only.dirs;
+                c.files = only.files;
+            }
+        }
+        d.dirs.sort_by_key(|c| c.name.to_lowercase());
+        d.files.sort_by_key(|f| file_name(&f.path).to_lowercase());
+    }
+    tidy(&mut root);
+    root
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// Draws one file row: (ui, file, depth, folder shown after the name, order, ops).
+type RowFn<'a> = dyn FnMut(&mut Ui, &ChangedFile, usize, &str, &mut Vec<FileSel>, &mut Vec<Op>) + 'a;
+
+/// What a click in the file lists asked for.
+enum Op {
+    /// a click, with Ctrl / Shift for multiple selection
+    Click(FileSel, egui::Modifiers),
+    Stage(Vec<FileSel>),
+    Unstage(Vec<FileSel>),
+    Discard(Vec<FileSel>),
+    Toggle(String),
+}
+
+fn paths(files: &[FileSel], source: Source) -> Vec<String> {
+    files.iter().filter(|f| f.source == source).map(|f| f.path.clone()).collect()
+}
+
+impl State {
+    // ------------------------------------------------------------ source control
+
+    /// Source Control: always the local changes.
+    pub fn changes_ui(&mut self, ui: &mut Ui) {
+        self.files_pane(ui, false);
+    }
+
+    /// The files of the commit (or stash) picked in the graph.
+    pub fn commit_ui(&mut self, ui: &mut Ui) {
+        // the pane works on `order`: lend it the Commit pane's
+        std::mem::swap(&mut self.order, &mut self.commit_order);
+        self.files_pane(ui, true);
+        std::mem::swap(&mut self.order, &mut self.commit_order);
+    }
+
+    fn files_pane(&mut self, ui: &mut Ui, commit: bool) {
+        let c = Colors::of(ui);
+        let pane = Id::unique(("files-pane", commit));
+        let focused = ui.memory(|m| m.has_focus(pane));
+        let local = !commit;
+
+        // toolbar: what is shown, list / tree, refresh
+        let mut toggle_view = false;
+        let mut refresh = false;
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(6.0);
+            if icon_button(ui, Icon::Refresh, "Refresh (F5)").clicked() {
+                refresh = true;
+            }
+            let (icon, tip) = match self.settings.file_view {
+                FileView::List => (Icon::Tree, "View as Tree"),
+                FileView::Tree => (Icon::List, "View as List"),
+            };
+            if icon_button(ui, icon, tip).clicked() {
+                toggle_view = true;
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add_space(10.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                paint_icon(ui.painter(), r, Icon::Branch, c.fg_dim);
+                let what = match self.commit {
+                    _ if local => self.branch.clone(),
+                    Some(id) => self.stashes.iter().find(|s| s.id == id).map_or_else(|| id.to_string()[..8].to_string(), |s| format!("stash@{{{}}}", s.index)),
+                    None => String::new(),
+                };
+                ui.label(RichText::new(what).color(c.fg_dim));
+            });
+        });
+        if toggle_view {
+            self.settings.file_view = if self.settings.file_view == FileView::List { FileView::Tree } else { FileView::List };
+        }
+        if refresh {
+            self.reload_all();
+        }
+
+        let mut ops = Vec::new();
+        let mut order = Vec::new();
+        egui::ScrollArea::vertical().id_salt("changes-scroll").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            match self.commit {
+                _ if local => self.local_lists(ui, focused, &mut ops, &mut order),
+                Some(id) => self.commit_files(ui, id, focused, &mut ops, &mut order),
+                None => placeholder(ui, "Click a commit in the graph (or a stash) to see the files it changed."),
+            }
+        });
+        self.order = order;
+        if local
+            && let Some(i) = self.pending_row.take()
+            && !self.order.is_empty()
+        {
+            self.file = Some(self.order[i.min(self.order.len() - 1)].clone());
+        }
+        if !ops.is_empty() {
+            ui.memory_mut(|m| m.request_focus(pane));
+        }
+        for op in ops {
+            match op {
+                Op::Click(sel, mods) => self.click_file(sel, mods),
+                Op::Stage(files) => self.stage_files(&paths(&files, Source::Unstaged)),
+                Op::Unstage(files) => self.unstage_files(&paths(&files, Source::Staged)),
+                Op::Discard(files) => self.confirm_discard = Some(files),
+                Op::Toggle(key) => {
+                    if !self.collapsed.remove(&key) {
+                        self.collapsed.insert(key);
+                    }
+                }
+            }
+        }
+
+        // keyboard (like lazygit): ↑↓ / j k move, Shift extends the selection,
+        // Space stages or unstages, d / Delete discards, Ctrl+A selects all
+        if focused && self.confirm_discard.is_none() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(pane, EventFilter { vertical_arrows: true, escape: true, ..Default::default() }));
+            let (up, down, space, discard, all, escape, shift) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K),
+                    i.key_pressed(egui::Key::ArrowDown) || i.key_pressed(egui::Key::J),
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::Delete),
+                    i.modifiers.command && i.key_pressed(egui::Key::A),
+                    i.key_pressed(egui::Key::Escape),
+                    i.modifiers.shift,
+                )
+            });
+            let at = self.file.as_ref().and_then(|f| self.order.iter().position(|o| o == f));
+            let next = match at {
+                Some(i) if down && i + 1 < self.order.len() => Some(i + 1),
+                Some(i) if up && i > 0 => Some(i - 1),
+                None if (up || down) && !self.order.is_empty() => Some(0),
+                _ => None,
+            };
+            if let Some(n) = next {
+                let sel = self.order[n].clone();
+                if shift {
+                    if let Some(i) = at {
+                        self.picked.insert(self.order[i].clone());
+                    }
+                    self.picked.insert(sel.clone());
+                } else {
+                    self.picked.clear();
+                }
+                self.file = Some(sel);
+            }
+            if all {
+                self.picked = self.order.iter().cloned().collect();
+            }
+            if escape {
+                self.picked.clear();
+            }
+            if local && (space || discard) {
+                let targets = self.targets(None);
+                if space && !targets.is_empty() {
+                    self.stage_files(&paths(&targets, Source::Unstaged));
+                    self.unstage_files(&paths(&targets, Source::Staged));
+                    self.picked.clear();
+                    // stay on the same row: the next file moves up into it
+                    self.pending_row = at;
+                }
+                if discard && !targets.is_empty() {
+                    self.confirm_discard = Some(targets);
+                }
+            }
+        }
+    }
+
+    /// The selected files in display order, or the shown one. With `row`:
+    /// the selection if that row is part of it, else just that row.
+    fn targets(&self, row: Option<&FileSel>) -> Vec<FileSel> {
+        let picked: Vec<FileSel> = self.order.iter().filter(|o| self.picked.contains(o)).cloned().collect();
+        match row {
+            Some(r) if picked.len() > 1 && picked.contains(r) => picked,
+            Some(r) => vec![r.clone()],
+            None if picked.len() > 1 => picked,
+            None => self.file.iter().cloned().collect(),
+        }
+    }
+
+    /// Click: select and show; Ctrl+click: add / remove; Shift+click: range.
+    fn click_file(&mut self, sel: FileSel, mods: egui::Modifiers) {
+        if mods.shift
+            && let Some(anchor) = self.file.as_ref().and_then(|f| self.order.iter().position(|o| o == f))
+            && let Some(to) = self.order.iter().position(|o| *o == sel)
+        {
+            let (a, b) = (anchor.min(to), anchor.max(to));
+            self.picked = self.order[a..=b].iter().cloned().collect();
+            self.file = Some(sel);
+            return;
+        }
+        if mods.command {
+            if self.picked.is_empty()
+                && let Some(f) = &self.file
+            {
+                self.picked.insert(f.clone());
+            }
+            if !self.picked.remove(&sel) {
+                self.picked.insert(sel.clone());
+            }
+            self.file = Some(sel);
+            return;
+        }
+        self.picked.clear();
+        self.open(sel);
+    }
+
+    /// "Amend staged changes into …?" for the amend waiting on it.
+    pub fn confirm_amend_ui(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.confirm_amend.clone() else { return };
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let short = plan.target.to_string()[..8].to_string();
+        let summary = self.repo.summary(plan.target).unwrap_or_default();
+        let staged = self.status.staged.len();
+        let unsaved = !self.overrides().is_empty();
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("confirm-amend")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("Amend staged changes into this commit?").size(16.0).strong().color(c.fg));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&short).monospace().color(c.fg_dim));
+                ui.label(RichText::new(&summary).color(c.fg));
+            });
+            ui.add_space(2.0);
+            let files = if staged == 1 { "1 staged file".to_string() } else { format!("{staged} staged files") };
+            ui.label(RichText::new(format!("The changes in {files} become part of it; the message stays.")).color(c.fg));
+            for f in self.status.staged.iter().take(6) {
+                ui.label(RichText::new(format!("  {}", f.path)).monospace().color(c.staged()));
+            }
+            if staged > 6 {
+                ui.label(RichText::new(format!("  … and {} more", staged - 6)).color(c.fg_dim));
+            }
+            match plan.rewrites {
+                0 => ui.label(RichText::new("It's the latest commit: this is git commit --amend.").color(c.fg_dim)),
+                n => ui.label(RichText::new(format!("{} after it will be rewritten (fixup commit + autosquash rebase). Unstaged changes are kept; if the rebase would conflict, nothing changes.", if n == 1 { "1 commit".to_string() } else { format!("{n} commits") })).color(c.fg)),
+            };
+            if plan.pushed {
+                ui.label(RichText::new("This commit is already pushed: you'll need to force push afterwards.").color(c.modified));
+            }
+            if unsaved {
+                ui.label(RichText::new("Unsaved edits in the editor are not included; save them (:w) first to include them.").color(c.fg_dim));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let go = egui::Button::new(RichText::new("Amend").color(Color32::WHITE)).fill(c.focus);
+                if ui.add(go).clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Enter / Esc").small().color(c.fg_dim));
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                decided = Some(true);
+            }
+        });
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        match decided {
+            Some(true) => {
+                self.confirm_amend = None;
+                self.amend(&plan);
+            }
+            Some(false) => self.confirm_amend = None,
+            None => {}
+        }
+    }
+
+    /// "Discard changes?" for the files waiting on it.
+    pub fn confirm_discard_ui(&mut self, ctx: &egui::Context) {
+        let Some(files) = self.confirm_discard.clone() else { return };
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let status_of = |f: &FileSel| {
+            let list = if f.source == Source::Staged { &self.status.staged } else { &self.status.unstaged };
+            list.iter().find(|x| x.path == f.path).map_or('M', |x| x.status)
+        };
+        let untracked = files.iter().filter(|f| f.source == Source::Unstaged && status_of(f) == '?').count();
+        let staged = files.iter().filter(|f| f.source == Source::Staged).count();
+        let tracked = files.len() - untracked - staged;
+        let unsaved = self.overrides().iter().any(|(p, _)| files.iter().any(|f| &f.path == p));
+        let plural = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("confirm-discard")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let title = match files.as_slice() {
+                [f] if untracked == 1 => format!("Delete {}?", file_name(&f.path)),
+                [f] => format!("Discard changes in {}?", file_name(&f.path)),
+                _ => format!("Discard changes in {} files?", files.len()),
+            };
+            ui.label(RichText::new(title).size(16.0).strong().color(c.fg));
+            ui.add_space(2.0);
+            if tracked > 0 {
+                ui.label(RichText::new(format!("{}: their unstaged changes are lost.", plural(tracked, "file", "files"))).color(c.fg));
+            }
+            if untracked > 0 {
+                ui.label(RichText::new(format!("{} will be deleted from disk.", plural(untracked, "untracked file", "untracked files"))).color(c.deleted));
+            }
+            if staged > 0 {
+                ui.label(RichText::new(format!("{} go back to HEAD: staged and unstaged changes are lost, new files are deleted.", plural(staged, "staged file", "staged files"))).color(c.fg));
+            }
+            if unsaved {
+                ui.label(RichText::new("Unsaved edits of these files in the editor are lost too.").color(c.fg));
+            }
+            if files.len() > 1 {
+                ui.add_space(2.0);
+                for f in files.iter().take(8) {
+                    ui.label(RichText::new(format!("  {}", f.path)).monospace().color(c.fg_dim));
+                }
+                if files.len() > 8 {
+                    ui.label(RichText::new(format!("  … and {} more", files.len() - 8)).color(c.fg_dim));
+                }
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("This can't be undone.").strong().color(c.fg));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let verb = if untracked == files.len() { "Delete" } else { "Discard" };
+                let danger = egui::Button::new(RichText::new(verb).color(Color32::WHITE)).fill(c.deleted);
+                if ui.add(danger).clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Enter / Esc").small().color(c.fg_dim));
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                decided = Some(true);
+            }
+        });
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        match decided {
+            Some(true) => {
+                self.confirm_discard = None;
+                self.discard(&files);
+            }
+            Some(false) => self.confirm_discard = None,
+            None => {}
+        }
+    }
+
+    fn local_lists(&self, ui: &mut Ui, focused: bool, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
+        let c = Colors::of(ui);
+        // git status's own words for the two sides
+        let sections = [
+            (Source::Staged, "STAGED CHANGES", "will be committed", "staged", &self.status.staged, c.staged()),
+            (Source::Unstaged, "UNSTAGED CHANGES", "not staged for commit", "unstaged", &self.status.unstaged, c.unstaged()),
+        ];
+        let unsaved: Vec<String> = self.overrides().into_iter().map(|(p, _)| p).collect();
+        for (source, title, hint, key, files, color) in sections {
+            if source == Source::Unstaged {
+                ui.add_space(8.0);
+            }
+            let open = !self.collapsed.contains(key);
+            let header_actions: &[(Icon, &str)] = match source {
+                _ if files.is_empty() => &[],
+                Source::Staged => &[(Icon::Minus, "Unstage All Changes")],
+                _ => &[(Icon::Discard, "Discard All Changes"), (Icon::Plus, "Stage All Changes")],
+            };
+            let (toggle, action) = section_header(ui, title, files.len(), open, Accent { color: Some(color), hint }, header_actions);
+            if toggle {
+                ops.push(Op::Toggle(key.into()));
+            }
+            if let Some(a) = action {
+                let all: Vec<FileSel> = files.iter().map(|f| FileSel { source, path: f.path.clone() }).collect();
+                ops.push(match (source, a) {
+                    (Source::Staged, _) => Op::Unstage(all),
+                    (_, 0) => Op::Discard(all),
+                    _ => Op::Stage(all),
+                });
+            }
+            if !open {
+                continue;
+            }
+            if files.is_empty() {
+                let empty = match source {
+                    Source::Staged => "Nothing staged yet: stage a file with + or Space, a change with dp.",
+                    _ => "No unstaged changes.",
+                };
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(23.0);
+                    ui.add(egui::Label::new(RichText::new(empty).color(c.fg_dim)).wrap());
+                });
+                ui.add_space(5.0);
+                continue;
+            }
+            let actions: &[(Icon, &str)] = match source {
+                Source::Staged => &[(Icon::Minus, "Unstage Changes")],
+                _ => &[(Icon::Discard, "Discard Changes"), (Icon::Plus, "Stage Changes")],
+            };
+            self.file_rows(ui, files, source, key, actions, focused, &unsaved, Some(color), ops, order);
+        }
+    }
+
+    fn commit_files(&self, ui: &mut Ui, id: git2::Oid, focused: bool, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
+        let c = Colors::of(ui);
+        let (summary, meta) = match self.commits.iter().find(|x| x.id == id) {
+            Some(x) => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                (x.summary.clone(), format!("{} · {} · {}", &x.id.to_string()[..8], x.author, widgets::format_time(x.time, now)))
+            }
+            None => match self.stashes.iter().find(|s| s.id == id) {
+                Some(s) => (s.message.clone(), format!("stash@{{{}}} · {}", s.index, &id.to_string()[..8])),
+                None => (String::new(), id.to_string()[..8].to_string()),
+            },
+        };
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 2, bottom: 8 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add(egui::Label::new(RichText::new(summary).strong().color(c.fg)).wrap());
+            ui.label(RichText::new(meta).small().color(c.fg_dim));
+        });
+        let key = "commit";
+        let open = !self.collapsed.contains(key);
+        let (toggle, _) = section_header(ui, "FILES CHANGED", self.files.len(), open, Accent::default(), &[]);
+        if toggle {
+            ops.push(Op::Toggle(key.into()));
+        }
+        if open {
+            self.file_rows(ui, &self.files, Source::Commit(id), key, &[], focused, &[], None, ops, order);
+        }
+    }
+
+    /// Files as a list (name, then the folder dimmed) or as a folder tree.
+    #[allow(clippy::too_many_arguments)]
+    fn file_rows(&self, ui: &mut Ui, files: &[ChangedFile], source: Source, key: &str, actions: &[(Icon, &str)], focused: bool, unsaved: &[String], accent: Option<Color32>, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
+        let mut row = |ui: &mut Ui, f: &ChangedFile, depth: usize, detail: &str, order: &mut Vec<FileSel>, ops: &mut Vec<Op>| {
+            let sel = FileSel { source, path: f.path.clone() };
+            let selected = self.file.as_ref() == Some(&sel) || self.picked.contains(&sel);
+            let mut name = file_name(&f.path).to_string();
+            if source == Source::Unstaged && unsaved.contains(&f.path) {
+                name.push_str(" ●");
+            }
+            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
+            // buttons and the menu act on the selection when this row is in it
+            let targets = || self.targets(Some(&sel));
+            match (source, action) {
+                (Source::Staged, Some(_)) => ops.push(Op::Unstage(targets())),
+                (_, Some(0)) => ops.push(Op::Discard(targets())),
+                (_, Some(_)) => ops.push(Op::Stage(targets())),
+                (_, None) if resp.clicked() => ops.push(Op::Click(sel.clone(), ui.input(|i| i.modifiers))),
+                _ => {}
+            }
+            // right-clicking outside the selection selects that row first
+            if resp.secondary_clicked() && !(selected && self.picked.len() > 1) {
+                ops.push(Op::Click(sel.clone(), egui::Modifiers::NONE));
+            }
+            resp.context_menu(|ui| {
+                let t = targets();
+                let n = if t.len() > 1 { format!(" ({} files)", t.len()) } else { String::new() };
+                if !matches!(source, Source::Commit(_)) {
+                    if t.iter().any(|x| x.source == Source::Unstaged) && ui.button(format!("Stage Changes{n}")).clicked() {
+                        ops.push(Op::Stage(t.clone()));
+                    }
+                    if t.iter().any(|x| x.source == Source::Staged) && ui.button(format!("Unstage Changes{n}")).clicked() {
+                        ops.push(Op::Unstage(t.clone()));
+                    }
+                    if ui.button(format!("Discard Changes{n}…")).clicked() {
+                        ops.push(Op::Discard(t.clone()));
+                    }
+                    ui.separator();
+                }
+                if t.len() == 1 && ui.button("Open Changes").clicked() {
+                    ops.push(Op::Click(sel.clone(), egui::Modifiers::NONE));
+                }
+                if ui.button("Copy Relative Path").clicked() {
+                    ui.ctx().copy_text(t.iter().map(|x| x.path.as_str()).collect::<Vec<_>>().join("\n"));
+                }
+                if let Some(root) = self.repo.workdir()
+                    && ui.button("Copy Path").clicked()
+                {
+                    ui.ctx().copy_text(t.iter().map(|x| root.join(&x.path).display().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+            });
+            order.push(sel);
+        };
+        if self.settings.file_view == FileView::List {
+            for f in files {
+                row(ui, f, 0, parent(&f.path), order, ops);
+            }
+            return;
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn walk(ui: &mut Ui, d: &Dir, depth: usize, key: &str, accent: Option<Color32>, collapsed: &std::collections::HashSet<String>, row: &mut RowFn, order: &mut Vec<FileSel>, ops: &mut Vec<Op>) {
+            for sub in &d.dirs {
+                let k = format!("{key}:{}", sub.path);
+                let open = !collapsed.contains(&k);
+                if dir_row(ui, &sub.name, depth, open, accent) {
+                    ops.push(Op::Toggle(k));
+                }
+                if open {
+                    walk(ui, sub, depth + 1, key, accent, collapsed, row, order, ops);
+                }
+            }
+            for f in &d.files {
+                row(ui, f, depth, "", order, ops);
+            }
+        }
+        walk(ui, &tree(files), 0, key, accent, &self.collapsed, &mut row, order, ops);
+    }
+
+    // ------------------------------------------------------------ graph
+
+    pub fn graph_ui(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        let full = ui.available_rect_before_wrap();
+        let wide = full.width() > 640.0;
+        let lanes = self.rows.iter().map(|r| r.width).max().unwrap_or(1).min(12);
+        let graph_w = (lanes as f32 * LANE_W + 14.0).max(64.0);
+        let (date_w, author_w, hash_w) = if wide { (120.0, 140.0, 78.0) } else { (0.0, 0.0, 0.0) };
+        let cols = move |r: Rect| {
+            let hash_x = r.right() - hash_w;
+            let author_x = hash_x - author_w;
+            let date_x = author_x - date_w;
+            (r.left() + graph_w, date_x, author_x, hash_x)
+        };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+
+        // branch picker: all branches, or the history of one branch / tag / commit
+        let mut pick: Option<Option<String>> = None;
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(8.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            paint_icon(ui.painter(), r, Icon::Branch, c.fg_dim);
+            let label = self.graph_focus.clone().unwrap_or_else(|| "All branches".into());
+            let combo = egui::ComboBox::from_id_salt("graph-focus")
+                .width(280.0)
+                .height(440.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    pick = self.branch_picker(ui);
+                    if pick.is_some() {
+                        ui.close();
+                    }
+                });
+            if std::mem::take(&mut self.open_picker) {
+                egui::Popup::open_id(ui.ctx(), combo.response.id.with("popup"));
+            }
+            combo.response.on_hover_text("Show the history of one branch, tag or commit");
+            if self.graph_focus.is_some() {
+                if ui.button("Show All Branches").clicked() {
+                    pick = Some(None);
+                }
+                ui.label(RichText::new(format!("{} commits", self.commits.len())).color(c.fg_dim));
+            }
+            if let Some(n) = &self.focus_notice {
+                ui.label(RichText::new(n).color(c.modified));
+            }
+        });
+
+        // column headers
+        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+        {
+            let p = ui.painter_at(head);
+            let (desc_x, date_x, author_x, hash_x) = cols(head);
+            let font = FontId::proportional(11.5);
+            let y = head.center().y;
+            p.text(Pos2::new(head.left() + 8.0, y), Align2::LEFT_CENTER, "Graph", font.clone(), c.fg_dim);
+            p.text(Pos2::new(desc_x, y), Align2::LEFT_CENTER, "Description", font.clone(), c.fg_dim);
+            if wide {
+                p.text(Pos2::new(date_x, y), Align2::LEFT_CENTER, "Date", font.clone(), c.fg_dim);
+                p.text(Pos2::new(author_x, y), Align2::LEFT_CENTER, "Author", font.clone(), c.fg_dim);
+                p.text(Pos2::new(hash_x, y), Align2::LEFT_CENTER, "Commit", font, c.fg_dim);
+            }
+            p.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, c.border));
+        }
+
+        let row_bg = |ui: &Ui, rect: Rect, selected: bool, hovered: bool| {
+            if selected {
+                ui.painter().rect_filled(rect, 0.0, c.list_active);
+            } else if hovered {
+                ui.painter().rect_filled(rect, 0.0, c.list_hover);
+            }
+        };
+
+        // local changes, pinned above the history
+        let (staged, unstaged) = (self.status.staged.len(), self.status.unstaged.len());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GRAPH_ROW_H), Sense::click());
+        let selected = self.selected == Some(Selection::Local);
+        row_bg(ui, rect, selected, resp.hovered());
+        let p = ui.painter_at(rect);
+        let mid = rect.center().y;
+        let lane0 = rect.left() + 8.0 + self.rows.first().map_or(0, |r| r.lane) as f32 * LANE_W;
+        p.circle_stroke(Pos2::new(lane0, mid), 4.0, Stroke::new(1.5, c.fg_dim));
+        let (desc_x, ..) = cols(rect);
+        let fg = if selected { c.list_active_fg } else { c.fg };
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        if staged + unstaged == 0 {
+            p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Working tree clean", body, fg);
+        } else {
+            let r = p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Uncommitted Changes", body, fg);
+            let mut x = r.right() + 12.0;
+            for (n, word, color) in [(staged, "staged", c.staged()), (unstaged, "unstaged", c.unstaged())] {
+                if n > 0 {
+                    p.circle_filled(Pos2::new(x + 4.0, mid), 4.0, color);
+                    let r = p.text(Pos2::new(x + 12.0, mid), Align2::LEFT_CENTER, format!("{n} {word}"), FontId::proportional(12.0), if selected { fg } else { color });
+                    x = r.right() + 12.0;
+                }
+            }
+        }
+        if resp.clicked() {
+            self.select(Selection::Local);
+            self.show = Some(Tab::Changes);
+        }
+
+        let mut clicked = None;
+        let mut amend_into = None;
+        egui::ScrollArea::vertical().id_salt("graph-scroll").auto_shrink(false).show_rows(ui, GRAPH_ROW_H, self.commits.len(), |ui, range| {
+            for i in range {
+                let (commit, row) = (&self.commits[i], &self.rows[i]);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GRAPH_ROW_H), Sense::click());
+                let selected = self.selected == Some(Selection::Commit(commit.id));
+                row_bg(ui, rect, selected, resp.hovered());
+                let p = ui.painter_at(rect);
+                let (desc_x, date_x, author_x, hash_x) = cols(rect);
+                let gp = p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(desc_x - 4.0, rect.bottom())));
+                let x = |lane: usize| rect.left() + 8.0 + lane as f32 * LANE_W;
+                let (top, mid, bottom) = (rect.top(), rect.center().y, rect.bottom());
+                let color = |lane: usize| LANE_COLORS[lane % LANE_COLORS.len()];
+                for &(a, b) in &row.edges_in {
+                    gp.line_segment([Pos2::new(x(a), top), Pos2::new(x(b), mid)], Stroke::new(1.5, color(a)));
+                }
+                for &(a, b) in &row.edges_out {
+                    gp.line_segment([Pos2::new(x(a), mid), Pos2::new(x(b), bottom)], Stroke::new(1.5, color(b)));
+                }
+                gp.circle_filled(Pos2::new(x(row.lane), mid), 4.0, color(row.lane));
+
+                let body = egui::TextStyle::Body.resolve(ui.style());
+                let fg = if selected { c.list_active_fg } else { c.fg };
+                let dim = if selected { c.list_active_fg.gamma_multiply(0.8) } else { c.fg_dim };
+                let dp = p.with_clip_rect(Rect::from_min_max(Pos2::new(desc_x, top), Pos2::new(date_x - 8.0, bottom)));
+                let mut tx = desc_x;
+                for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
+                    tx += ref_badge(&dp, Pos2::new(tx, mid), &r.name, r.kind, &c) + 5.0;
+                }
+                dp.text(Pos2::new(tx, mid), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
+                if wide {
+                    let small = FontId::proportional(12.0);
+                    p.with_clip_rect(Rect::from_min_max(Pos2::new(date_x, top), Pos2::new(author_x - 8.0, bottom))).text(Pos2::new(date_x, mid), Align2::LEFT_CENTER, widgets::format_time(commit.time, now), small.clone(), dim);
+                    p.with_clip_rect(Rect::from_min_max(Pos2::new(author_x, top), Pos2::new(hash_x - 8.0, bottom))).text(Pos2::new(author_x, mid), Align2::LEFT_CENTER, &commit.author, small, dim);
+                    p.text(Pos2::new(hash_x, mid), Align2::LEFT_CENTER, &commit.id.to_string()[..8], FontId::monospace(12.0), dim);
+                }
+                if resp.clicked() {
+                    clicked = Some(commit.id);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Show History of This Commit").clicked() {
+                        pick = Some(Some(commit.id.to_string()[..10].to_string()));
+                        ui.close();
+                    }
+                    for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
+                        if ui.button(format!("Show History of {}", r.name)).clicked() {
+                            pick = Some(Some(r.name.clone()));
+                            ui.close();
+                        }
+                    }
+                    if self.graph_focus.is_some() && ui.button("Show All Branches").clicked() {
+                        pick = Some(None);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let staged = self.status.staged.len();
+                    let amend = egui::Button::new("Amend Staged Changes into This Commit…").shortcut_text("Shift+A");
+                    let r = ui.add_enabled(staged > 0, amend).on_disabled_hover_text("Stage some changes first");
+                    if r.clicked() {
+                        amend_into = Some(commit.id);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Copy Commit Hash").clicked() {
+                        ui.ctx().copy_text(commit.id.to_string());
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(id) = clicked {
+            self.select(Selection::Commit(id));
+            self.show = Some(Tab::Commit);
+        }
+        // Shift+A over the graph (like lazygit): amend into the selected commit
+        let shift_a = ui.rect_contains_pointer(full) && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none()) && ui.input(|i| i.modifiers.shift_only() && i.key_pressed(egui::Key::A));
+        if shift_a && let Some(Selection::Commit(id)) = self.selected && self.commits.iter().any(|c| c.id == id) {
+            amend_into = Some(id);
+        }
+        if let Some(id) = amend_into {
+            self.request_amend(id);
+        }
+        if let Some(rev) = pick {
+            self.focus_query.clear();
+            self.focus_graph(rev);
+        }
+    }
+
+    /// The picker's popup: a search box, then branches, remote branches and
+    /// tags matching it, or the commit a typed revision names.
+    fn branch_picker(&mut self, ui: &mut Ui) -> Option<Option<String>> {
+        let c = Colors::of(ui);
+        let edit = ui.add(egui::TextEdit::singleline(&mut self.focus_query).hint_text("Branch, tag or commit (abc123, HEAD~3)").desired_width(f32::INFINITY));
+        edit.request_focus();
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let query = self.focus_query.trim().to_string();
+        let q = query.to_lowercase();
+        ui.add_space(4.0);
+        if q.is_empty() && ui.selectable_label(self.graph_focus.is_none(), "All branches").clicked() {
+            return Some(None);
+        }
+
+        let mut groups: [(&str, Vec<&str>); 3] = [("Branches", vec![]), ("Remote Branches", vec![]), ("Tags", vec![])];
+        for r in self.refs.values().flatten() {
+            if !r.name.to_lowercase().contains(&q) {
+                continue;
+            }
+            let g = match r.kind {
+                RefKind::Head | RefKind::Branch => 0,
+                RefKind::Remote => 1,
+                RefKind::Tag => 2,
+            };
+            groups[g].1.push(&r.name);
+        }
+        let mut first = None;
+        let mut picked = None;
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            for (title, names) in &mut groups {
+                if names.is_empty() {
+                    continue;
+                }
+                names.sort_by_key(|n| n.to_lowercase());
+                names.dedup();
+                ui.add_space(4.0);
+                ui.label(RichText::new(*title).small().color(c.fg_dim));
+                for name in names.iter() {
+                    first.get_or_insert(name.to_string());
+                    let current = self.graph_focus.as_deref() == Some(*name);
+                    if ui.selectable_label(current, *name).clicked() {
+                        picked = Some(Some(name.to_string()));
+                    }
+                }
+            }
+        });
+        if picked.is_some() {
+            return picked;
+        }
+
+        // not a branch or tag: any revision git understands
+        let exact = groups.iter().any(|(_, names)| names.iter().any(|n| n.eq_ignore_ascii_case(&query)));
+        if !query.is_empty() && !exact {
+            ui.add_space(4.0);
+            match self.repo.resolve(&query) {
+                Ok(id) => {
+                    let summary = self.repo.summary(id).unwrap_or_default();
+                    ui.label(RichText::new("Commit").small().color(c.fg_dim));
+                    if ui.selectable_label(false, format!("{}  {summary}", &id.to_string()[..8])).clicked() || (enter && first.is_none()) {
+                        return Some(Some(query));
+                    }
+                }
+                Err(_) if first.is_none() => {
+                    ui.label(RichText::new("No branch, tag or commit by that name").color(c.fg_dim));
+                }
+                Err(_) => {}
+            }
+        }
+        if enter && let Some(name) = first {
+            return Some(Some(name));
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ stashes
+
+    pub fn stashes_ui(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        ui.add_space(4.0);
+        if self.stashes.is_empty() {
+            egui::Frame::NONE.inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.label(RichText::new("No stashes. `git stash` keeps local changes here for later.").color(c.fg_dim));
+            });
+            return;
+        }
+        let mut clicked = None;
+        egui::ScrollArea::vertical().id_salt("stash-scroll").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for s in &self.stashes {
+                let selected = self.selected == Some(Selection::Commit(s.id));
+                if text_row(ui, &format!("stash@{{{}}}", s.index), &s.message, selected, true).clicked() {
+                    clicked = Some(s.id);
+                }
+            }
+        });
+        if let Some(id) = clicked {
+            self.select(Selection::Commit(id));
+            self.show = Some(Tab::Commit);
+        }
+    }
+
+    // ------------------------------------------------------------ settings
+
+    pub fn settings_ui(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        let fonts = self.fonts.get_or_insert_with(Fonts::scan);
+        let s = &mut self.settings;
+        let mut reset_layout = false;
+        egui::ScrollArea::vertical().id_salt("settings-scroll").auto_shrink(false).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(Margin { left: 32, right: 32, top: 20, bottom: 24 }).show(ui, |ui| {
+                ui.set_max_width(760.0);
+                ui.label(RichText::new("Settings").size(22.0).color(c.fg));
+                ui.label(RichText::new("Changes apply right away and are saved to ~/.config/graphite.").color(c.fg_dim));
+
+                group(ui, &c, "Appearance");
+                setting(ui, &c, "Appearance", "Color Theme", "The colours of the whole window.", |ui| {
+                    egui::ComboBox::from_id_salt("theme")
+                        .width(320.0)
+                        .selected_text(match s.theme {
+                            Theme::Dark => "Dark Modern",
+                            Theme::Light => "Light Modern",
+                            Theme::System => "Follow the system",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.theme, Theme::Dark, "Dark Modern");
+                            ui.selectable_value(&mut s.theme, Theme::Light, "Light Modern");
+                            ui.selectable_value(&mut s.theme, Theme::System, "Follow the system");
+                        });
+                });
+                setting(ui, &c, "Appearance", "Font Family", "The font of the panes, tabs and menus.", |ui| {
+                    font_combo(ui, "ui-font", &mut s.ui_font, &fonts.all, "Built-in (Ubuntu Light)");
+                });
+                setting(ui, &c, "Appearance", "Font Size", "The size of that font, in points.", |ui| {
+                    ui.add(egui::DragValue::new(&mut s.ui_font_size).range(9.0..=24.0).speed(0.1).fixed_decimals(0));
+                });
+
+                group(ui, &c, "Editor");
+                setting(ui, &c, "Editor", "Font Family", "The font of the diff editor. Only monospaced fonts are listed.", |ui| {
+                    font_combo(ui, "editor-font", &mut s.editor_font, &fonts.mono, "Built-in (Hack)");
+                });
+                setting(ui, &c, "Editor", "Font Size", "The size of the diff editor's font, in points.", |ui| {
+                    ui.add(egui::DragValue::new(&mut s.editor_font_size).range(8.0..=32.0).speed(0.1).fixed_decimals(0));
+                });
+                setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
+                    ui.checkbox(&mut s.vim, "Enable Vim key bindings");
+                });
+
+                group(ui, &c, "Source Control");
+                setting(ui, &c, "Source Control", "View Mode", "Show changed files as a flat list or as a folder tree.", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut s.file_view, FileView::List, "List");
+                        ui.radio_value(&mut s.file_view, FileView::Tree, "Tree");
+                    });
+                });
+
+                group(ui, &c, "Layout");
+                setting(ui, &c, "Layout", "Panes", "Drag a pane by its tab: drop it on an edge of another pane to split it there (left, right, top or bottom), or on a tab bar to stack it. The activity bar on the left brings closed panes back.", |ui| {
+                    if ui.button("Reset Pane Layout").clicked() {
+                        reset_layout = true;
+                    }
+                });
+            });
+        });
+        if reset_layout {
+            self.reset_layout = true;
+        }
+    }
+
+    // ------------------------------------------------------------ status bar
+
+    pub fn status_bar(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        let rect = ui.max_rect();
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 0.0, c.sidebar_bg);
+        p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, c.border));
+        let font = FontId::proportional(12.0);
+        let y = rect.center().y;
+        let mut x = rect.left() + 10.0;
+        // an item: optional icon or coloured dot, then text
+        let mut item = |icon: Option<Icon>, dot: Option<Color32>, text: &str, color: Color32| {
+            if let Some(d) = dot {
+                p.circle_filled(Pos2::new(x + 4.0, y), 3.5, d);
+                x += 12.0;
+            }
+            if let Some(icon) = icon {
+                paint_icon(&p, Rect::from_center_size(Pos2::new(x + 7.0, y), Vec2::splat(14.0)), icon, color);
+                x += 18.0;
+            }
+            let r = p.text(Pos2::new(x, y), Align2::LEFT_CENTER, text, font.clone(), color);
+            x = r.right() + 14.0;
+        };
+        item(Some(Icon::Branch), None, &self.branch, c.fg);
+        let (st, un) = (self.status.staged.len(), self.status.unstaged.len());
+        for (n, word, color) in [(st, "staged", c.staged()), (un, "unstaged", c.unstaged())] {
+            if n > 0 {
+                item(None, Some(color), &format!("{n} {word}"), c.fg);
+            }
+        }
+        let status = self.diff.as_ref().map(|(_, d)| d.status());
+        if let Some(s) = &status {
+            if !s.mode.is_empty() {
+                item(None, None, &format!("-- {} --", s.mode), c.fg);
+            }
+            if let Some(cmd) = &s.command {
+                item(None, None, cmd, c.fg);
+            } else if let Some(m) = &s.message {
+                item(None, None, m, c.fg_dim);
+            }
+        }
+        if let Some(e) = &self.error {
+            item(None, None, e, c.conflict);
+        }
+
+        let Some(s) = status else { return };
+        let mut x = rect.right() - 10.0;
+        for text in [s.hints, &s.change, &s.position, &s.pending] {
+            if text.is_empty() {
+                continue;
+            }
+            let r = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font.clone(), c.fg);
+            x = r.left() - 16.0;
+        }
+    }
+}
+
+const LANE_COLORS: [Color32; 6] = [
+    Color32::from_rgb(0x4e, 0x9a, 0xf0),
+    Color32::from_rgb(0xe0, 0x8a, 0x3c),
+    Color32::from_rgb(0x5c, 0xb8, 0x6a),
+    Color32::from_rgb(0xc0, 0x6c, 0xd8),
+    Color32::from_rgb(0xd8, 0x5a, 0x5a),
+    Color32::from_rgb(0x3c, 0xb8, 0xb0),
+];
+
+/// A branch / tag label; returns its width.
+fn ref_badge(p: &egui::Painter, left_center: Pos2, name: &str, kind: RefKind, c: &Colors) -> f32 {
+    let color = match kind {
+        RefKind::Head | RefKind::Branch => c.ref_branch,
+        RefKind::Remote => c.ref_remote,
+        RefKind::Tag => c.ref_tag,
+    };
+    let text = if kind == RefKind::Tag { format!("🏷 {name}") } else { name.to_string() };
+    let (fill, fg) = if kind == RefKind::Head { (color, Color32::WHITE) } else { (color.gamma_multiply(0.22), if c.dark { color.gamma_multiply(1.6) } else { color }) };
+    let g = p.layout_no_wrap(text, FontId::proportional(11.5), fg);
+    let w = g.size().x + 10.0;
+    let r = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - 8.5), Vec2::new(w, 17.0));
+    p.rect_filled(r, 3.0, fill);
+    if kind != RefKind::Head {
+        p.rect_stroke(r, 3.0, Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    }
+    p.galley(Pos2::new(r.left() + 5.0, r.center().y - g.size().y / 2.0), g, fg);
+    w
+}
+
+fn group(ui: &mut Ui, c: &Colors, title: &str) {
+    ui.add_space(22.0);
+    ui.label(RichText::new(title).size(16.0).strong().color(c.fg));
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, c.border);
+}
+
+/// One setting, laid out like VS Code's settings editor.
+fn setting(ui: &mut Ui, c: &Colors, category: &str, title: &str, description: &str, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(14.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.label(RichText::new(format!("{category}: ")).color(c.fg));
+        ui.label(RichText::new(title).strong().color(c.fg));
+    });
+    ui.add(egui::Label::new(RichText::new(description).color(c.fg_dim)).wrap());
+    ui.add_space(2.0);
+    add(ui);
+}
+
+fn font_combo(ui: &mut Ui, id: &str, value: &mut String, families: &[String], builtin: &str) {
+    let shown = if value.is_empty() { builtin.to_string() } else { value.clone() };
+    egui::ComboBox::from_id_salt(id).width(320.0).height(420.0).selected_text(shown).show_ui(ui, |ui| {
+        ui.selectable_value(value, String::new(), builtin);
+        for f in families {
+            ui.selectable_value(value, f.clone(), f);
+        }
+    });
+}
+
+/// The activity bar; returns the pane whose icon was clicked.
+pub fn activity_bar(ui: &mut Ui, visible: &[Tab]) -> Option<Tab> {
+    let c = Colors::of(ui);
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, c.activity_bg);
+    ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, c.border));
+    let items = [(Icon::SourceControl, Tab::Changes, "Source Control"), (Icon::Graph, Tab::Graph, "Graph"), (Icon::Commit, Tab::Commit, "Commit"), (Icon::Stash, Tab::Stashes, "Stashes"), (Icon::Diff, Tab::Diff, "Diff")];
+    let mut clicked = None;
+    let mut slot = |ui: &mut Ui, r: Rect, icon: Icon, tab: Tab, tip: &str| {
+        let resp = ui.interact(r, Id::unique(("activity", tab)), Sense::click()).on_hover_text(tip);
+        let active = visible.contains(&tab);
+        if active {
+            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(2.0, r.height())), 0.0, c.accent);
+        }
+        let color = if active || resp.hovered() { c.activity_fg } else { c.activity_inactive };
+        paint_icon(ui.painter(), r.shrink(12.0), icon, color);
+        if resp.clicked() {
+            clicked = Some(tab);
+        }
+    };
+    for (i, (icon, tab, tip)) in items.into_iter().enumerate() {
+        let r = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + i as f32 * 48.0), Vec2::splat(48.0));
+        slot(ui, r, icon, tab, tip);
+    }
+    let r = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - 52.0), Vec2::splat(48.0));
+    slot(ui, r, Icon::Settings, Tab::Settings, "Settings");
+    clicked
+}
