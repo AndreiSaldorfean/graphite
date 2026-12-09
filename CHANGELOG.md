@@ -4,6 +4,30 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Merge editor for conflicted files, like VS Code's: Incoming and Current
+  side by side with their changes against the base, the Result (the working
+  file, editable with Vim keys) below. Accept Current, Incoming, Both or Base
+  per conflict (or for all), take a whole side's file, reset to git's merge,
+  then Mark as Resolved. Conflicts git joined together stay linked to both
+  sides' changes.
+- Merges, rebases, cherry-picks and reverts that stop on conflicts: a banner
+  in Source Control with Commit Merge / Continue and Abort, a MERGE CHANGES
+  section, and the state in the graph and status bar.
+- Merge a branch into the current one from the graph's menu.
+- Remove files (right-click in the Commit pane, several at once too) or
+  single changes (the − button in a commit's diff) from a commit: keep them
+  as local changes, or delete them permanently. Later commits are replayed on
+  top in memory; if one depends on the change, nothing changes.
+- Compare two branches, tags or commits (Graph → Compare…, "Select for
+  Compare" / "Compare with Selected", "Compare with <branch>"): since they
+  diverged (merge base, like GitHub) or tree against tree, with ahead / behind
+  counts, in the Commit pane. It shows the commits (git log both ways: on the
+  compare side only, and on the base side only), each opening up to its own
+  files, and the changed files (git diff).
+
 ## [0.1.0] - 2026-12-10
 
 The first release.

@@ -7,6 +7,7 @@ mod buffer;
 mod devshot;
 mod diff;
 mod graph;
+mod merge;
 mod repo;
 mod settings;
 mod ui;

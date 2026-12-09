@@ -56,6 +56,8 @@ pub enum Request {
     Unstage { n: [usize; 2], lines: Vec<String>, new_count: usize },
     /// write the working-tree buffer to disk
     Save,
+    /// take a change out of the commit: its lines `n` become `lines`
+    RemoveFromCommit { n: [usize; 2], lines: Vec<String> },
 }
 
 /// A run of changed rows as line ranges on both sides (0-based, half-open).
@@ -71,6 +73,8 @@ pub struct DiffView {
     idx: usize,
     path: String,
     pub kind: DiffKind,
+    /// a commit in HEAD's history: its changes can be taken out of it
+    pub removable: bool,
     rows: Vec<Row>,
     starts: Vec<usize>,
     hunks: Vec<Hunk>,
@@ -184,6 +188,7 @@ impl DiffView {
             edited_at: None,
             requested_version: None,
             hovered_button: None,
+            removable: false,
             font_size: 13.0,
             clipboard: None,
             dragging: false,
@@ -543,63 +548,14 @@ impl DiffView {
         if !focused {
             return;
         }
-        let events = ui.input(|i| i.events.clone());
-        for e in events {
-            let key = match e {
-                Event::Text(s) => {
-                    for ch in s.chars() {
-                        self.key(Key::Char(ch), m);
-                    }
-                    continue;
-                }
-                Event::Copy => Key::Ctrl('c'),
-                Event::Cut => Key::Ctrl('x'),
-                Event::Paste(text) => {
-                    self.edit(m, |vim, buf, cur| vim.paste(&text, buf, cur));
-                    continue;
-                }
-                Event::Key { key, pressed: true, modifiers, .. } => match key {
-                    // VS Code's next / previous change
-                    egui::Key::F7 => {
-                        self.goto_change(!modifiers.shift, 1, m);
-                        continue;
-                    }
-                    egui::Key::ArrowLeft if modifiers.shift => Key::ShiftLeft,
-                    egui::Key::ArrowRight if modifiers.shift => Key::ShiftRight,
-                    egui::Key::ArrowUp if modifiers.shift => Key::ShiftUp,
-                    egui::Key::ArrowDown if modifiers.shift => Key::ShiftDown,
-                    egui::Key::Home if modifiers.shift => Key::ShiftHome,
-                    egui::Key::End if modifiers.shift => Key::ShiftEnd,
-                    egui::Key::ArrowLeft if modifiers.ctrl => Key::WordLeft,
-                    egui::Key::ArrowRight if modifiers.ctrl => Key::WordRight,
-                    egui::Key::Escape => Key::Esc,
-                    egui::Key::Enter => Key::Enter,
-                    egui::Key::Backspace => Key::Backspace,
-                    egui::Key::Delete => Key::Delete,
-                    egui::Key::Tab => Key::Tab,
-                    egui::Key::ArrowUp => Key::Up,
-                    egui::Key::ArrowDown => Key::Down,
-                    egui::Key::ArrowLeft => Key::Left,
-                    egui::Key::ArrowRight => Key::Right,
-                    egui::Key::PageUp => Key::PageUp,
-                    egui::Key::PageDown => Key::PageDown,
-                    egui::Key::Home => Key::Home,
-                    egui::Key::End => Key::End,
-                    // Ctrl-[ is Esc in Vim
-                    egui::Key::OpenBracket if modifiers.ctrl => Key::Esc,
-                    k if modifiers.ctrl => match k.name().chars().next() {
-                        Some(c) if k.name().len() == 1 && modifiers.shift => Key::Ctrl(c.to_ascii_uppercase()),
-                        Some(c) if k.name().len() == 1 => Key::Ctrl(c.to_ascii_lowercase()),
-                        _ => continue,
-                    },
-                    _ => continue,
-                },
-                _ => continue,
-            };
-            self.key(key, m);
+        for input in key_inputs(ui) {
+            match input {
+                KeyInput::Key(key) => self.key(key, m),
+                KeyInput::Paste(text) => self.edit(m, |vim, buf, cur| vim.paste(&text, buf, cur)),
+                KeyInput::F7 { back } => self.goto_change(!back, 1, m),
+            }
         }
     }
-
     fn key(&mut self, key: Key, m: &Metrics) {
         let page = m.page_rows();
         self.edit(m, |vim, buf, cur| vim.feed(key, buf, cur, page));
@@ -773,6 +729,9 @@ impl DiffView {
                 self.message = Some("unstaged".into());
             }
             (DiffKind::Staged, false) => self.message = Some("HEAD can't be changed here".into()),
+            (DiffKind::Commit, _) if self.removable => {
+                self.requests.push(Request::RemoveFromCommit { n: h.n, lines: old });
+            }
             (DiffKind::Commit, _) => self.message = Some("read-only: this is history".into()),
         }
     }
@@ -842,6 +801,7 @@ impl DiffView {
         match self.kind {
             DiffKind::Unstaged => &["+", "↶"],
             DiffKind::Staged => &["−"],
+            DiffKind::Commit if self.removable => &["−"],
             DiffKind::Commit => &[],
         }
     }
@@ -1183,9 +1143,77 @@ impl DiffView {
     }
 }
 
+
+/// Keyboard input for an editor, as Vim keys.
+pub(crate) enum KeyInput {
+    Key(Key),
+    Paste(String),
+    /// F7 / Shift+F7: VS Code's next / previous change
+    F7 { back: bool },
+}
+
+/// This frame's keyboard events as editor input.
+pub(crate) fn key_inputs(ui: &Ui) -> Vec<KeyInput> {
+    ui.input(|i| {
+        let mut out = Vec::new();
+        for e in &i.events {
+            let key = match e.clone() {
+                Event::Text(s) => {
+                    out.extend(s.chars().map(|ch| KeyInput::Key(Key::Char(ch))));
+                    continue;
+                }
+                Event::Copy => Key::Ctrl('c'),
+                Event::Cut => Key::Ctrl('x'),
+                Event::Paste(text) => {
+                    out.push(KeyInput::Paste(text));
+                    continue;
+                }
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    egui::Key::F7 => {
+                        out.push(KeyInput::F7 { back: modifiers.shift });
+                        continue;
+                    }
+                    egui::Key::ArrowLeft if modifiers.shift => Key::ShiftLeft,
+                    egui::Key::ArrowRight if modifiers.shift => Key::ShiftRight,
+                    egui::Key::ArrowUp if modifiers.shift => Key::ShiftUp,
+                    egui::Key::ArrowDown if modifiers.shift => Key::ShiftDown,
+                    egui::Key::Home if modifiers.shift => Key::ShiftHome,
+                    egui::Key::End if modifiers.shift => Key::ShiftEnd,
+                    egui::Key::ArrowLeft if modifiers.ctrl => Key::WordLeft,
+                    egui::Key::ArrowRight if modifiers.ctrl => Key::WordRight,
+                    egui::Key::Escape => Key::Esc,
+                    egui::Key::Enter => Key::Enter,
+                    egui::Key::Backspace => Key::Backspace,
+                    egui::Key::Delete => Key::Delete,
+                    egui::Key::Tab => Key::Tab,
+                    egui::Key::ArrowUp => Key::Up,
+                    egui::Key::ArrowDown => Key::Down,
+                    egui::Key::ArrowLeft => Key::Left,
+                    egui::Key::ArrowRight => Key::Right,
+                    egui::Key::PageUp => Key::PageUp,
+                    egui::Key::PageDown => Key::PageDown,
+                    egui::Key::Home => Key::Home,
+                    egui::Key::End => Key::End,
+                    // Ctrl-[ is Esc in Vim
+                    egui::Key::OpenBracket if modifiers.ctrl => Key::Esc,
+                    k if modifiers.ctrl => match k.name().chars().next() {
+                        Some(c) if k.name().len() == 1 && modifiers.shift => Key::Ctrl(c.to_ascii_uppercase()),
+                        Some(c) if k.name().len() == 1 => Key::Ctrl(c.to_ascii_lowercase()),
+                        _ => continue,
+                    },
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            out.push(KeyInput::Key(key));
+        }
+        out
+    })
+}
+
 /// The selected columns of `line` (end exclusive; one past the length
 /// means the newline is selected too).
-fn selected_cols(sel: &Selection, line: usize, text: &str) -> Option<(usize, usize)> {
+pub(crate) fn selected_cols(sel: &Selection, line: usize, text: &str) -> Option<(usize, usize)> {
     if line < sel.from.0 || line > sel.to.0 {
         return None;
     }
@@ -1223,7 +1251,7 @@ fn seg_text_eq(segs: &[Seg], text: &str) -> bool {
     rest.is_empty()
 }
 
-fn display_col(line: &str, col: usize) -> usize {
+pub(crate) fn display_col(line: &str, col: usize) -> usize {
     let mut d = 0;
     for ch in line.chars().take(col) {
         d += if ch == '\t' { TAB - d % TAB } else { 1 };
@@ -1231,7 +1259,7 @@ fn display_col(line: &str, col: usize) -> usize {
     d
 }
 
-fn char_at_display_col(line: &str, target: usize) -> usize {
+pub(crate) fn char_at_display_col(line: &str, target: usize) -> usize {
     let mut d = 0;
     for (i, ch) in line.chars().enumerate() {
         d += if ch == '\t' { TAB - d % TAB } else { 1 };
@@ -1244,6 +1272,10 @@ fn char_at_display_col(line: &str, target: usize) -> usize {
 
 /// One line's highlight segments as a layout job (tabs expanded).
 fn job(segs: &[Seg], m: &Metrics, pal: &Palette, italic: bool) -> LayoutJob {
+    seg_job(segs, &m.font, m.rh, pal, italic)
+}
+
+pub(crate) fn seg_job(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     let mut col = 0;
     for (text, diff, syn) in segs {
@@ -1268,7 +1300,7 @@ fn job(segs: &[Seg], m: &Metrics, pal: &Palette, italic: bool) -> LayoutJob {
             "mov" => pal.mov_text,
             _ => Color32::TRANSPARENT,
         };
-        let format = TextFormat { font_id: m.font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(m.rh), ..Default::default() };
+        let format = TextFormat { font_id: font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(rh), ..Default::default() };
         job.append(&s, 0.0, format);
     }
     job
@@ -1359,34 +1391,34 @@ fn hunks(rows: &[Row]) -> Vec<Hunk> {
     out
 }
 
-struct Palette {
-    bg: Color32,
-    fg: Color32,
-    header: Color32,
-    header_fg: Color32,
-    border: Color32,
-    line_no: Color32,
-    anno: Color32,
-    cursor: Color32,
-    cursor_line: Color32,
-    del_line: Color32,
-    ins_line: Color32,
-    del_text: Color32,
-    ins_text: Color32,
-    mov_line: Color32,
-    mov_text: Color32,
-    mov_border: Color32,
-    fmt_line: Color32,
-    peer_head: Color32,
-    filler: Color32,
-    ruler_del: Color32,
-    ruler_ins: Color32,
-    ruler_view: Color32,
-    button_hover: Color32,
-    selection: Color32,
-    staged: Color32,
-    unstaged: Color32,
-    dark: bool,
+pub(crate) struct Palette {
+    pub(crate) bg: Color32,
+    pub(crate) fg: Color32,
+    pub(crate) header: Color32,
+    pub(crate) header_fg: Color32,
+    pub(crate) border: Color32,
+    pub(crate) line_no: Color32,
+    pub(crate) anno: Color32,
+    pub(crate) cursor: Color32,
+    pub(crate) cursor_line: Color32,
+    pub(crate) del_line: Color32,
+    pub(crate) ins_line: Color32,
+    pub(crate) del_text: Color32,
+    pub(crate) ins_text: Color32,
+    pub(crate) mov_line: Color32,
+    pub(crate) mov_text: Color32,
+    pub(crate) mov_border: Color32,
+    pub(crate) fmt_line: Color32,
+    pub(crate) peer_head: Color32,
+    pub(crate) filler: Color32,
+    pub(crate) ruler_del: Color32,
+    pub(crate) ruler_ins: Color32,
+    pub(crate) ruler_view: Color32,
+    pub(crate) button_hover: Color32,
+    pub(crate) selection: Color32,
+    pub(crate) staged: Color32,
+    pub(crate) unstaged: Color32,
+    pub(crate) dark: bool,
 }
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -1394,7 +1426,7 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 }
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    pub(crate) fn new(dark: bool) -> Self {
         if dark {
             Self {
                 bg: Color32::from_rgb(0x1f, 0x1f, 0x1f),
@@ -1459,7 +1491,7 @@ impl Palette {
     }
 
     /// tree-diff's syntax classes, coloured like VS Code's Dark+ / Light+.
-    fn syntax(&self, class: &str) -> Color32 {
+    pub(crate) fn syntax(&self, class: &str) -> Color32 {
         let hex = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let c = if self.dark {
             match class {

@@ -5,7 +5,7 @@ use eframe::egui::{self, Align, Align2, Color32, EventFilter, FontId, Id, Layout
 
 use super::theme::Colors;
 use super::widgets::{self, Accent, FileRow, Icon, dir_row, file_row, icon_button, paint_icon, section_header, text_row};
-use crate::app::{FileSel, Selection, State, Tab};
+use crate::app::{Comparison, Confirm, FileSel, Selection, State, Tab};
 use crate::diff::analysis::Source;
 use crate::repo::{ChangedFile, RefKind};
 use crate::settings::{FileView, Fonts, Theme};
@@ -77,6 +77,19 @@ type RowFn<'a> = dyn FnMut(&mut Ui, &ChangedFile, usize, &str, &mut Vec<FileSel>
 
 /// What a click in the file lists asked for.
 enum Op {
+    /// open a conflicted file in the merge editor
+    OpenMerge(String),
+    Continue,
+    Abort,
+    /// leave the comparison (back to the commit view)
+    CloseCompare,
+    /// open / close a compared commit's files
+    ToggleCompareCommit(git2::Oid),
+    /// show a commit in the Commit pane (leaving the comparison)
+    OpenCommit(git2::Oid),
+    /// ask to take these files out of the commit
+    RemoveFromCommit(git2::Oid, Vec<String>),
+    SwapCompare,
     /// a click, with Ctrl / Shift for multiple selection
     Click(FileSel, egui::Modifiers),
     Stage(Vec<FileSel>),
@@ -132,6 +145,7 @@ impl State {
                 paint_icon(ui.painter(), r, Icon::Branch, c.fg_dim);
                 let what = match self.commit {
                     _ if local => self.branch.clone(),
+                    _ if self.compare.is_some() => "comparing".to_string(),
                     Some(id) => self.stashes.iter().find(|s| s.id == id).map_or_else(|| id.to_string()[..8].to_string(), |s| format!("stash@{{{}}}", s.index)),
                     None => String::new(),
                 };
@@ -151,6 +165,7 @@ impl State {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.commit {
                 _ if local => self.local_lists(ui, focused, &mut ops, &mut order),
+                _ if self.compare.is_some() => self.compare_files_ui(ui, focused, &mut ops, &mut order),
                 Some(id) => self.commit_files(ui, id, focused, &mut ops, &mut order),
                 None => placeholder(ui, "Click a commit in the graph (or a stash) to see the files it changed."),
             }
@@ -171,6 +186,46 @@ impl State {
                 Op::Stage(files) => self.stage_files(&paths(&files, Source::Unstaged)),
                 Op::Unstage(files) => self.unstage_files(&paths(&files, Source::Staged)),
                 Op::Discard(files) => self.confirm_discard = Some(files),
+                Op::OpenMerge(path) => self.open_merge(&path),
+                Op::RemoveFromCommit(target, paths) => {
+                    self.confirm = Some(Confirm::RemoveFromCommit { target, removals: paths.into_iter().map(crate::repo::Removal::File).collect() });
+                }
+                Op::ToggleCompareCommit(id) => {
+                    if self.compare_open_commits.remove(&id).is_none() {
+                        match self.repo.changed_files(id) {
+                            Ok(files) => {
+                                self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
+                                self.compare_open_commits.insert(id, files);
+                            }
+                            Err(e) => self.error = Some(e.to_string()),
+                        }
+                    }
+                }
+                Op::OpenCommit(id) => {
+                    self.select(Selection::Commit(id));
+                    self.show = Some(Tab::Commit);
+                }
+                Op::Continue => self.continue_operation(),
+                Op::Abort => self.confirm = Some(Confirm::Abort),
+                Op::CloseCompare => {
+                    self.compare = None;
+                    if let Some(id) = self.commit {
+                        self.commit = None;
+                        self.select_commit_files(id);
+                    } else {
+                        self.files.clear();
+                    }
+                }
+                Op::SwapCompare => {
+                    if let Some(c) = self.compare.clone() {
+                        if c.since_base {
+                            let (old, new) = (c.new_name.clone(), c.old_name.clone());
+                            self.compare_revs(&old, &new, true);
+                        } else {
+                            self.start_compare(Comparison { old: c.new, new: c.old, old_name: c.new_name, new_name: c.old_name, since_base: false });
+                        }
+                    }
+                }
                 Op::Toggle(key) => {
                     if !self.collapsed.remove(&key) {
                         self.collapsed.insert(key);
@@ -423,6 +478,29 @@ impl State {
             (Source::Unstaged, "UNSTAGED CHANGES", "not staged for commit", "unstaged", &self.status.unstaged, c.unstaged()),
         ];
         let unsaved: Vec<String> = self.overrides().into_iter().map(|(p, _)| p).collect();
+        self.operation_banner(ui, ops);
+        if !self.status.conflicted.is_empty() {
+            let key = "conflicts";
+            let open = !self.collapsed.contains(key);
+            let n = self.status.conflicted.len();
+            let (toggle, _) = section_header(ui, "MERGE CHANGES", n, open, Accent { color: Some(c.deleted), hint: "conflicts to resolve" }, &[]);
+            if toggle {
+                ops.push(Op::Toggle(key.into()));
+            }
+            if open {
+                for f in &self.status.conflicted {
+                    let selected = self.merge_path.as_deref() == Some(f.path.as_str());
+                    let dirty = self.merges.get(&f.path).is_some_and(|m| m.dirty());
+                    let name = format!("{}{}", file_name(&f.path), if dirty { " ●" } else { "" });
+                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: Some(c.deleted) });
+                    if resp.clicked() {
+                        ops.push(Op::OpenMerge(f.path.clone()));
+                    }
+                    resp.on_hover_text("Open in the merge editor");
+                }
+            }
+            ui.add_space(8.0);
+        }
         for (source, title, hint, key, files, color) in sections {
             if source == Source::Unstaged {
                 ui.add_space(8.0);
@@ -466,6 +544,343 @@ impl State {
                 _ => &[(Icon::Discard, "Discard Changes"), (Icon::Plus, "Stage Changes")],
             };
             self.file_rows(ui, files, source, key, actions, focused, &unsaved, Some(color), ops, order);
+        }
+    }
+
+    /// The merge / rebase in progress: what it is, Continue and Abort.
+    fn operation_banner(&self, ui: &mut Ui, ops: &mut Vec<Op>) {
+        let Some(op) = &self.operation else { return };
+        let c = Colors::of(ui);
+        let n = self.status.conflicted.len();
+        let accent = if n > 0 { c.deleted } else { c.staged() };
+        egui::Frame::NONE.fill(accent.gamma_multiply(0.12)).stroke(Stroke::new(1.0, accent.gamma_multiply(0.6))).inner_margin(Margin::same(8)).outer_margin(Margin { left: 8, right: 8, top: 4, bottom: 8 }).corner_radius(4).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add(egui::Label::new(RichText::new(&op.title).strong().color(c.fg)).wrap());
+            let what = match n {
+                0 => "All conflicts resolved.".to_string(),
+                1 => "1 file has conflicts.".to_string(),
+                n => format!("{n} files have conflicts."),
+            };
+            ui.label(RichText::new(what).color(if n > 0 { c.deleted } else { c.fg_dim }));
+            ui.horizontal(|ui| {
+                use crate::repo::OpKind;
+                let verb = match op.kind {
+                    OpKind::Merge => "Commit Merge",
+                    _ => "Continue",
+                };
+                let go = egui::Button::new(RichText::new(verb).color(Color32::WHITE)).fill(c.focus);
+                let r = ui.add_enabled(n == 0, go);
+                let r = if n > 0 { r.on_disabled_hover_text("Resolve the conflicts first") } else { r };
+                if r.clicked() {
+                    ops.push(Op::Continue);
+                }
+                if ui.button("Abort").clicked() {
+                    ops.push(Op::Abort);
+                }
+            });
+        });
+    }
+
+    /// Two revisions compared: what against what, then the files.
+    fn compare_files_ui(&self, ui: &mut Ui, focused: bool, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
+        let Some(cmp) = &self.compare else { return };
+        let c = Colors::of(ui);
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 8, top: 2, bottom: 8 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&cmp.old_name).strong().color(c.deleted));
+                ui.label(RichText::new(if cmp.since_base { "…" } else { "→" }).color(c.fg_dim));
+                ui.label(RichText::new(&cmp.new_name).strong().color(c.added));
+            });
+            let what = if cmp.since_base {
+                format!("changes on {} since it branched off {} (merge base {})", cmp.new_name, cmp.old_name, &cmp.old.to_string()[..8])
+            } else {
+                format!("{} → {}", &cmp.old.to_string()[..8], &cmp.new.to_string()[..8])
+            };
+            ui.add(egui::Label::new(RichText::new(what).small().color(c.fg_dim)).wrap());
+            if let (Ok(a), Ok(b)) = (self.repo.resolve(&cmp.old_name), self.repo.resolve(&cmp.new_name))
+                && let Ok((ahead, behind)) = self.repo.ahead_behind(a, b)
+            {
+                let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+                ui.label(RichText::new(format!("{} is {} ahead of {} and {behind} behind", cmp.new_name, commits(ahead), cmp.old_name)).small().color(c.fg_dim));
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("⇄ Swap").clicked() {
+                    ops.push(Op::SwapCompare);
+                }
+                if ui.small_button("Close").on_hover_text("Back to the picked commit").clicked() {
+                    ops.push(Op::CloseCompare);
+                }
+            });
+        });
+        // git log: what each side has that the other doesn't
+        let ahead_hint = format!("on {}, not on {}", cmp.new_name, cmp.old_name);
+        let behind_hint = format!("on {}, not on {}", cmp.old_name, cmp.new_name);
+        let logs = [("COMMITS", "compare-ahead", &self.compare_log[0], ahead_hint, c.added), (&*format!("ONLY ON {}", cmp.old_name.to_uppercase()), "compare-behind", &self.compare_log[1], behind_hint, c.deleted)];
+        for (i, (title, key, (commits, total), hint, color)) in logs.into_iter().enumerate() {
+            if i == 1 && *total == 0 {
+                continue; // nothing on the base side: no section
+            }
+            // the base side's commits start folded
+            let open = if i == 0 { !self.collapsed.contains(key) } else { self.collapsed.contains(key) };
+            let (toggle, _) = section_header(ui, title, *total, open, Accent { color: Some(color), hint: &hint }, &[]);
+            if toggle {
+                ops.push(Op::Toggle(key.into()));
+            }
+            if !open {
+                continue;
+            }
+            if commits.is_empty() {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(23.0);
+                    ui.label(RichText::new("No commits.").color(c.fg_dim));
+                });
+                ui.add_space(5.0);
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            for commit in commits {
+                let files = self.compare_open_commits.get(&commit.id);
+                let resp = log_row(ui, commit, files.is_some(), now, Some(color));
+                if resp.clicked() {
+                    ops.push(Op::ToggleCompareCommit(commit.id));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Open Commit").clicked() {
+                        ops.push(Op::OpenCommit(commit.id));
+                        ui.close();
+                    }
+                    if ui.button("Copy Commit Hash").clicked() {
+                        ui.ctx().copy_text(commit.id.to_string());
+                        ui.close();
+                    }
+                });
+                if let Some(files) = files {
+                    let fkey = format!("compare-commit-{}", commit.id);
+                    ui.indent(fkey.clone(), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        self.file_rows(ui, files, Source::Commit(commit.id), &fkey, &[], focused, &[], None, ops, order);
+                    });
+                }
+            }
+            if *total > commits.len() {
+                ui.horizontal(|ui| {
+                    ui.add_space(23.0);
+                    ui.label(RichText::new(format!("… and {} more", total - commits.len())).color(c.fg_dim));
+                });
+            }
+            ui.add_space(6.0);
+        }
+
+        // git diff: the whole change
+        let key = "compare";
+        let open = !self.collapsed.contains(key);
+        let (toggle, _) = section_header(ui, "FILES CHANGED", self.files.len(), open, Accent::default(), &[]);
+        if toggle {
+            ops.push(Op::Toggle(key.into()));
+        }
+        if self.files.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(23.0);
+                ui.label(RichText::new("No differences.").color(c.fg_dim));
+            });
+        } else if open {
+            self.file_rows(ui, &self.files, Source::Compare(cmp.old, cmp.new), key, &[], focused, &[], None, ops, order);
+        }
+    }
+
+    /// "Compare…": two revisions to compare.
+    pub fn compare_dialog(&mut self, ctx: &egui::Context) {
+        if !self.compare_open {
+            return;
+        }
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let mut open = true;
+        let mut go = false;
+        let mut names: Vec<(String, RefKind)> = self.refs.values().flatten().map(|r| (r.name.clone(), r.kind)).collect();
+        names.sort_by_key(|(n, k)| (*k as u8, n.to_lowercase()));
+        names.dedup_by(|a, b| a.0 == b.0);
+        egui::Window::new("Compare").id(Id::unique("compare-dialog")).collapsible(false).resizable(false).open(&mut open).default_width(420.0).anchor(Align2::CENTER_TOP, Vec2::new(0.0, 80.0)).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("Compare two branches, tags or commits (any revision git understands).").color(c.fg_dim));
+            for (i, label) in ["Base", "Compare"].into_iter().enumerate() {
+                ui.add_space(2.0);
+                ui.label(RichText::new(label).strong());
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.compare_inputs[i]).hint_text("main, v1.0, abc123, HEAD~3").desired_width(f32::INFINITY));
+                if i == 0 && ui.memory(|m| m.focused().is_none()) {
+                    edit.request_focus();
+                }
+                let text = self.compare_inputs[i].trim().to_string();
+                match self.repo.resolve(&text) {
+                    Ok(id) if !text.is_empty() => {
+                        let summary = self.repo.summary(id).unwrap_or_default();
+                        ui.label(RichText::new(format!("✓ {}  {summary}", &id.to_string()[..8])).small().color(c.added));
+                    }
+                    _ if text.is_empty() => {}
+                    _ => {
+                        ui.label(RichText::new("✗ not a branch, tag or commit").small().color(c.deleted));
+                    }
+                }
+                if edit.has_focus() {
+                    let q = text.to_lowercase();
+                    let hits: Vec<&(String, RefKind)> = names.iter().filter(|(n, _)| q.is_empty() || n.to_lowercase().contains(&q)).filter(|(n, _)| *n != text).take(6).collect();
+                    for (n, kind) in hits {
+                        let kind = match kind {
+                            RefKind::Tag => "tag",
+                            RefKind::Remote => "remote",
+                            _ => "branch",
+                        };
+                        if ui.selectable_label(false, format!("{n}   {kind}")).clicked() {
+                            self.compare_inputs[i] = n.clone();
+                        }
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.compare_since_base, "Since they diverged (from the merge base, like GitHub)")
+                .on_hover_text("On: only what Compare changed since it branched off Base.\nOff: Base's tree against Compare's tree.");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ok = self.compare_inputs.iter().all(|t| self.repo.resolve(t.trim()).is_ok() && !t.trim().is_empty());
+                let b = egui::Button::new(RichText::new("Compare").color(Color32::WHITE)).fill(c.focus);
+                if ui.add_enabled(ok, b).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    go = true;
+                }
+                if ui.button("⇄ Swap").clicked() {
+                    self.compare_inputs.swap(0, 1);
+                }
+            });
+        });
+        if go {
+            let [a, b] = self.compare_inputs.clone();
+            self.compare_revs(a.trim(), b.trim(), self.compare_since_base);
+            open = false;
+        }
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.compare_open = false;
+        }
+    }
+
+    /// "Remove from commit": keep what's taken out as local changes, or
+    /// delete it for good.
+    fn remove_dialog(&mut self, ctx: &egui::Context, target: git2::Oid, removals: &[crate::repo::Removal]) {
+        use crate::repo::Removal;
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let summary = self.repo.summary(target).unwrap_or_default();
+        // the commits replayed: target..HEAD
+        let later = self.repo.resolve("HEAD").and_then(|h| self.repo.log_between(h, target, 0)).map_or(0, |(_, n)| n);
+        let pushed = self.repo.is_pushed(target);
+        let what = match removals {
+            [Removal::File(p)] => format!("Remove {} from this commit?", file_name(p)),
+            [Removal::Change { path, .. }] => format!("Remove this change to {} from the commit?", file_name(path)),
+            r => format!("Remove {} files from this commit?", r.len()),
+        };
+        let mut decided: Option<Option<bool>> = None;
+        let modal = egui::Modal::new(Id::unique("confirm-remove")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(what).size(16.0).strong().color(c.fg));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&target.to_string()[..8]).monospace().color(c.fg_dim));
+                ui.label(RichText::new(&summary).color(c.fg));
+            });
+            if removals.len() > 1 {
+                for r in removals.iter().take(6) {
+                    ui.label(RichText::new(format!("  {}", r.path())).monospace().color(c.fg_dim));
+                }
+                if removals.len() > 6 {
+                    ui.label(RichText::new(format!("  … and {} more", removals.len() - 6)).color(c.fg_dim));
+                }
+            }
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new("Keep in Local Changes: the commit no longer has it, and it shows as an uncommitted change, ready to commit again or discard.").color(c.fg)).wrap());
+            ui.add(egui::Label::new(RichText::new("Delete Permanently: it's gone from the commit and from your files.").color(c.fg)).wrap());
+            if later > 0 {
+                let n = if later == 1 { "1 later commit is".to_string() } else { format!("{later} later commits are") };
+                ui.label(RichText::new(format!("{n} replayed on top; if one depends on it, nothing changes.")).color(c.fg_dim));
+            }
+            if pushed {
+                ui.label(RichText::new("This commit is already pushed: you'll need to force push afterwards.").color(c.modified));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(RichText::new("Keep in Local Changes").color(Color32::WHITE)).fill(c.focus)).clicked() {
+                    decided = Some(Some(true));
+                }
+                if ui.add(egui::Button::new(RichText::new("Delete Permanently").color(Color32::WHITE)).fill(c.deleted)).clicked() {
+                    decided = Some(Some(false));
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(None);
+                }
+            });
+        });
+        if modal.should_close() && decided.is_none() {
+            decided = Some(None);
+        }
+        if let Some(choice) = decided {
+            self.confirm = None;
+            if let Some(keep) = choice {
+                self.remove_from_commit(target, removals, keep);
+            }
+        }
+    }
+
+    /// Yes / no for risky operations (abort, merge, reset, take a file).
+    pub fn confirm_ui(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.confirm.clone() else { return };
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        if let Confirm::RemoveFromCommit { target, removals } = &what {
+            self.remove_dialog(ctx, *target, removals);
+            return;
+        }
+        let op = self.operation.as_ref().map(|o| o.title.clone()).unwrap_or_default();
+        let (title, body, verb, danger): (String, String, &str, bool) = match &what {
+            Confirm::Abort => (format!("Abort? {op}"), "Everything goes back to how it was before it started: resolutions and other changes made during it are lost.".into(), "Abort", true),
+            Confirm::ResolveWithMarkers(p) => {
+                let n = self.merges.get(p).map_or(0, |m| m.conflicts());
+                (format!("{} still has {n} conflict{}", file_name(p), if n == 1 { "" } else { "s" }), "The conflict markers (<<<<<<< ======= >>>>>>>) would be committed as they are. Mark it as resolved anyway?".into(), "Mark as Resolved", false)
+            }
+            Confirm::ResetMerge(p) => (format!("Reset {}?", file_name(p)), "The result goes back to git's merge, conflict markers included. Your resolutions in it are lost.".into(), "Reset", true),
+            Confirm::TakeFile { path, current } => {
+                let side = if *current { "Current" } else { "Incoming" };
+                (format!("Use the {side} version of {}?", file_name(path)), format!("The whole file becomes the {side} side's version (deleted if that side deleted it) and is marked resolved. Any resolution work in it is lost."), "Use It", true)
+            }
+            Confirm::RemoveFromCommit { .. } => return, // its own dialog
+            Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files show under MERGE CHANGES to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
+        };
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("confirm-op")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(title).size(16.0).strong().color(c.fg));
+            ui.add(egui::Label::new(RichText::new(body).color(c.fg)).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let fill = if danger { c.deleted } else { c.focus };
+                if ui.add(egui::Button::new(RichText::new(verb).color(Color32::WHITE)).fill(fill)).clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Enter / Esc").small().color(c.fg_dim));
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                decided = Some(true);
+            }
+        });
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        match decided {
+            Some(true) => {
+                self.confirm = None;
+                self.confirmed(what);
+            }
+            Some(false) => self.confirm = None,
+            None => {}
         }
     }
 
@@ -533,6 +948,17 @@ impl State {
                     }
                     if ui.button(format!("Discard Changes{n}…")).clicked() {
                         ops.push(Op::Discard(t.clone()));
+                    }
+                    ui.separator();
+                }
+                if let Source::Commit(id) = source {
+                    let stash = self.stashes.iter().any(|s| s.id == id);
+                    let ok = !stash && self.repo.in_head_history(id);
+                    let why = if stash { "Stashes can't be rewritten" } else { "Only commits in the current branch's history" };
+                    let r = ui.add_enabled(ok, egui::Button::new(format!("Remove from Commit{n}…"))).on_disabled_hover_text(why);
+                    if r.clicked() {
+                        ops.push(Op::RemoveFromCommit(id, t.iter().map(|x| x.path.clone()).collect()));
+                        ui.close();
                     }
                     ui.separator();
                 }
@@ -623,6 +1049,15 @@ impl State {
             if let Some(n) = &self.focus_notice {
                 ui.label(RichText::new(n).color(c.modified));
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                if ui.button("Compare…").on_hover_text("Compare two branches, tags or commits").clicked() {
+                    if self.compare_inputs[1].is_empty() {
+                        self.compare_inputs = [self.branch.clone(), String::new()];
+                    }
+                    self.compare_open = true;
+                }
+            });
         });
 
         // column headers
@@ -662,7 +1097,14 @@ impl State {
         let (desc_x, ..) = cols(rect);
         let fg = if selected { c.list_active_fg } else { c.fg };
         let body = egui::TextStyle::Body.resolve(ui.style());
-        if staged + unstaged == 0 {
+        let conflicted = self.status.conflicted.len();
+        if let Some(op) = &self.operation {
+            let r = p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, &op.title, body, fg);
+            if conflicted > 0 {
+                p.circle_filled(Pos2::new(r.right() + 16.0, mid), 4.0, c.deleted);
+                p.text(Pos2::new(r.right() + 24.0, mid), Align2::LEFT_CENTER, format!("{conflicted} conflicted"), FontId::proportional(12.0), if selected { fg } else { c.deleted });
+            }
+        } else if staged + unstaged == 0 {
             p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Working tree clean", body, fg);
         } else {
             let r = p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Uncommitted Changes", body, fg);
@@ -682,6 +1124,10 @@ impl State {
 
         let mut clicked = None;
         let mut amend_into = None;
+        let mut compare: Option<(String, String)> = None;
+        let mut compare_base: Option<(String, String)> = None;
+        let mut mark_for_compare = None;
+        let mut merge_branch = None;
         egui::ScrollArea::vertical().id_salt("graph-scroll").auto_shrink(false).show_rows(ui, GRAPH_ROW_H, self.commits.len(), |ui, range| {
             for i in range {
                 let (commit, row) = (&self.commits[i], &self.rows[i]);
@@ -736,6 +1182,37 @@ impl State {
                         ui.close();
                     }
                     ui.separator();
+                    let short = commit.id.to_string()[..8].to_string();
+                    let mark = self.compare_mark;
+                    if let Some(m) = mark
+                        && m != commit.id
+                        && ui.button(format!("Compare with Selected ({})", &m.to_string()[..8])).clicked()
+                    {
+                        compare = Some((m.to_string(), short.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Select for Compare").clicked() {
+                        mark_for_compare = Some(commit.id);
+                        ui.close();
+                    }
+                    if ui.button(format!("Compare with {}", self.branch)).clicked() {
+                        compare = Some(("HEAD".to_string(), short.clone()));
+                        ui.close();
+                    }
+                    for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
+                        if r.kind == RefKind::Head {
+                            continue;
+                        }
+                        if ui.button(format!("Compare {} with {}…", r.name, self.branch)).on_hover_text("What it changed since branching off").clicked() {
+                            compare_base = Some((self.branch.clone(), r.name.clone()));
+                            ui.close();
+                        }
+                        if r.kind != RefKind::Tag && ui.button(format!("Merge {} into {}…", r.name, self.branch)).clicked() {
+                            merge_branch = Some(r.name.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     let staged = self.status.staged.len();
                     let amend = egui::Button::new("Amend Staged Changes into This Commit…").shortcut_text("Shift+A");
                     let r = ui.add_enabled(staged > 0, amend).on_disabled_hover_text("Stage some changes first");
@@ -762,6 +1239,18 @@ impl State {
         }
         if let Some(id) = amend_into {
             self.request_amend(id);
+        }
+        if let Some(id) = mark_for_compare {
+            self.compare_mark = Some(id);
+        }
+        if let Some((a, b)) = compare {
+            self.compare_revs(&a, &b, false);
+        }
+        if let Some((a, b)) = compare_base {
+            self.compare_revs(&a, &b, true);
+        }
+        if let Some(name) = merge_branch {
+            self.confirm = Some(Confirm::MergeBranch(name));
         }
         if let Some(rev) = pick {
             self.focus_query.clear();
@@ -962,6 +1451,17 @@ impl State {
             x = r.right() + 14.0;
         };
         item(Some(Icon::Branch), None, &self.branch, c.fg);
+        if let Some(op) = &self.operation {
+            let word = match op.kind {
+                crate::repo::OpKind::Merge => "MERGING",
+                crate::repo::OpKind::Rebase => "REBASING",
+                crate::repo::OpKind::CherryPick => "CHERRY-PICKING",
+                crate::repo::OpKind::Revert => "REVERTING",
+            };
+            let n = self.status.conflicted.len();
+            let text = if n > 0 { format!("{word} · {n} conflicted") } else { word.to_string() };
+            item(None, Some(c.deleted), &text, c.fg);
+        }
         let (st, un) = (self.status.staged.len(), self.status.unstaged.len());
         for (n, word, color) in [(st, "staged", c.staged()), (un, "unstaged", c.unstaged())] {
             if n > 0 {
@@ -1081,4 +1581,27 @@ pub fn activity_bar(ui: &mut Ui, visible: &[Tab]) -> Option<Tab> {
     let r = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - 52.0), Vec2::splat(48.0));
     slot(ui, r, Icon::Settings, Tab::Settings, "Settings");
     clicked
+}
+
+/// A commit in a log: chevron, short hash, summary, then author and age.
+fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stripe: Option<Color32>) -> egui::Response {
+    let c = Colors::of(ui);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), widgets::ROW_H), Sense::click());
+    let p = ui.painter_at(rect);
+    if resp.hovered() {
+        p.rect_filled(rect, 0.0, c.list_hover);
+    }
+    if let Some(s) = stripe {
+        p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), 0.0, s.gamma_multiply(0.75));
+    }
+    paint_icon(&p, Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(14.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.fg_dim);
+    let mono = FontId::monospace(11.5);
+    let h = p.text(Pos2::new(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, &commit.id.to_string()[..7], mono, c.fg_dim);
+    let age = widgets::format_time(commit.time, now);
+    let small = FontId::proportional(11.5);
+    let right = p.text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, &age, small, c.fg_dim);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
+    clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
+    resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
 }

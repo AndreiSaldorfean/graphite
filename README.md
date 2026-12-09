@@ -48,7 +48,16 @@ staging, unstaging, discarding, editing and amending.
 - A VS Code-like look: dark and light themes, list or tree views with file
   type icons, panes you can move, split and close, and a settings pane
 
-Planned: a merge resolver, search, and more lazygit favourites. See the
+- **Merge editor** for conflicts from a merge, rebase, cherry-pick or revert:
+  Incoming and Current side by side, the editable Result below, one-click
+  Accept Current / Incoming / Both / Base, then Mark as Resolved and Commit
+  Merge (or Continue / Abort). Start a merge from the graph's menu too.
+- **Remove from a commit**: a file or a single change, kept as a local change
+  or deleted for good; later commits are replayed on top
+- **Compare** any two branches, tags or commits (Graph → Compare…, or a
+  commit's menu), either since they diverged like GitHub or tree against tree
+
+Planned: search, and more lazygit favourites. See the
 [changelog](CHANGELOG.md) for what's in each release.
 
 ---
@@ -61,6 +70,7 @@ Planned: a merge resolver, search, and more lazygit favourites. See the
 | Changes | `]c` / `[c` next / previous change, `Tab` or `Ctrl-w h/l` other side |
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
+| Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
 | Anywhere | `F5` reload |
 
 ---

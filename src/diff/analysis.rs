@@ -25,6 +25,8 @@ pub enum Source {
     Staged,
     /// the index vs the working tree
     Unstaged,
+    /// one commit against another (old, new)
+    Compare(Oid, Oid),
 }
 
 pub struct Views {
@@ -128,8 +130,43 @@ fn run(git_dir: &PathBuf, source: Source, overrides: Vec<(String, String)>) -> a
         Source::Commit(id) => load_commit(&repo, &id.to_string(), &[])?,
         Source::Staged => load_revs(&repo, &RevSpec { staged: true, ..Default::default() }, &[])?,
         Source::Unstaged => load_revs(&repo, &RevSpec { unstaged: true, overrides, ..Default::default() }, &[])?,
+        Source::Compare(old, new) => {
+            let mut input = load_revs(&repo, &RevSpec { old: Some(old.to_string()), new: Some(new.to_string()), ..Default::default() }, &[])?;
+            input.old_label = name_of(&repo, old);
+            input.new_label = name_of(&repo, new);
+            input
+        }
     };
     let (old_label, new_label) = (input.old_label.clone(), input.new_label.clone());
     let analysis = analyze(input, &Options::default());
     Ok(Views { old_label, new_label, files: build_views(&analysis, &[]) })
+}
+
+/// A branch or tag at `id` (local branches first), else the short hash.
+pub fn name_of(repo: &Repository, id: Oid) -> String {
+    let mut best: Option<(u8, String)> = None;
+    if let Ok(refs) = repo.references() {
+        for r in refs.flatten() {
+            let (Ok(name), Ok(target)) = (r.name(), r.peel_to_commit()) else { continue };
+            if target.id() != id {
+                continue;
+            }
+            let ranked = if let Some(b) = name.strip_prefix("refs/heads/") {
+                (0, b)
+            } else if let Some(t) = name.strip_prefix("refs/tags/") {
+                (1, t)
+            } else if let Some(b) = name.strip_prefix("refs/remotes/") {
+                if b.ends_with("/HEAD") {
+                    continue;
+                }
+                (2, b)
+            } else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(rank, _)| ranked.0 < *rank) {
+                best = Some((ranked.0, ranked.1.to_string()));
+            }
+        }
+    }
+    best.map_or_else(|| id.to_string()[..8].to_string(), |(_, n)| n)
 }

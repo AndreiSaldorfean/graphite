@@ -19,6 +19,8 @@ use crate::settings::{FileView, Fonts, Settings, Theme};
 use crate::ui::theme;
 
 const HISTORY_LIMIT: usize = 5000;
+/// commits listed per side of a comparison
+const COMPARE_LOG: usize = 1000;
 /// re-run tree-diff this long after the last keystroke
 const REANALYSE_AFTER: Duration = Duration::from_millis(200);
 
@@ -32,6 +34,37 @@ pub enum Tab {
     Stashes,
     Diff,
     Settings,
+    /// the merge editor for a conflicted file
+    Merge,
+}
+
+/// Something risky waiting for the user's OK.
+#[derive(Clone, Debug)]
+pub enum Confirm {
+    /// abort the merge / rebase / cherry-pick / revert
+    Abort,
+    /// mark a file resolved although it still has conflict markers
+    ResolveWithMarkers(String),
+    /// throw away resolution work: git's conflicted merge again
+    ResetMerge(String),
+    /// take one side's whole file
+    TakeFile { path: String, current: bool },
+    /// merge this branch into the current one
+    MergeBranch(String),
+    /// take files or changes out of a commit (asks: keep them or not)
+    RemoveFromCommit { target: Oid, removals: Vec<crate::repo::Removal> },
+}
+
+/// Comparing two revisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comparison {
+    pub old: Oid,
+    pub new: Oid,
+    /// what the user picked (the old side may be the merge base of it)
+    pub old_name: String,
+    pub new_name: String,
+    /// old is the merge base (GitHub's base...compare)
+    pub since_base: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +95,26 @@ pub struct State {
     pub commit: Option<Oid>,
     /// the Commit pane's files in the order shown
     pub commit_order: Vec<FileSel>,
+    /// the Commit pane compares two revisions instead
+    pub compare: Option<Comparison>,
+    /// the compare dialog: its fields (base, compare), open?, base mode
+    pub compare_inputs: [String; 2],
+    pub compare_open: bool,
+    pub compare_since_base: bool,
+    /// a commit picked with "Select for Compare"
+    pub compare_mark: Option<Oid>,
+    /// the comparison's commits: (on the compare side only, on the base side
+    /// only), each with the total count (the lists stop at COMPARE_LOG)
+    pub compare_log: [(Vec<Commit>, usize); 2],
+    /// compared commits opened up to show their files
+    pub compare_open_commits: HashMap<Oid, Vec<ChangedFile>>,
+    /// merge editors of conflicted files (kept while switching files)
+    pub merges: HashMap<String, crate::merge::editor::MergeEditor>,
+    /// the file the merge editor shows
+    pub merge_path: Option<String>,
+    /// a merge / rebase / cherry-pick / revert in progress
+    pub operation: Option<crate::repo::Operation>,
+    pub confirm: Option<Confirm>,
     /// files of the selected commit
     pub files: Vec<ChangedFile>,
     pub file: Option<FileSel>,
@@ -121,6 +174,7 @@ fn tab_named(name: &str) -> Option<Tab> {
         "stashes" => Tab::Stashes,
         "diff" => Tab::Diff,
         "settings" => Tab::Settings,
+        "merge" => Tab::Merge,
         _ => return None,
     })
 }
@@ -171,6 +225,17 @@ impl App {
             selected: None,
             commit: None,
             commit_order: Vec::new(),
+            compare: None,
+            compare_inputs: [String::new(), String::new()],
+            compare_open: false,
+            compare_since_base: true,
+            compare_mark: None,
+            compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
+            compare_open_commits: HashMap::new(),
+            merges: HashMap::new(),
+            merge_path: None,
+            operation: None,
+            confirm: None,
             files: Vec::new(),
             file: None,
             analyses,
@@ -201,6 +266,39 @@ impl App {
         }
         state.reload();
         state.select_from_env();
+        // screenshots: ask to remove these files from the shown commit
+        if let (Some(paths), Some(Selection::Commit(id))) = (env("GRAPHITE_REMOVE"), state.selected) {
+            state.confirm = Some(Confirm::RemoveFromCommit { target: id, removals: paths.split(',').map(|p| crate::repo::Removal::File(p.to_string())).collect() });
+        }
+        // screenshots: open the merge editor / a comparison
+        if let Some(path) = env("GRAPHITE_MERGE") {
+            state.open_merge(&path);
+            if let (Some(keys), Some(m)) = (env("GRAPHITE_MERGE_KEYS"), state.merges.get_mut(&path)) {
+                m.queue_keys(&keys);
+            }
+        }
+        if let Some(spec) = env("GRAPHITE_COMPARE") {
+            // "a...b": since their merge base; "a..b": a against b
+            let (old, new, base) = match spec.split_once("...") {
+                Some((a, b)) => (a.to_string(), b.to_string(), true),
+                None => {
+                    let (a, b) = spec.split_once("..").unwrap_or((spec.as_str(), "HEAD"));
+                    (a.to_string(), b.to_string(), false)
+                }
+            };
+            state.compare_revs(&old, &new, base);
+            // and open up this compared commit
+            if let Some(rev) = env("GRAPHITE_COMPARE_OPEN")
+                && let Ok(id) = state.repo.resolve(&rev)
+                && let Ok(files) = state.repo.changed_files(id)
+            {
+                state.compare_open_commits.insert(id, files);
+            }
+        }
+        if env("GRAPHITE_COMPARE_DIALOG").is_some() {
+            state.compare_open = true;
+            state.compare_inputs = ["main".into(), "feat".into()];
+        }
         // screenshots: ask to amend the staged changes into this commit
         if let Some(rev) = env("GRAPHITE_AMEND")
             && let Ok(id) = state.repo.resolve(&rev)
@@ -278,7 +376,7 @@ impl App {
         let find = |dock: &DockState<Tab>, tabs: &[Tab]| tabs.iter().find_map(|t| dock.find_tab(t).filter(|p| p.surface == main));
         let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
             // editors: stack with the other editor, else below the graph
-            Tab::Diff | Tab::Settings => (&[Tab::Diff, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
+            Tab::Diff | Tab::Settings | Tab::Merge => (&[Tab::Diff, Tab::Merge, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
             Tab::Changes | Tab::Stashes => (&[Tab::Changes, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
             // never stacked over local changes: below them, so both show
             Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
@@ -380,14 +478,20 @@ impl State {
                 let first = self.status.unstaged.first().map(|f| (Source::Unstaged, f)).or(self.status.staged.first().map(|f| (Source::Staged, f)));
                 self.file = first.map(|(source, f)| FileSel { source, path: f.path.clone() });
             }
-            Selection::Commit(id) => match self.repo.changed_files(id) {
-                Ok(files) => {
-                    self.commit = Some(id);
-                    self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
-                    self.files = files;
-                }
-                Err(e) => self.error = Some(e.to_string()),
-            },
+            Selection::Commit(id) => self.select_commit_files(id),
+        }
+    }
+
+    /// The Commit pane shows `id`'s files (leaving any comparison).
+    pub fn select_commit_files(&mut self, id: Oid) {
+        match self.repo.changed_files(id) {
+            Ok(files) => {
+                self.commit = Some(id);
+                self.compare = None;
+                self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
+                self.files = files;
+            }
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -416,6 +520,10 @@ impl State {
             Ok(s) => self.status = s,
             Err(e) => self.error = Some(e.to_string()),
         }
+        self.operation = self.repo.operation();
+        // merge editors of files no longer conflicted (and not mid-edit) go
+        let conflicted: HashSet<&str> = self.status.conflicted.iter().map(|f| f.path.as_str()).collect();
+        self.merges.retain(|p, m| conflicted.contains(p.as_str()) || m.dirty());
         let overrides = self.overrides();
         if let Some((_, d)) = &mut self.diff
             && d.kind == DiffKind::Unstaged
@@ -450,6 +558,213 @@ impl State {
         self.pending_row = self.file.as_ref().and_then(|f| self.order.iter().position(|o| o == f));
         self.picked.clear();
         self.refresh_local();
+    }
+
+    /// Shows the comparison in the Commit pane.
+    pub fn start_compare(&mut self, c: Comparison) {
+        // git log both ways between the two tips (not the merge base)
+        let old_tip = self.repo.resolve(&c.old_name).unwrap_or(c.old);
+        let log = |a: Oid, b: Oid| self.repo.log_between(a, b, COMPARE_LOG).unwrap_or_default();
+        self.compare_log = [log(c.new, old_tip), log(old_tip, c.new)];
+        if self.compare.as_ref().is_none_or(|o| o.old != c.old || o.new != c.new) {
+            self.compare_open_commits.clear();
+        }
+        match self.repo.compare_files(c.old, c.new) {
+            Ok(files) => {
+                self.file = files.first().map(|f| FileSel { source: Source::Compare(c.old, c.new), path: f.path.clone() });
+                self.files = files;
+                self.compare = Some(c);
+                self.show = Some(Tab::Commit);
+            }
+            Err(e) => self.error = Some(format!("comparing: {e:#}")),
+        }
+    }
+
+    /// Compares two revisions by name (`since_base`: from their merge base).
+    pub fn compare_revs(&mut self, old: &str, new: &str, since_base: bool) {
+        let resolved = self.repo.resolve(old).and_then(|a| self.repo.resolve(new).map(|b| (a, b)));
+        let (a, b) = match resolved {
+            Ok(x) => x,
+            Err(e) => {
+                self.error = Some(format!("comparing: {e:#}"));
+                return;
+            }
+        };
+        let base = if since_base { self.repo.merge_base(a, b) } else { Ok(a) };
+        match base {
+            Ok(base) => self.start_compare(Comparison { old: base, new: b, old_name: old.to_string(), new_name: new.to_string(), since_base }),
+            Err(e) => self.error = Some(format!("no common ancestor: {e:#}")),
+        }
+    }
+
+    /// Opens the merge editor for a conflicted file.
+    pub fn open_merge(&mut self, path: &str) {
+        if !self.merges.contains_key(path) {
+            let made = (|| -> anyhow::Result<crate::merge::editor::MergeEditor> {
+                let versions = self.repo.conflict_versions(path)?;
+                let full = self.repo.workdir().ok_or_else(|| anyhow::anyhow!("no working tree"))?.join(path);
+                let worktree = std::fs::read_to_string(&full).unwrap_or_default();
+                Ok(crate::merge::editor::MergeEditor::new(path, versions, &worktree, self.repo.side_names()))
+            })();
+            match made {
+                Ok(m) => {
+                    self.merges.insert(path.to_string(), m);
+                }
+                Err(e) => {
+                    self.error = Some(format!("can't open the merge editor: {e:#}"));
+                    return;
+                }
+            }
+        }
+        self.merge_path = Some(path.to_string());
+        self.show = Some(Tab::Merge);
+    }
+
+    fn save_merge(&mut self, path: &str) -> anyhow::Result<()> {
+        let Some(m) = self.merges.get_mut(path) else { return Ok(()) };
+        let full = self.repo.workdir().ok_or_else(|| anyhow::anyhow!("no working tree"))?.join(path);
+        std::fs::write(&full, m.text())?;
+        m.mark_saved();
+        Ok(())
+    }
+
+    /// Saves and stages a resolved file, then moves on to the next conflict.
+    pub fn resolve_merge(&mut self, path: &str) {
+        let result = self.save_merge(path).and_then(|_| self.repo.stage_file(path));
+        if let Err(e) = result {
+            self.error = Some(format!("resolving {path}: {e:#}"));
+            return;
+        }
+        self.merges.remove(path);
+        self.after_resolve(path);
+    }
+
+    fn after_resolve(&mut self, path: &str) {
+        self.refresh_local();
+        let next = self.status.conflicted.iter().find(|f| f.path != path).map(|f| f.path.clone());
+        match next {
+            Some(n) => self.open_merge(&n),
+            None => {
+                self.merge_path = None;
+                self.show = Some(Tab::Changes);
+            }
+        }
+    }
+
+    /// The merge editor pane.
+    pub fn merge_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = self.merge_path.clone() else {
+            let text = if self.status.conflicted.is_empty() { "No conflicts. When a merge, rebase or cherry-pick stops on conflicts, open a conflicted file from Source Control to resolve it here." } else { "Pick a conflicted file in Source Control (MERGE CHANGES)." };
+            crate::ui::panes::placeholder(ui, text);
+            return;
+        };
+        let Some(m) = self.merges.get_mut(&path) else {
+            self.merge_path = None;
+            return;
+        };
+        m.font_size = self.settings.editor_font_size;
+        m.set_vim(self.settings.vim);
+        m.ui(ui);
+        for r in m.take_requests() {
+            use crate::merge::editor::MergeRequest as R;
+            match r {
+                R::Save => {
+                    if let Err(e) = self.save_merge(&path) {
+                        self.error = Some(format!("saving {path}: {e:#}"));
+                    } else if let Some(m) = self.merges.get_mut(&path) {
+                        m.set_message("Saved");
+                    }
+                }
+                R::Resolve => {
+                    let left = self.merges.get(&path).map_or(0, |m| m.conflicts());
+                    if left > 0 {
+                        self.confirm = Some(Confirm::ResolveWithMarkers(path.clone()));
+                    } else {
+                        self.resolve_merge(&path);
+                    }
+                }
+                R::Reset => self.confirm = Some(Confirm::ResetMerge(path.clone())),
+                R::TakeFile { current } => self.confirm = Some(Confirm::TakeFile { path: path.clone(), current }),
+            }
+        }
+    }
+
+    /// Does what the user confirmed.
+    pub fn confirmed(&mut self, c: Confirm) {
+        match c {
+            Confirm::Abort => {
+                let result = self.repo.abort_operation();
+                self.error = result.err().map(|e| format!("aborting: {e:#}"));
+                self.merges.clear();
+                self.merge_path = None;
+                self.reload_all();
+            }
+            Confirm::ResolveWithMarkers(path) => self.resolve_merge(&path),
+            Confirm::ResetMerge(path) => {
+                let result = self.repo.reset_conflict(&path);
+                self.merges.remove(&path);
+                match result {
+                    Ok(()) => self.open_merge(&path),
+                    Err(e) => self.error = Some(format!("resetting {path}: {e:#}")),
+                }
+            }
+            Confirm::TakeFile { path, current } => {
+                let result = self.repo.take_side(&path, current);
+                self.merges.remove(&path);
+                match result {
+                    Ok(()) => self.after_resolve(&path),
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
+            // decided in the dialog itself (two choices)
+            Confirm::RemoveFromCommit { .. } => {}
+            Confirm::MergeBranch(name) => {
+                let result = self.repo.merge(&name);
+                self.reload_all();
+                match result {
+                    Ok(false) => self.error = None,
+                    Ok(true) => {
+                        self.show = Some(Tab::Changes);
+                        if let Some(first) = self.status.conflicted.first().map(|f| f.path.clone()) {
+                            self.open_merge(&first);
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("merging {name}: {e:#}")),
+                }
+            }
+        }
+    }
+
+    /// Takes files or changes out of a commit (after the user chose to keep
+    /// them as local changes or not), then shows the rewritten commit.
+    pub fn remove_from_commit(&mut self, target: Oid, removals: &[crate::repo::Removal], keep: bool) {
+        self.close_diff();
+        if !keep {
+            for r in removals {
+                self.parked.remove(r.path());
+            }
+        }
+        match self.repo.remove_from_commit(target, removals, keep) {
+            Ok(new) => {
+                self.error = None;
+                self.reload_all();
+                self.selected = Some(Selection::Commit(new));
+                self.select_commit_files(new);
+                self.show = Some(Tab::Commit);
+            }
+            Err(e) => self.error = Some(format!("removing from the commit: {e:#}")),
+        }
+    }
+
+    /// Commits the merge / continues the rebase once conflicts are gone.
+    pub fn continue_operation(&mut self) {
+        let result = self.repo.continue_operation();
+        self.error = result.err().map(|e| format!("continuing: {e:#}"));
+        self.reload_all();
+        if let Some(first) = self.status.conflicted.first().map(|f| f.path.clone()) {
+            // the next rebase step stopped on conflicts too
+            self.open_merge(&first);
+        }
     }
 
     /// Asks to amend the staged changes into `target` (or says why not).
@@ -503,9 +818,16 @@ impl State {
     fn handle(&mut self, requests: Vec<Request>) {
         let Some((sel, _)) = &self.diff else { return };
         let path = sel.path.clone();
+        let sel_source = sel.source;
         for r in requests {
             let result = match r {
                 Request::Save => self.save(),
+                Request::RemoveFromCommit { n, lines } => {
+                    if let Source::Commit(target) = sel_source {
+                        self.confirm = Some(Confirm::RemoveFromCommit { target, removals: vec![crate::repo::Removal::Change { path: path.clone(), n, lines }] });
+                    }
+                    Ok(())
+                }
                 Request::Stage { o, lines, old_count } => (|| {
                     let index = self.repo.read(Version::Index, &path)?;
                     if index.lines.len() != old_count {
@@ -567,17 +889,21 @@ impl State {
                 let what = match sel.source {
                     Source::Staged => "No staged changes in",
                     Source::Unstaged => "No unstaged changes in",
-                    Source::Commit(_) => "No tree-diff view for",
+                    Source::Commit(_) | Source::Compare(..) => "No tree-diff view for",
                 };
                 crate::ui::panes::placeholder(ui, &format!("{what} {} (or a binary file)", sel.path));
                 return;
             };
             let (kind, worktree) = match sel.source {
-                Source::Commit(_) => (DiffKind::Commit, None),
+                Source::Commit(_) | Source::Compare(..) => (DiffKind::Commit, None),
                 Source::Staged => (DiffKind::Staged, None),
                 Source::Unstaged => (DiffKind::Unstaged, self.worktree_buffer(&sel.path)),
             };
-            self.diff = Some((sel.clone(), DiffView::new(views, idx, kind, worktree)));
+            let mut view = DiffView::new(views, idx, kind, worktree);
+            if let Source::Commit(id) = sel.source {
+                view.removable = !self.stashes.iter().any(|s| s.id == id) && self.repo.in_head_history(id);
+            }
+            self.diff = Some((sel.clone(), view));
         }
 
         let (_, d) = self.diff.as_mut().unwrap();
@@ -634,7 +960,9 @@ impl State {
         self.reload();
         self.refresh_local();
         // the shown commit again (it may have been rewritten away)
-        if let Some(id) = self.commit
+        if let Some(c) = self.compare.clone() {
+            self.start_compare(c);
+        } else if let Some(id) = self.commit
             && let Ok(files) = self.repo.changed_files(id)
         {
             self.files = files;
@@ -652,6 +980,7 @@ impl TabViewer for State {
     fn title(&mut self, tab: &mut Tab) -> WidgetText {
         match tab {
             Tab::Changes => "Source Control".into(),
+            Tab::Commit if self.compare.is_some() => "Compare".into(),
             Tab::Commit => match self.commit {
                 Some(id) if self.stashes.iter().any(|s| s.id == id) => "Stash".into(),
                 Some(id) => format!("Commit {}", &id.to_string()[..7]).into(),
@@ -675,12 +1004,16 @@ impl TabViewer for State {
                 None => "Diff".into(),
             },
             Tab::Settings => "Settings".into(),
+            Tab::Merge => match self.merge_path.as_ref().and_then(|p| self.merges.get(p)) {
+                Some(m) => m.title().into(),
+                None => "Merge".into(),
+            },
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let c = theme::Colors::of(ui);
-        let bg = if matches!(tab, Tab::Diff | Tab::Settings) { c.editor_bg } else { c.sidebar_bg };
+        let bg = if matches!(tab, Tab::Diff | Tab::Settings | Tab::Merge) { c.editor_bg } else { c.sidebar_bg };
         ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
         match tab {
             Tab::Changes => self.changes_ui(ui),
@@ -689,6 +1022,7 @@ impl TabViewer for State {
             Tab::Stashes => self.stashes_ui(ui),
             Tab::Diff => self.diff_ui(ui),
             Tab::Settings => self.settings_ui(ui),
+            Tab::Merge => self.merge_ui(ui),
         }
     }
 
@@ -742,6 +1076,8 @@ impl eframe::App for App {
 
         self.state.confirm_discard_ui(&ctx);
         self.state.confirm_amend_ui(&ctx);
+        self.state.confirm_ui(&ctx);
+        self.state.compare_dialog(&ctx);
         if let Some(tab) = clicked.or(self.state.show.take()) {
             self.show_tab(tab);
         }
