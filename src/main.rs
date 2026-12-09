@@ -1,9 +1,14 @@
-//! graphite: a read-only git viewer — commit graph, stashes, tree-diff
-//! powered side-by-side diffs and (later) a merge resolver.
+//! graphite: a git viewer — commit graph, stashes, local changes with
+//! staging, tree-diff powered side-by-side diffs editable with Vim keys,
+//! and (later) a merge resolver.
 
 mod app;
+mod buffer;
+mod devshot;
+mod diff;
 mod graph;
 mod repo;
+mod vim;
 
 use anyhow::Context;
 

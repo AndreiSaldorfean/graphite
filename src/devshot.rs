@@ -1,0 +1,59 @@
+//! Scripted screenshots for development: open a commit and file, feed Vim
+//! keys, save the window as a PPM image and quit.
+//!
+//! GRAPHITE_SHOT=out.ppm GRAPHITE_COMMIT=<rev> [GRAPHITE_FILE=<path>] [GRAPHITE_KEYS=']c<C-d>']
+
+use eframe::egui::{self, ViewportCommand};
+
+use crate::diff::view::DiffView;
+
+pub struct Shot {
+    pub commit: String,
+    pub file: Option<String>,
+    keys: Option<String>,
+    out: String,
+    frames: u32,
+    started: Option<std::time::Instant>,
+    requested: bool,
+}
+
+impl Shot {
+    pub fn from_env() -> Option<Self> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        Some(Self {
+            out: var("GRAPHITE_SHOT")?,
+            commit: var("GRAPHITE_COMMIT").unwrap_or_else(|| "HEAD".into()),
+            file: var("GRAPHITE_FILE"),
+            keys: var("GRAPHITE_KEYS"),
+            frames: 0,
+            started: None,
+            requested: false,
+        })
+    }
+
+    pub fn frame(&mut self, ctx: &egui::Context, diff: Option<&mut DiffView>) {
+        ctx.request_repaint();
+        let Some(diff) = diff else { return };
+        self.frames += 1;
+        if let Some(keys) = self.keys.take() {
+            diff.queue_keys(&keys);
+        }
+        // let focus, layout and any re-analysis settle
+        let started = *self.started.get_or_insert_with(std::time::Instant::now);
+        if self.frames < 5 || started.elapsed() < std::time::Duration::from_millis(1200) || self.requested {
+            return;
+        }
+        self.requested = true;
+        let (out, ctx2) = (self.out.clone(), ctx.clone());
+        ctx.request_screenshot(move |img| {
+            let mut data = format!("P6\n{} {}\n255\n", img.width(), img.height()).into_bytes();
+            for p in img.pixels() {
+                data.extend_from_slice(&[p.r(), p.g(), p.b()]);
+            }
+            if let Err(e) = std::fs::write(&out, data) {
+                eprintln!("writing {out}: {e}");
+            }
+            ctx2.send_viewport_cmd(ViewportCommand::Close);
+        });
+    }
+}

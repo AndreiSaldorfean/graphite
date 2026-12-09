@@ -1,0 +1,1332 @@
+//! The side-by-side diff widget.
+//!
+//! Both panes share one vertical offset, so they can't drift apart while
+//! scrolling, and only the visible rows are laid out. Each pane is a
+//! [`Buffer`] driven by the Vim engine; the working-tree side of an unstaged
+//! diff is writable. Edits patch the row alignment right away (edited lines
+//! show uncoloured), and the app re-runs tree-diff on the unsaved text a
+//! moment later; [`DiffView::refresh`] then swaps in the real alignment.
+//!
+//! Changes are staged / discarded / unstaged with Vim's diff commands
+//! (`dp`, `do`) or the buttons between the panes; the git side of that is
+//! done by the app from the [`Request`]s this view emits.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    text::{LayoutJob, TextFormat},
+};
+use tree_diff::model::Seg;
+use tree_diff::view::FileView;
+
+use super::analysis::Views;
+use super::rows::{self, Kind, Row};
+use crate::buffer::{Buffer, Change};
+use crate::vim::{Action, Cursor, Key, Mode, Vim};
+
+const OLD: usize = 0;
+const NEW: usize = 1;
+const TAB: usize = 4;
+const FONT_SIZE: f32 = 13.0;
+const GAP: f32 = 26.0;
+const RULER: f32 = 14.0;
+const SCROLLOFF: f32 = 3.0;
+
+/// What the two sides are, which decides what can be edited or staged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    /// a commit or stash: history, read-only
+    Commit,
+    /// HEAD vs the index
+    Staged,
+    /// the index vs the working tree (the right side is editable)
+    Unstaged,
+}
+
+/// Git work for the app to do on this view's file.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// put the working-tree lines of a change into the index, replacing
+    /// index lines `o` (`old_count`: index length the diff was computed on)
+    Stage { o: [usize; 2], lines: Vec<String>, old_count: usize },
+    /// put HEAD's lines back into the index, replacing index lines `n`
+    Unstage { n: [usize; 2], lines: Vec<String>, new_count: usize },
+    /// write the working-tree buffer to disk
+    Save,
+}
+
+/// A run of changed rows as line ranges on both sides (0-based, half-open).
+#[derive(Clone, Debug)]
+struct Hunk {
+    rows: Range<usize>,
+    o: [usize; 2],
+    n: [usize; 2],
+}
+
+pub struct DiffView {
+    views: Arc<Views>,
+    idx: usize,
+    path: String,
+    pub kind: DiffKind,
+    rows: Vec<Row>,
+    starts: Vec<usize>,
+    hunks: Vec<Hunk>,
+    marks: Vec<Mark>,
+    buf: [Buffer; 2],
+    /// buffer line -> line of the analysed view (None: edited since)
+    seg_line: [Vec<Option<usize>>; 2],
+    /// row index of each buffer line
+    line_row: [Vec<usize>; 2],
+    /// view line -> indices into `view.annotations`
+    annos: [HashMap<usize, Vec<usize>>; 2],
+    /// the rows match the buffers (no edits since the last analysis)
+    analysed: bool,
+    side: usize,
+    cur: [Cursor; 2],
+    vim: Vim,
+    top: f32,
+    hscroll: [f32; 2],
+    follow_cursor: bool,
+    queued: Vec<Key>,
+    requests: Vec<Request>,
+    message: Option<String>,
+    pub edited_at: Option<Instant>,
+    /// buffer version last sent for analysis
+    pub requested_version: Option<u64>,
+    hovered_button: Option<(usize, usize)>,
+}
+
+struct Mark {
+    from: usize,
+    to: usize,
+    side: Option<usize>,
+    kind: Kind,
+}
+
+/// Geometry of one frame.
+struct Metrics {
+    font: FontId,
+    cw: f32,
+    rh: f32,
+    body: Rect,
+    pane_w: f32,
+    gutter: f32,
+}
+
+impl Metrics {
+    fn pane_x(&self, side: usize) -> f32 {
+        self.body.left() + side as f32 * (self.pane_w + GAP)
+    }
+    fn text_x(&self, side: usize, hscroll: &[f32; 2]) -> f32 {
+        self.pane_x(side) + self.gutter - hscroll[side]
+    }
+    fn page_rows(&self) -> usize {
+        (self.body.height() / self.rh).floor().max(1.0) as usize
+    }
+    fn row_y(&self, row: usize, top: f32) -> f32 {
+        self.body.top() + row as f32 * self.rh - top
+    }
+}
+
+impl DiffView {
+    /// `worktree`: the editable working-tree buffer (unstaged diffs only).
+    pub fn new(views: Arc<Views>, idx: usize, kind: DiffKind, worktree: Option<Buffer>) -> Self {
+        let view = &views.files[idx];
+        let path = view.new_path.clone().or(view.old_path.clone()).unwrap_or_default();
+        let old = Buffer::read_only(lines_of(&view.old_lines));
+        let new = worktree.unwrap_or_else(|| Buffer::read_only(lines_of(&view.new_lines)));
+        let mut v = Self {
+            views: views.clone(),
+            idx,
+            path,
+            kind,
+            rows: Vec::new(),
+            starts: Vec::new(),
+            hunks: Vec::new(),
+            marks: Vec::new(),
+            buf: [old, new],
+            seg_line: Default::default(),
+            line_row: Default::default(),
+            annos: Default::default(),
+            analysed: false,
+            side: NEW,
+            cur: Default::default(),
+            vim: Vim::default(),
+            top: f32::NAN,
+            hscroll: [0.0; 2],
+            follow_cursor: false,
+            queued: Vec::new(),
+            requests: Vec::new(),
+            message: None,
+            edited_at: None,
+            requested_version: None,
+            hovered_button: None,
+        };
+        v.adopt(views, idx, true);
+        if v.buf[NEW].lines.is_empty() {
+            v.side = OLD;
+        }
+        if let Some(&first) = v.starts.first() {
+            v.cursor_to_row(first);
+        }
+        v
+    }
+
+    fn view(&self) -> &FileView {
+        &self.views.files[self.idx]
+    }
+
+    /// New views from a fresh analysis. Returns false if the file is no
+    /// longer in them (e.g. all of it was staged).
+    pub fn refresh(&mut self, views: Arc<Views>) -> bool {
+        match views.find(&self.path) {
+            Some(idx) => {
+                self.adopt(views, idx, false);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Takes a view's alignment if it matches the buffers (an analysis of
+    /// older text is ignored: another one is on its way).
+    fn adopt(&mut self, views: Arc<Views>, idx: usize, first: bool) {
+        let view = &views.files[idx];
+        let new_lines = lines_of(&view.new_lines);
+        let matches = self.buf[NEW].readonly || new_lines == self.buf[NEW].lines;
+        if !matches && !first {
+            return;
+        }
+        self.buf[OLD] = Buffer::read_only(lines_of(&view.old_lines));
+        if self.buf[NEW].readonly {
+            self.buf[NEW] = Buffer::read_only(new_lines);
+        }
+        self.rows = rows::build(view);
+        self.seg_line = [
+            (0..self.buf[OLD].lines.len()).map(Some).collect(),
+            (0..self.buf[NEW].lines.len()).map(|l| matches.then_some(l)).collect(),
+        ];
+        let mut annos: [HashMap<usize, Vec<usize>>; 2] = Default::default();
+        for (i, a) in view.annotations.iter().enumerate() {
+            annos[side_index(a.side)].entry(a.line).or_default().push(i);
+        }
+        self.annos = annos;
+        self.views = views;
+        self.idx = idx;
+        self.analysed = matches;
+        self.buf[NEW].take_changes();
+        self.reindex();
+        for side in [OLD, NEW] {
+            let c = &mut self.cur[side];
+            c.line = c.line.min(self.buf[side].lines.len().saturating_sub(1));
+        }
+    }
+
+    fn reindex(&mut self) {
+        let mut line_row = [vec![0; self.buf[OLD].lines.len()], vec![0; self.buf[NEW].lines.len()]];
+        for (i, r) in self.rows.iter().enumerate() {
+            if let Some(l) = r.o.filter(|&l| l < line_row[OLD].len()) {
+                line_row[OLD][l] = i;
+            }
+            if let Some(l) = r.n.filter(|&l| l < line_row[NEW].len()) {
+                line_row[NEW][l] = i;
+            }
+        }
+        self.line_row = line_row;
+        self.starts = rows::change_starts(&self.rows);
+        self.hunks = hunks(&self.rows);
+        self.marks = marks(&self.rows);
+    }
+
+    /// Patches the rows for an edit of the new side, until tree-diff runs:
+    /// lines `start..start + removed` became `inserted` lines.
+    fn apply_change(&mut self, ch: Change) {
+        let Change { start, removed, inserted } = ch;
+        let keep = removed.min(inserted);
+        let extra = inserted - keep;
+        let delta = inserted as isize - removed as isize;
+        let len = self.rows.len();
+        let row_of = |rows: &[Row], l: usize| rows.iter().position(|r| r.n == Some(l));
+        // extra lines go after the last kept line, else before the line at `start`, else at the end
+        let (at, after) = match (keep > 0).then(|| row_of(&self.rows, start + keep - 1)).flatten() {
+            Some(r) => (r, true),
+            None => (row_of(&self.rows, start).unwrap_or(len), false),
+        };
+        let block = self.rows.get(at.min(len.saturating_sub(1))).map_or(0, |r| r.block);
+        let fresh = |j: usize| Row { o: None, n: Some(start + keep + j), k: Kind::Chg, block, change: None, peer: None, pl: None };
+        let mut out = Vec::with_capacity(len + extra);
+        for (i, mut r) in std::mem::take(&mut self.rows).into_iter().enumerate() {
+            if i == at && !after {
+                out.extend((0..extra).map(fresh));
+            }
+            match r.n {
+                Some(l) if l >= start + removed => r.n = Some((l as isize + delta) as usize),
+                Some(l) if l >= start + keep => {
+                    r.n = None;
+                    if r.o.is_none() && r.peer.is_none() {
+                        continue; // nothing left on this row
+                    }
+                    if matches!(r.k, Kind::Eq | Kind::Ws) {
+                        r.k = Kind::Chg;
+                    }
+                }
+                Some(l) if l >= start && matches!(r.k, Kind::Eq | Kind::Ws) => r.k = Kind::Chg,
+                _ => {}
+            }
+            out.push(r);
+            if i == at && after {
+                out.extend((0..extra).map(fresh));
+            }
+        }
+        if at >= len {
+            out.extend((0..extra).map(fresh));
+        }
+        self.rows = out;
+        let seg = &mut self.seg_line[NEW];
+        let end = (start + removed).min(seg.len());
+        seg.splice(start.min(end)..end, std::iter::repeat_n(None, inserted));
+        self.analysed = false;
+    }
+
+    // ------------------------------------------------------------ app interface
+
+    pub fn take_requests(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.requests)
+    }
+
+    pub fn set_message(&mut self, m: impl Into<String>) {
+        self.message = Some(m.into());
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.buf[NEW].dirty()
+    }
+
+    pub fn analysed(&self) -> bool {
+        self.analysed
+    }
+
+    pub fn version(&self) -> u64 {
+        self.buf[NEW].version
+    }
+
+    pub fn text(&self) -> String {
+        self.buf[NEW].text()
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.buf[NEW].mark_saved();
+    }
+
+    /// The working-tree buffer, if editable (to keep unsaved edits when the
+    /// view closes).
+    pub fn into_buffer(self) -> Option<Buffer> {
+        let [_, new] = self.buf;
+        (!new.readonly).then_some(new)
+    }
+
+    /// Queues keys in Vim notation (`]c`, `<C-d>`, `<Tab>`, `<Esc>`, `<CR>`).
+    pub fn queue_keys(&mut self, keys: &str) {
+        let mut rest = keys;
+        while let Some(ch) = rest.chars().next() {
+            if ch == '<'
+                && let Some(end) = rest.find('>')
+            {
+                let name = &rest[1..end];
+                let key = match name {
+                    "Tab" => Some(Key::Tab),
+                    "Esc" => Some(Key::Esc),
+                    "CR" => Some(Key::Enter),
+                    "BS" => Some(Key::Backspace),
+                    _ => name.strip_prefix("C-").and_then(|c| c.chars().next()).map(Key::Ctrl),
+                };
+                if let Some(key) = key {
+                    self.queued.push(key);
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+            }
+            self.queued.push(Key::Char(ch));
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let id = ui.scope_id().with("diff-view");
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        if resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
+        let focused = resp.has_focus();
+        if focused {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+            });
+        }
+
+        let font = FontId::monospace(FONT_SIZE);
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
+        let rh = (FONT_SIZE * 1.45).round();
+        let pal = Palette::new(ui.visuals().dark_mode);
+        let (head_h, status_h) = (24.0, 20.0);
+        let body = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + head_h),
+            Pos2::new(rect.right() - RULER, rect.bottom() - status_h),
+        );
+        let m = Metrics {
+            pane_w: ((body.width() - GAP) / 2.0).max(50.0),
+            gutter: (self.digits() as f32 + 1.0) * cw + 22.0,
+            font,
+            cw,
+            rh,
+            body,
+        };
+
+        if self.top.is_nan() {
+            self.top = self.starts.first().map_or(0.0, |&f| (f as f32 - SCROLLOFF) * rh);
+        }
+        if !self.queued.is_empty() {
+            resp.request_focus();
+            for key in std::mem::take(&mut self.queued) {
+                self.key(key, &m);
+            }
+        }
+        self.input(ui, &resp, focused, &m);
+        self.clamp_scroll(&m);
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, pal.bg);
+        self.draw_header(&painter, &m, rect, &pal);
+        self.draw_rows(&painter, &m, &pal, focused);
+        self.draw_buttons(&painter, &m, &pal);
+        self.draw_ruler(&painter, &m, rect, &pal);
+        self.draw_status(&painter, &m, rect, &pal, focused);
+    }
+
+    // ------------------------------------------------------------ input
+
+    fn input(&mut self, ui: &Ui, resp: &egui::Response, focused: bool, m: &Metrics) {
+        self.hovered_button = resp.hover_pos().and_then(|p| self.button_at(p, m));
+        if resp.hovered() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            if d.y != 0.0 {
+                self.top -= d.y;
+                self.keep_cursor_on_screen(m);
+            }
+            if d.x != 0.0
+                && let Some(p) = resp.hover_pos()
+            {
+                let side = if p.x < m.pane_x(NEW) { OLD } else { NEW };
+                self.hscroll[side] = (self.hscroll[side] - d.x).max(0.0);
+            }
+        }
+
+        if let Some(p) = resp.interact_pointer_pos()
+            && resp.is_pointer_button_down_on()
+        {
+            if p.x >= m.body.right() && p.y >= m.body.top() {
+                let frac = ((p.y - m.body.top()) / m.body.height()).clamp(0.0, 1.0);
+                self.top = frac * self.rows.len() as f32 * m.rh - m.body.height() / 2.0;
+                self.keep_cursor_on_screen(m);
+            } else if resp.clicked() || resp.drag_started() {
+                self.click(p, m);
+            }
+        }
+
+        if !focused {
+            return;
+        }
+        let events = ui.input(|i| i.events.clone());
+        for e in events {
+            let key = match e {
+                Event::Text(s) => {
+                    for ch in s.chars() {
+                        self.key(Key::Char(ch), m);
+                    }
+                    continue;
+                }
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    egui::Key::Escape => Key::Esc,
+                    egui::Key::Enter => Key::Enter,
+                    egui::Key::Backspace => Key::Backspace,
+                    egui::Key::Delete => Key::Delete,
+                    egui::Key::Tab => Key::Tab,
+                    egui::Key::ArrowUp => Key::Up,
+                    egui::Key::ArrowDown => Key::Down,
+                    egui::Key::ArrowLeft => Key::Left,
+                    egui::Key::ArrowRight => Key::Right,
+                    egui::Key::PageUp => Key::PageUp,
+                    egui::Key::PageDown => Key::PageDown,
+                    egui::Key::Home => Key::Home,
+                    egui::Key::End => Key::End,
+                    // Ctrl-[ is Esc in Vim
+                    egui::Key::OpenBracket if modifiers.ctrl => Key::Esc,
+                    k if modifiers.ctrl => match k.name().chars().next() {
+                        Some(c) if k.name().len() == 1 => Key::Ctrl(c.to_ascii_lowercase()),
+                        _ => continue,
+                    },
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            self.key(key, m);
+        }
+    }
+
+    fn key(&mut self, key: Key, m: &Metrics) {
+        let before = self.cursor_row();
+        let side = self.side;
+        let mut cur = self.cur[side];
+        let action = self.vim.feed(key, &mut self.buf[side], &mut cur, m.page_rows());
+        self.cur[side] = cur;
+        let changes = self.buf[side].take_changes();
+        if !changes.is_empty() {
+            self.message = None;
+            self.edited_at = Some(Instant::now());
+            for ch in changes {
+                self.apply_change(ch);
+            }
+            self.reindex();
+        }
+        self.follow_cursor = true;
+        match action {
+            None => {}
+            Some(Action::Scroll(n)) => {
+                let after = self.cursor_row();
+                if after != before {
+                    self.top += (after as f32 - before as f32) * m.rh;
+                } else {
+                    self.top += n as f32 * m.rh;
+                    self.keep_cursor_on_screen(m);
+                    self.follow_cursor = false;
+                }
+            }
+            Some(Action::NextChange(n)) => {
+                let row = self.cursor_row();
+                if let Some(&target) = self.starts.iter().filter(|&&s| s > row).nth(n - 1).or(self.starts.last()) {
+                    self.jump_to_change(target, m);
+                }
+            }
+            Some(Action::PrevChange(n)) => {
+                let row = self.cursor_row();
+                let before: Vec<usize> = self.starts.iter().copied().filter(|&s| s < row).collect();
+                if let Some(&target) = before.iter().rev().nth(n - 1).or(before.first()) {
+                    self.jump_to_change(target, m);
+                }
+            }
+            Some(Action::OtherPane) => self.other_pane(),
+            Some(Action::CursorTop) => {
+                self.top = (self.cursor_row() as f32 - SCROLLOFF) * m.rh;
+                self.follow_cursor = false;
+            }
+            Some(Action::CursorCenter) => {
+                self.top = (self.cursor_row() as f32 + 0.5) * m.rh - m.body.height() / 2.0;
+                self.follow_cursor = false;
+            }
+            Some(Action::CursorBottom) => {
+                self.top = (self.cursor_row() as f32 + 1.0 + SCROLLOFF) * m.rh - m.body.height();
+                self.follow_cursor = false;
+            }
+            // Vim: `do` takes the other window's version into this one, `dp` puts this one there
+            Some(Action::DiffObtain) => self.diff_command(self.side == NEW),
+            Some(Action::DiffPut) => self.diff_command(self.side == OLD),
+            Some(Action::Ex(cmd)) => self.ex(&cmd),
+            Some(Action::ReadOnly) => {
+                self.message = Some(
+                    match (self.kind, self.side) {
+                        (DiffKind::Commit, _) => "read-only: this is history",
+                        (_, OLD) => "read-only: edit the right side",
+                        (DiffKind::Staged, _) => "read-only: change staged code by unstaging it (do)",
+                        _ => "read-only: the file is not in the working tree",
+                    }
+                    .into(),
+                );
+            }
+        }
+        if self.follow_cursor {
+            self.scroll_to_cursor(m);
+        }
+    }
+
+    fn other_pane(&mut self) {
+        let other = 1 - self.side;
+        if self.buf[other].lines.is_empty() {
+            return;
+        }
+        if self.vim.is_insert() {
+            self.vim.feed(Key::Esc, &mut self.buf[self.side], &mut self.cur[self.side], 1);
+        }
+        let c = self.cur[self.side];
+        let dcol = self.buf[self.side].lines.get(c.line).map_or(0, |l| display_col(l, c.col));
+        let row = self.cursor_row();
+        self.side = other;
+        self.cursor_to_row(row);
+        let c = &mut self.cur[other];
+        if let Some(line) = self.buf[other].lines.get(c.line) {
+            c.col = char_at_display_col(line, dcol);
+            c.want = c.col;
+        }
+    }
+
+    fn ex(&mut self, cmd: &str) {
+        match cmd {
+            "" => {}
+            "w" | "w!" | "up" | "update" | "wa" | "wq" | "x" => {
+                if self.buf[NEW].readonly {
+                    self.message = Some("nothing to write: this diff is read-only".into());
+                } else {
+                    self.requests.push(Request::Save);
+                }
+            }
+            _ => self.message = Some(format!("not a command here: :{cmd}")),
+        }
+    }
+
+    /// `do` / `dp` on the change under the cursor. `to_new`: the change's
+    /// old-side lines replace its new-side lines (else the other way).
+    fn diff_command(&mut self, to_new: bool) {
+        let row = self.cursor_row();
+        let Some(h) = self.hunks.iter().find(|h| h.rows.contains(&row)).cloned() else {
+            self.message = Some("no change under the cursor".into());
+            return;
+        };
+        self.apply_hunk(&h, to_new);
+    }
+
+    fn apply_hunk(&mut self, h: &Hunk, to_new: bool) {
+        if !self.analysed {
+            self.message = Some("the diff is updating; try again in a moment".into());
+            return;
+        }
+        let clip = |b: &Buffer, r: [usize; 2]| b.lines[r[0].min(b.lines.len())..r[1].min(b.lines.len())].to_vec();
+        let old = clip(&self.buf[OLD], h.o);
+        let new = clip(&self.buf[NEW], h.n);
+        match (self.kind, to_new) {
+            (DiffKind::Unstaged, false) => {
+                self.requests.push(Request::Stage { o: h.o, lines: new, old_count: self.buf[OLD].lines.len() });
+                self.message = Some("staged".into());
+            }
+            (DiffKind::Unstaged, true) => {
+                if self.buf[NEW].readonly {
+                    self.message = Some("the file is not in the working tree".into());
+                    return;
+                }
+                // discard: an ordinary (undoable) edit, saved if the buffer was clean
+                let was_dirty = self.buf[NEW].dirty();
+                let b = &mut self.buf[NEW];
+                b.begin((h.n[0], 0));
+                b.replace(h.n[0], h.n[1], old);
+                b.commit();
+                for ch in self.buf[NEW].take_changes() {
+                    self.apply_change(ch);
+                }
+                self.reindex();
+                self.edited_at = Some(Instant::now());
+                let line = h.n[0].min(self.buf[NEW].lines.len().saturating_sub(1));
+                self.cur[NEW] = Cursor { line, col: 0, want: 0 };
+                if !was_dirty {
+                    self.requests.push(Request::Save);
+                }
+                self.message = Some("discarded (u undoes it)".into());
+            }
+            (DiffKind::Staged, true) => {
+                self.requests.push(Request::Unstage { n: h.n, lines: old, new_count: self.buf[NEW].lines.len() });
+                self.message = Some("unstaged".into());
+            }
+            (DiffKind::Staged, false) => self.message = Some("HEAD can't be changed here".into()),
+            (DiffKind::Commit, _) => self.message = Some("read-only: this is history".into()),
+        }
+    }
+
+    fn click(&mut self, p: Pos2, m: &Metrics) {
+        if let Some((h, b)) = self.button_at(p, m) {
+            let hunk = self.hunks[h].clone();
+            // unstaged: [stage, discard]; staged: [unstage]
+            let to_new = !(self.kind == DiffKind::Unstaged && b == 0);
+            self.apply_hunk(&hunk, to_new);
+            return;
+        }
+        if p.y < m.body.top() || p.y > m.body.bottom() {
+            return;
+        }
+        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor().max(0.0) as usize;
+        let Some(r) = self.rows.get(row) else { return };
+        let Some(line) = (if side == OLD { r.o } else { r.n }) else { return };
+        if line >= self.buf[side].lines.len() {
+            return;
+        }
+        if side != self.side && self.vim.is_insert() {
+            self.vim.feed(Key::Esc, &mut self.buf[self.side], &mut self.cur[self.side], 1);
+        }
+        let dcol = ((p.x - m.text_x(side, &self.hscroll)) / m.cw).floor().max(0.0) as usize;
+        let col = char_at_display_col(&self.buf[side].lines[line], dcol);
+        self.side = side;
+        self.cur[side] = Cursor { line, col, want: col };
+    }
+
+    /// The buttons in the gap, per change: (stage, discard) or (unstage).
+    fn buttons(&self) -> &'static [&'static str] {
+        match self.kind {
+            DiffKind::Unstaged => &["+", "↶"],
+            DiffKind::Staged => &["−"],
+            DiffKind::Commit => &[],
+        }
+    }
+
+    fn button_rect(&self, m: &Metrics, h: &Hunk, b: usize) -> Rect {
+        let y = m.row_y(h.rows.start, self.top) + b as f32 * m.rh;
+        let x = m.pane_x(OLD) + m.pane_w + GAP / 2.0;
+        Rect::from_center_size(Pos2::new(x, y + m.rh / 2.0), Vec2::new(GAP - 6.0, m.rh - 2.0))
+    }
+
+    fn button_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
+        let gap = m.pane_x(OLD) + m.pane_w..m.pane_x(NEW);
+        if !gap.contains(&p.x) || p.y < m.body.top() || p.y > m.body.bottom() {
+            return None;
+        }
+        for (i, h) in self.hunks.iter().enumerate() {
+            for b in 0..self.buttons().len() {
+                if self.button_rect(m, h, b).contains(p) {
+                    return Some((i, b));
+                }
+            }
+        }
+        None
+    }
+
+    // ------------------------------------------------------------ cursor & scrolling
+
+    fn cursor_row(&self) -> usize {
+        let c = self.cur[self.side];
+        self.line_row[self.side].get(c.line).copied().unwrap_or(0)
+    }
+
+    /// Puts the cursor on the first line of this pane at or after `row`
+    /// (or the last one before it).
+    fn cursor_to_row(&mut self, row: usize) {
+        let side = self.side;
+        let line_at = |r: &Row| if side == OLD { r.o } else { r.n };
+        let row = row.min(self.rows.len());
+        let line = self.rows[row..].iter().find_map(line_at).or_else(|| self.rows[..row].iter().rev().find_map(line_at));
+        if let Some(line) = line.filter(|&l| l < self.buf[side].lines.len()) {
+            let want = self.cur[side].want;
+            let len = self.buf[side].lines[line].chars().count();
+            let col = if want == usize::MAX { len.saturating_sub(1) } else { want.min(len.saturating_sub(1)) };
+            self.cur[side] = Cursor { line, col, want };
+        }
+    }
+
+    fn jump_to_change(&mut self, row: usize, m: &Metrics) {
+        self.cursor_to_row(row);
+        self.cur[self.side].col = 0;
+        self.cur[self.side].want = 0;
+        self.top = (row as f32 - SCROLLOFF) * m.rh;
+        self.follow_cursor = false;
+    }
+
+    fn scroll_to_cursor(&mut self, m: &Metrics) {
+        let y = self.cursor_row() as f32 * m.rh;
+        let margin = SCROLLOFF * m.rh;
+        if y < self.top + margin {
+            self.top = y - margin;
+        } else if y + m.rh > self.top + m.body.height() - margin {
+            self.top = y + m.rh - m.body.height() + margin;
+        }
+        let c = self.cur[self.side];
+        if let Some(line) = self.buf[self.side].lines.get(c.line) {
+            let x = display_col(line, c.col) as f32 * m.cw;
+            let w = m.pane_w - m.gutter - 2.0 * m.cw;
+            let h = &mut self.hscroll[self.side];
+            if x < *h {
+                *h = (x - 4.0 * m.cw).max(0.0);
+            } else if x > *h + w {
+                *h = x - w + 4.0 * m.cw;
+            }
+        }
+    }
+
+    /// After a mouse scroll: move the cursor back on screen (like Vim does).
+    fn keep_cursor_on_screen(&mut self, m: &Metrics) {
+        self.clamp_scroll(m);
+        if self.vim.is_insert() {
+            return;
+        }
+        let first = ((self.top / m.rh) + SCROLLOFF).ceil().max(0.0) as usize;
+        let last = (((self.top + m.body.height()) / m.rh) - SCROLLOFF - 1.0).floor().max(0.0) as usize;
+        let row = self.cursor_row();
+        if row < first {
+            self.cursor_to_row(first);
+        } else if row > last && last >= first {
+            let side = self.side;
+            let line = self.rows[..=last.min(self.rows.len().saturating_sub(1))].iter().rev().find_map(|r| if side == OLD { r.o } else { r.n });
+            if let Some(line) = line.filter(|&l| l < self.buf[side].lines.len()) {
+                let len = self.buf[side].lines[line].chars().count();
+                let want = self.cur[side].want;
+                self.cur[side] = Cursor { line, col: want.min(len.saturating_sub(1)), want };
+            }
+        }
+    }
+
+    fn clamp_scroll(&mut self, m: &Metrics) {
+        let max = (self.rows.len() as f32 * m.rh - m.body.height() / 2.0).max(0.0);
+        self.top = self.top.clamp(0.0, max);
+    }
+
+    fn digits(&self) -> usize {
+        let peers = self.view().peers.iter().map(|p| p.end).max().unwrap_or(0);
+        let n = self.buf[OLD].lines.len().max(self.buf[NEW].lines.len()).max(peers).max(1);
+        n.to_string().len()
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn draw_header(&self, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette) {
+        let view = self.view();
+        let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), m.body.top()));
+        painter.rect_filled(head, 0.0, pal.header);
+        let caption = |path: &Option<String>, label: &str, missing: &str| match path {
+            Some(p) => format!("{p} · {label}"),
+            None => missing.to_string(),
+        };
+        let mut new = caption(&view.new_path, &self.views.new_label, "(deleted)");
+        if self.dirty() {
+            new.push_str("  ● unsaved");
+        }
+        let texts = [caption(&view.old_path, &self.views.old_label, "(new file)"), new];
+        for (side, text) in texts.iter().enumerate() {
+            let p = painter.with_clip_rect(Rect::from_min_size(Pos2::new(m.pane_x(side), head.top()), Vec2::new(m.pane_w, head.height())));
+            p.text(Pos2::new(m.pane_x(side) + 10.0, head.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), pal.header_fg);
+        }
+        painter.line_segment([Pos2::new(head.left(), head.bottom()), Pos2::new(head.right(), head.bottom())], Stroke::new(1.0, pal.border));
+    }
+
+    fn draw_rows(&self, painter: &egui::Painter, m: &Metrics, pal: &Palette, focused: bool) {
+        let view = self.view();
+        let first = (self.top / m.rh).floor().max(0.0) as usize;
+        let count = (m.body.height() / m.rh).ceil() as usize + 1;
+        let end = (first + count).min(self.rows.len());
+
+        for side in [OLD, NEW] {
+            let x0 = m.pane_x(side);
+            let pane = Rect::from_min_size(Pos2::new(x0, m.body.top()), Vec2::new(m.pane_w, m.body.height()));
+            let pp = painter.with_clip_rect(pane);
+            let text_clip = Rect::from_min_max(Pos2::new(x0 + m.gutter, pane.top()), pane.max);
+            let tp = painter.with_clip_rect(text_clip);
+            let tx = m.text_x(side, &self.hscroll);
+            let view_lines = if side == OLD { &view.old_lines } else { &view.new_lines };
+            let buf = &self.buf[side];
+            let mut filler_from: Option<f32> = None;
+
+            for i in first..end {
+                let r = &self.rows[i];
+                let y = m.row_y(i, self.top);
+                let row_rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(m.pane_w, m.rh));
+                let line = if side == OLD { r.o } else { r.n };
+                let peer = r.peer.and_then(|p| view.peers.get(p));
+                let is_filler = r.k != Kind::PeerHead && line.is_none() && !(peer.is_some_and(|p| side_index(p.side) == side) && r.pl.is_some());
+
+                match (is_filler, filler_from) {
+                    (true, None) => filler_from = Some(y),
+                    (false, Some(from)) => {
+                        hatch(&pp, Rect::from_min_max(Pos2::new(x0, from), Pos2::new(x0 + m.pane_w, y)), pal.filler);
+                        filler_from = None;
+                    }
+                    _ => {}
+                }
+                if is_filler {
+                    if r.k == Kind::Mov {
+                        pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border.gamma_multiply(0.4));
+                    }
+                    continue;
+                }
+
+                if r.k == Kind::PeerHead {
+                    let Some(p) = peer else { continue };
+                    pp.rect_filled(row_rect, 0.0, pal.peer_head);
+                    let span = |a: usize, b: usize| if b - a > 1 { format!("{}–{}", a + 1, b) } else { format!("{}", a + 1) };
+                    let text = if side_index(p.side) == side {
+                        let verb = if p.side == "old" { "moved from" } else { "moved to" };
+                        let sim = match (p.modified, p.similarity) {
+                            (true, Some(s)) => format!(" · modified, {:.0}% similar", s * 100.0),
+                            _ => String::new(),
+                        };
+                        format!("⇄ {verb} {}:{}{sim}", p.file, span(p.start, p.end))
+                    } else {
+                        let local = if side == OLD { &view.old_path } else { &view.new_path };
+                        format!("{}:{}", local.as_deref().unwrap_or(""), span(p.local[0], p.local[1]))
+                    };
+                    pp.text(Pos2::new(x0 + 10.0, row_rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.0), pal.fg);
+                    continue;
+                }
+
+                if line.is_none()
+                    && let (Some(p), Some(pl)) = (peer, r.pl)
+                {
+                    pp.rect_filled(row_rect, 0.0, pal.mov_line);
+                    pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
+                    gutter(&pp, m, row_rect, &(pl + 1).to_string(), "⇄", pal.mov_border, pal);
+                    let segs = p.lines.get(pl.wrapping_sub(p.start)).map(Vec::as_slice).unwrap_or(&[]);
+                    tp.galley(Pos2::new(tx, y), tp.layout_job(job(segs, m, pal, true)), pal.fg);
+                    continue;
+                }
+
+                let line = line.unwrap();
+                let Some(text) = buf.lines.get(line) else { continue };
+                let (tint, sign) = match (r.k, side) {
+                    (Kind::Chg, OLD) => (Some(pal.del_line), "−"),
+                    (Kind::Chg, _) => (Some(pal.ins_line), "+"),
+                    (Kind::Mov, _) => (Some(pal.mov_line), "⇄"),
+                    (Kind::Fmt, _) => (Some(pal.fmt_line), "≈"),
+                    (Kind::Ws, _) => (None, "·"),
+                    _ => (None, ""),
+                };
+                if let Some(t) = tint {
+                    pp.rect_filled(row_rect, 0.0, t);
+                }
+                if r.k == Kind::Mov {
+                    pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
+                }
+                let is_cursor_line = side == self.side && line == self.cur[side].line;
+                if is_cursor_line && focused {
+                    pp.rect_filled(row_rect, 0.0, pal.cursor_line);
+                }
+                gutter(&pp, m, row_rect, &(line + 1).to_string(), sign, if is_cursor_line { pal.fg } else { pal.line_no }, pal);
+
+                // tree-diff's highlighting while the line is as analysed, plain text once edited
+                let analysed = self.seg_line[side].get(line).copied().flatten();
+                let segs = analysed.and_then(|v| view_lines.get(v)).filter(|s| seg_text_eq(s, text));
+                let galley = match segs {
+                    Some(segs) => tp.layout_job(job(segs, m, pal, false)),
+                    None => tp.layout_job(job(&[(text.clone(), "eq", "")], m, pal, false)),
+                };
+                let width = galley.size().x;
+                tp.galley(Pos2::new(tx, y), galley, pal.fg);
+
+                if let Some(v) = analysed
+                    && let Some(ids) = self.annos[side].get(&v)
+                {
+                    let mut x = tx + width + 3.0 * m.cw;
+                    for &a in ids {
+                        let g = tp.layout_no_wrap(view.annotations[a].text.clone(), FontId::proportional(12.0), pal.anno);
+                        let w = g.size().x;
+                        tp.galley(Pos2::new(x, y + (m.rh - g.size().y) / 2.0), g, pal.anno);
+                        x += w + 2.0 * m.cw;
+                    }
+                }
+
+                if is_cursor_line {
+                    let c = self.cur[side];
+                    let x = tx + display_col(text, c.col) as f32 * m.cw;
+                    let insert = self.vim.is_insert() && focused;
+                    let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(if insert { 2.0 } else { m.cw }, m.rh));
+                    if focused {
+                        tp.rect_filled(rect, 0.0, pal.cursor);
+                    } else {
+                        tp.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, pal.cursor), StrokeKind::Inside);
+                    }
+                }
+            }
+            if let Some(from) = filler_from {
+                let bottom = m.row_y(end, self.top);
+                hatch(&pp, Rect::from_min_max(Pos2::new(x0, from), Pos2::new(x0 + m.pane_w, bottom)), pal.filler);
+            }
+        }
+        for x in [m.pane_x(OLD) + m.pane_w, m.pane_x(NEW)] {
+            painter.line_segment([Pos2::new(x, m.body.top()), Pos2::new(x, m.body.bottom())], Stroke::new(1.0, pal.border));
+        }
+    }
+
+    fn draw_buttons(&self, painter: &egui::Painter, m: &Metrics, pal: &Palette) {
+        let labels = self.buttons();
+        if labels.is_empty() {
+            return;
+        }
+        let p = painter.with_clip_rect(Rect::from_min_max(Pos2::new(m.pane_x(OLD) + m.pane_w, m.body.top()), Pos2::new(m.pane_x(NEW), m.body.bottom())));
+        for (i, h) in self.hunks.iter().enumerate() {
+            let y = m.row_y(h.rows.start, self.top);
+            if y + m.rh * labels.len() as f32 <= m.body.top() || y > m.body.bottom() {
+                continue;
+            }
+            for (b, label) in labels.iter().enumerate() {
+                let r = self.button_rect(m, h, b);
+                let hovered = self.hovered_button == Some((i, b));
+                if hovered {
+                    p.rect_filled(r, 3.0, pal.button_hover);
+                }
+                let color = if !self.analysed { pal.line_no.gamma_multiply(0.5) } else if hovered { pal.fg } else { pal.line_no };
+                p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(15.0), color);
+            }
+        }
+    }
+
+    fn draw_ruler(&self, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette) {
+        let ruler = Rect::from_min_max(Pos2::new(m.body.right(), m.body.top()), Pos2::new(rect.right(), m.body.bottom()));
+        painter.line_segment([ruler.left_top(), ruler.left_bottom()], Stroke::new(1.0, pal.border));
+        let n = self.rows.len().max(1) as f32;
+        let scale = ruler.height() / n;
+        let half = ruler.width() / 2.0;
+        for mk in &self.marks {
+            let (x, w, color) = match (mk.side, mk.kind) {
+                (_, Kind::Mov) => (0.0, ruler.width(), pal.mov_border),
+                (_, Kind::Fmt) => (0.0, ruler.width(), pal.line_no),
+                (Some(OLD), _) => (0.0, half, pal.ruler_del),
+                _ => (half, half, pal.ruler_ins),
+            };
+            let y0 = ruler.top() + mk.from as f32 * scale;
+            let h = ((mk.to - mk.from) as f32 * scale).max(2.0);
+            painter.rect_filled(Rect::from_min_size(Pos2::new(ruler.left() + x, y0), Vec2::new(w, h)), 0.0, color);
+        }
+        let total = n * m.rh;
+        let vy = ruler.top() + self.top / total * ruler.height();
+        let vh = (m.body.height() / total * ruler.height()).clamp(4.0, ruler.height());
+        painter.rect_filled(Rect::from_min_size(Pos2::new(ruler.left(), vy), Vec2::new(ruler.width(), vh)), 0.0, pal.ruler_view);
+    }
+
+    fn draw_status(&self, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette, focused: bool) {
+        let bar = Rect::from_min_max(Pos2::new(rect.left(), m.body.bottom()), rect.max);
+        painter.rect_filled(bar, 0.0, pal.header);
+        let font = FontId::monospace(12.0);
+        let c = self.cur[self.side];
+        let side = if self.side == OLD { "old" } else { "new" };
+        let left = match (&self.vim.mode, focused) {
+            (Mode::Command(s), _) => format!(":{s}"),
+            (_, false) => format!(" click to focus   {side} {}:{}", c.line + 1, c.col + 1),
+            (Mode::Insert, true) => format!(" INSERT   {side} {}:{}", c.line + 1, c.col + 1),
+            (Mode::Normal, true) => format!(" NORMAL   {side} {}:{}", c.line + 1, c.col + 1),
+        };
+        let left = match &self.message {
+            Some(msg) => format!("{left}   — {msg}"),
+            None => left,
+        };
+        painter.text(Pos2::new(bar.left() + 4.0, bar.center().y), Align2::LEFT_CENTER, left, font.clone(), pal.header_fg);
+        let row = self.cursor_row();
+        let at = self.starts.iter().filter(|&&s| s <= row).count();
+        let keys = match self.kind {
+            DiffKind::Unstaged => "dp stage  do discard  :w",
+            DiffKind::Staged => "do unstage",
+            DiffKind::Commit => "]c [c  Tab",
+        };
+        let right = format!("{}   change {at}/{}   {keys} ", self.vim.pending_text(), self.starts.len());
+        painter.text(Pos2::new(bar.right() - 4.0, bar.center().y), Align2::RIGHT_CENTER, right, font, pal.header_fg);
+    }
+}
+
+fn gutter(p: &egui::Painter, m: &Metrics, row: Rect, num: &str, sign: &str, color: Color32, pal: &Palette) {
+    let right = row.left() + m.gutter - 20.0;
+    p.text(Pos2::new(right, row.center().y), Align2::RIGHT_CENTER, num, m.font.clone(), color);
+    p.text(Pos2::new(right + 11.0, row.center().y), Align2::CENTER_CENTER, sign, m.font.clone(), pal.line_no);
+}
+
+fn side_index(side: &str) -> usize {
+    if side == "old" { OLD } else { NEW }
+}
+
+fn lines_of(lines: &[Vec<Seg>]) -> Vec<String> {
+    lines.iter().map(|segs| segs.iter().map(|s| s.0.as_str()).collect::<String>().trim_end_matches(['\n', '\r']).to_string()).collect()
+}
+
+fn seg_text_eq(segs: &[Seg], text: &str) -> bool {
+    let mut rest = text;
+    for s in segs {
+        match rest.strip_prefix(s.0.trim_end_matches(['\n', '\r'])) {
+            Some(r) => rest = r,
+            None => return false,
+        }
+    }
+    rest.is_empty()
+}
+
+fn display_col(line: &str, col: usize) -> usize {
+    let mut d = 0;
+    for ch in line.chars().take(col) {
+        d += if ch == '\t' { TAB - d % TAB } else { 1 };
+    }
+    d
+}
+
+fn char_at_display_col(line: &str, target: usize) -> usize {
+    let mut d = 0;
+    for (i, ch) in line.chars().enumerate() {
+        d += if ch == '\t' { TAB - d % TAB } else { 1 };
+        if d > target {
+            return i;
+        }
+    }
+    line.chars().count().saturating_sub(1)
+}
+
+/// One line's highlight segments as a layout job (tabs expanded).
+fn job(segs: &[Seg], m: &Metrics, pal: &Palette, italic: bool) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut col = 0;
+    for (text, diff, syn) in segs {
+        let mut s = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '\t' => {
+                    let n = TAB - col % TAB;
+                    s.extend(std::iter::repeat_n(' ', n));
+                    col += n;
+                }
+                '\n' | '\r' => {}
+                _ => {
+                    s.push(ch);
+                    col += 1;
+                }
+            }
+        }
+        let background = match *diff {
+            "del" => pal.del_text,
+            "ins" => pal.ins_text,
+            "mov" => pal.mov_text,
+            _ => Color32::TRANSPARENT,
+        };
+        let format = TextFormat { font_id: m.font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(m.rh), ..Default::default() };
+        job.append(&s, 0.0, format);
+    }
+    job
+}
+
+/// VS Code's diagonal hatch for filler rows.
+fn hatch(p: &egui::Painter, r: Rect, color: Color32) {
+    if r.height() <= 0.0 {
+        return;
+    }
+    let p = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let mut x = r.left() - r.height();
+    while x < r.right() {
+        p.line_segment([Pos2::new(x, r.bottom()), Pos2::new(x + r.height(), r.top())], Stroke::new(1.5, color));
+        x += 8.0;
+    }
+}
+
+fn marks(rows: &[Row]) -> Vec<Mark> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let r = &rows[i];
+        if !matches!(r.k, Kind::Chg | Kind::Mov | Kind::Fmt) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let (mut o, mut n) = (false, false);
+        while j < rows.len() && rows[j].block == r.block && rows[j].k == r.k {
+            o |= rows[j].o.is_some();
+            n |= rows[j].n.is_some();
+            j += 1;
+        }
+        if r.k != Kind::Chg {
+            out.push(Mark { from: i, to: j, side: None, kind: r.k });
+        } else {
+            if o {
+                out.push(Mark { from: i, to: j, side: Some(OLD), kind: r.k });
+            }
+            if n {
+                out.push(Mark { from: i, to: j, side: Some(NEW), kind: r.k });
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Runs of changed rows as contiguous line ranges on both sides. A run whose
+/// lines aren't contiguous (code moved within the file) can't be applied as
+/// one block and is left out.
+fn hunks(rows: &[Row]) -> Vec<Hunk> {
+    let mut out = Vec::new();
+    let (mut next_o, mut next_n) = (0, 0);
+    let mut cur: Option<(Hunk, bool)> = None;
+    let close = |cur: &mut Option<(Hunk, bool)>, out: &mut Vec<Hunk>, end: usize| {
+        if let Some((mut h, ok)) = cur.take()
+            && ok
+            && (h.o[1] > h.o[0] || h.n[1] > h.n[0])
+        {
+            h.rows.end = end;
+            out.push(h);
+        }
+    };
+    for (i, r) in rows.iter().enumerate() {
+        if !r.k.changed() {
+            close(&mut cur, &mut out, i);
+        } else {
+            let (h, ok) = cur.get_or_insert((Hunk { rows: i..i + 1, o: [next_o, next_o], n: [next_n, next_n] }, true));
+            if let Some(o) = r.o {
+                *ok &= o == h.o[1];
+                h.o[1] = o + 1;
+            }
+            if let Some(n) = r.n {
+                *ok &= n == h.n[1];
+                h.n[1] = n + 1;
+            }
+        }
+        if let Some(o) = r.o {
+            next_o = o + 1;
+        }
+        if let Some(n) = r.n {
+            next_n = n + 1;
+        }
+    }
+    close(&mut cur, &mut out, rows.len());
+    out
+}
+
+struct Palette {
+    bg: Color32,
+    fg: Color32,
+    header: Color32,
+    header_fg: Color32,
+    border: Color32,
+    line_no: Color32,
+    anno: Color32,
+    cursor: Color32,
+    cursor_line: Color32,
+    del_line: Color32,
+    ins_line: Color32,
+    del_text: Color32,
+    ins_text: Color32,
+    mov_line: Color32,
+    mov_text: Color32,
+    mov_border: Color32,
+    fmt_line: Color32,
+    peer_head: Color32,
+    filler: Color32,
+    ruler_del: Color32,
+    ruler_ins: Color32,
+    ruler_view: Color32,
+    button_hover: Color32,
+    dark: bool,
+}
+
+const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied_const(r, g, b, a)
+}
+
+impl Palette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                bg: Color32::from_rgb(0x1e, 0x1e, 0x1e),
+                fg: Color32::from_rgb(0xd4, 0xd4, 0xd4),
+                header: Color32::from_rgb(0x25, 0x25, 0x26),
+                header_fg: Color32::from_rgb(0xb0, 0xb0, 0xb0),
+                border: Color32::from_rgb(0x44, 0x44, 0x44),
+                line_no: Color32::from_rgb(0x85, 0x85, 0x85),
+                anno: Color32::from_rgb(0x99, 0x99, 0x99),
+                cursor: rgba(0xae, 0xaf, 0xad, 0xa0),
+                cursor_line: rgba(0xff, 0xff, 0xff, 0x0a),
+                del_line: rgba(255, 0, 0, 40),
+                ins_line: rgba(155, 185, 85, 40),
+                del_text: rgba(255, 0, 0, 70),
+                ins_text: rgba(156, 204, 44, 70),
+                mov_line: rgba(167, 139, 250, 33),
+                mov_text: rgba(167, 139, 250, 82),
+                mov_border: Color32::from_rgb(0xa7, 0x8b, 0xfa),
+                fmt_line: rgba(128, 128, 128, 30),
+                peer_head: Color32::from_rgb(0x3b, 0x35, 0x52),
+                filler: rgba(204, 204, 204, 28),
+                ruler_del: rgba(200, 60, 60, 200),
+                ruler_ins: rgba(88, 160, 60, 200),
+                ruler_view: rgba(121, 121, 121, 80),
+                button_hover: rgba(128, 128, 128, 64),
+                dark,
+            }
+        } else {
+            Self {
+                bg: Color32::WHITE,
+                fg: Color32::from_rgb(0x1f, 0x1f, 0x1f),
+                header: Color32::from_rgb(0xf3, 0xf3, 0xf3),
+                header_fg: Color32::from_rgb(0x55, 0x55, 0x55),
+                border: Color32::from_rgb(0xd0, 0xd0, 0xd0),
+                line_no: Color32::from_rgb(0x8a, 0x8a, 0x8a),
+                anno: Color32::from_rgb(0x80, 0x80, 0x80),
+                cursor: rgba(0x00, 0x00, 0x00, 0x70),
+                cursor_line: rgba(0, 0, 0, 0x08),
+                del_line: rgba(255, 0, 0, 30),
+                ins_line: rgba(155, 185, 85, 50),
+                del_text: rgba(255, 0, 0, 60),
+                ins_text: rgba(156, 204, 44, 90),
+                mov_line: rgba(124, 58, 237, 20),
+                mov_text: rgba(124, 58, 237, 50),
+                mov_border: Color32::from_rgb(0x7c, 0x3a, 0xed),
+                fmt_line: rgba(128, 128, 128, 25),
+                peer_head: Color32::from_rgb(0xe6, 0xdd, 0xfb),
+                filler: rgba(0, 0, 0, 22),
+                ruler_del: rgba(200, 60, 60, 200),
+                ruler_ins: rgba(88, 140, 60, 200),
+                ruler_view: rgba(100, 100, 100, 60),
+                button_hover: rgba(0, 0, 0, 30),
+                dark,
+            }
+        }
+    }
+
+    /// tree-diff's syntax classes, coloured like VS Code's Dark+ / Light+.
+    fn syntax(&self, class: &str) -> Color32 {
+        let hex = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let c = if self.dark {
+            match class {
+                "kw" | "bi" => 0x569cd6,
+                "ctl" => 0xc586c0,
+                "fn" | "mac" => 0xdcdcaa,
+                "ty" => 0x4ec9b0,
+                "str" => 0xce9178,
+                "esc" => 0xd7ba7d,
+                "num" => 0xb5cea8,
+                "com" => 0x6a9955,
+                "var" | "par" | "prop" | "attr" => 0x9cdcfe,
+                "const" => 0x4fc1ff,
+                "lbl" => 0xc8c8c8,
+                _ => return self.fg,
+            }
+        } else {
+            match class {
+                "kw" | "bi" => 0x0000ff,
+                "ctl" => 0xaf00db,
+                "fn" | "mac" => 0x795e26,
+                "ty" => 0x267f99,
+                "str" => 0xa31515,
+                "esc" => 0xee0000,
+                "num" => 0x098658,
+                "com" => 0x008000,
+                "var" | "par" | "prop" => 0x001080,
+                "attr" => 0xe50000,
+                "const" => 0x0070c1,
+                _ => return self.fg,
+            }
+        };
+        hex(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(o: Option<usize>, n: Option<usize>, k: Kind) -> Row {
+        Row { o, n, k, block: 0, change: None, peer: None, pl: None }
+    }
+
+    #[test]
+    fn hunks_cover_contiguous_changes() {
+        let rows = vec![
+            row(Some(0), Some(0), Kind::Eq),
+            row(Some(1), None, Kind::Chg),
+            row(None, Some(1), Kind::Chg),
+            row(None, Some(2), Kind::Chg),
+            row(Some(2), Some(3), Kind::Eq),
+            row(None, Some(4), Kind::Chg),
+        ];
+        let h = hunks(&rows);
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].o, h[0].n, h[0].rows.clone()), ([1, 2], [1, 3], 1..4));
+        assert_eq!((h[1].o, h[1].n), ([3, 3], [4, 5]));
+    }
+}
