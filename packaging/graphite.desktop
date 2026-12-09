@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=graphite
+GenericName=Git Viewer
+Comment=Git graph, local changes and tree-diff side-by-side diffs
+Exec=graphite %f
+Icon=graphite
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=graphite

@@ -15,6 +15,10 @@ fn main() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(&title)
+            .with_app_id("graphite")
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")).expect("the embedded icon is a valid PNG"),
+            ))
             .with_inner_size([1400.0, 900.0]),
         ..Default::default()
     };
