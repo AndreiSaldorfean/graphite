@@ -109,6 +109,10 @@ pub struct DiffView {
     active_hunk: Option<usize>,
     /// the change a right-click menu is open for
     menu_hunk: Option<Hunk>,
+    /// the move under the pointer: (peer, on its empty side, where clicking opens it)
+    hovered_peer: Option<(usize, bool)>,
+    /// the other end of a cross-file move, open in a popup
+    moved: Option<(usize, super::moved::MovedPeek)>,
     /// editor font size (the font itself is egui's monospace family)
     pub font_size: f32,
     /// text for the system clipboard
@@ -200,6 +204,8 @@ impl DiffView {
             hovered_tool: None,
             active_hunk: None,
             menu_hunk: None,
+            hovered_peer: None,
+            moved: None,
             removable: false,
             font_size: 13.0,
             clipboard: None,
@@ -296,7 +302,7 @@ impl DiffView {
             None => (row_of(&self.rows, start).unwrap_or(len), false),
         };
         let block = self.rows.get(at.min(len.saturating_sub(1))).map_or(0, |r| r.block);
-        let fresh = |j: usize| Row { o: None, n: Some(start + keep + j), k: Kind::Chg, block, change: None, peer: None, pl: None };
+        let fresh = |j: usize| Row { o: None, n: Some(start + keep + j), k: Kind::Chg, block, change: None, peer: None };
         let mut out = Vec::with_capacity(len + extra);
         for (i, mut r) in std::mem::take(&mut self.rows).into_iter().enumerate() {
             if i == at && !after {
@@ -506,8 +512,31 @@ impl DiffView {
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
-        if self.hovered_tool.is_some() {
+        if self.hovered_tool.is_some() || matches!(self.hovered_peer, Some((_, true))) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if let Some((pi, peek)) = &mut self.moved {
+            // the moved block's rows, in the pane that has them
+            let rows: Vec<usize> = self.rows.iter().enumerate().filter(|(_, r)| r.peer == Some(*pi)).map(|(i, _)| i).collect();
+            let open = match (rows.first(), rows.last()) {
+                (Some(&a), Some(&b)) => {
+                    let (local, host) = if peek.on_right { (OLD, NEW) } else { (NEW, OLD) };
+                    let anchor = super::moved::Anchor {
+                        pane: Rect::from_min_size(Pos2::new(m.pane_x(host), m.body.top()), Vec2::new(m.pane_w, m.body.height())),
+                        body: m.body,
+                        block: Rect::from_min_max(Pos2::new(m.pane_x(local), m.row_y(a, self.top)), Pos2::new(m.pane_x(local) + m.pane_w, m.row_y(b + 1, self.top))),
+                        font: m.font.clone(),
+                        rh: m.rh,
+                        cw: m.cw,
+                    };
+                    peek.show(ui.ctx(), &anchor)
+                }
+                // re-analysed and the move is gone
+                _ => false,
+            };
+            if !open {
+                self.moved = None;
+            }
         }
 
         // right-click on a change: its actions
@@ -517,11 +546,17 @@ impl DiffView {
         if self.menu_hunk.is_some() {
             resp.context_menu(|ui| self.hunk_menu(ui));
         }
-        // what the small gap buttons do
-        if let Some((_, b)) = self.hovered_button
-            && let Some(&(label, _)) = self.actions().get(b)
-        {
-            resp.on_hover_text_at_pointer(label.trim_end_matches('…'));
+        // what the small gap buttons do; where moved code went
+        let tip = match (self.hovered_button, self.hovered_peer) {
+            (Some((_, b)), _) => self.actions().get(b).map(|&(label, _)| label.trim_end_matches('…').to_string()),
+            (None, Some((pi, empty))) => self.view().peers.get(pi).map(|p| {
+                let how = if empty { "Click to see it there" } else { "Click the striped side to see it there" };
+                format!("{}\n{how}", move_label(p))
+            }),
+            _ => None,
+        };
+        if let Some(tip) = tip {
+            resp.on_hover_text_at_pointer(tip);
         }
     }
 
@@ -532,6 +567,38 @@ impl DiffView {
             DiffKind::Staged => &[("Unstage Change", true)],
             DiffKind::Commit if self.removable => &[("Remove from Commit…", true)],
             DiffKind::Commit => &[],
+        }
+    }
+
+    /// The cross-file move on the row under `p`, and whether `p` is on its
+    /// empty side (the moved code's other end opens from there).
+    fn peer_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, bool)> {
+        if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
+            return None;
+        }
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
+        let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
+        let pi = r.peer?;
+        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
+        let empty = if side == OLD { r.o.is_none() } else { r.n.is_none() };
+        Some((pi, empty))
+    }
+
+    /// Opens the popup of the file's first cross-file move (screenshots).
+    pub fn open_first_move(&mut self) -> bool {
+        if !self.analysed || self.view().peers.is_empty() {
+            return false;
+        }
+        self.open_moved(0);
+        true
+    }
+
+    /// Opens the other end of a cross-file move in a popup.
+    fn open_moved(&mut self, pi: usize) {
+        let local = self.path.clone();
+        self.moved = super::moved::MovedPeek::new(&self.views, self.view(), pi, &local).map(|p| (pi, p));
+        if self.moved.is_none() {
+            self.message = Some("can't show where that went".into());
         }
     }
 
@@ -583,6 +650,7 @@ impl DiffView {
     fn input(&mut self, ui: &Ui, resp: &egui::Response, focused: bool, m: &Metrics) {
         self.hovered_button = resp.hover_pos().and_then(|p| self.button_at(p, m));
         self.hovered_tool = resp.hover_pos().and_then(|p| self.toolbar.iter().position(|t| t.0.contains(p)));
+        self.hovered_peer = resp.hover_pos().filter(|_| self.hovered_tool.is_none()).and_then(|p| self.peer_at(p, m));
         // keep the bar of the change it's on while the pointer is over it
         self.active_hunk = match self.hovered_tool {
             Some(t) => Some(self.toolbar[t].1),
@@ -623,6 +691,7 @@ impl DiffView {
             && !on_ruler(origin)
             && self.button_at(origin, m).is_none()
             && !self.toolbar.iter().any(|t| t.0.contains(origin))
+            && !matches!(self.peer_at(origin, m), Some((_, true)))
             && self.click(origin, m)
         {
             let c = self.cur[self.side];
@@ -839,6 +908,10 @@ impl DiffView {
             self.apply_hunk(&hunk, to_new);
             return false;
         }
+        if let Some((pi, true)) = self.peer_at(p, m) {
+            self.open_moved(pi);
+            return false;
+        }
         if let Some((h, b)) = self.button_at(p, m) {
             let hunk = self.hunks[h].clone();
             // unstaged: [stage, discard]; staged: [unstage]
@@ -1006,8 +1079,7 @@ impl DiffView {
     }
 
     fn digits(&self) -> usize {
-        let peers = self.view().peers.iter().map(|p| p.end).max().unwrap_or(0);
-        let n = self.buf[OLD].lines.len().max(self.buf[NEW].lines.len()).max(peers).max(1);
+        let n = self.buf[OLD].lines.len().max(self.buf[NEW].lines.len()).max(1);
         n.to_string().len()
     }
 
@@ -1067,14 +1139,14 @@ impl DiffView {
             let buf = &self.buf[side];
             let sel = if side == self.side { self.vim.selection(buf, &self.cur[side]) } else { None };
             let mut filler_from: Option<f32> = None;
+            let mut labels: Vec<(f32, usize, bool)> = Vec::new();
 
             for i in first..end {
                 let r = &self.rows[i];
                 let y = m.row_y(i, self.top);
                 let row_rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(m.pane_w, m.rh));
                 let line = if side == OLD { r.o } else { r.n };
-                let peer = r.peer.and_then(|p| view.peers.get(p));
-                let is_filler = r.k != Kind::PeerHead && line.is_none() && !(peer.is_some_and(|p| side_index(p.side) == side) && r.pl.is_some());
+                let is_filler = line.is_none();
 
                 match (is_filler, filler_from) {
                     (true, None) => filler_from = Some(y),
@@ -1085,39 +1157,18 @@ impl DiffView {
                     _ => {}
                 }
                 if is_filler {
-                    if r.k == Kind::Mov {
+                    if let Some(pi) = r.peer {
+                        // the empty side of a cross-file move: tinted, labelled
+                        // on its first visible row, opens the other end
+                        let hot = self.hovered_peer == Some((pi, true));
+                        pp.rect_filled(row_rect, 0.0, pal.mov_line.gamma_multiply(if hot { 0.9 } else { 0.45 }));
+                        pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
+                        if i == first || self.rows[i - 1].block != r.block {
+                            labels.push((y, pi, hot));
+                        }
+                    } else if r.k == Kind::Mov {
                         pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border.gamma_multiply(0.4));
                     }
-                    continue;
-                }
-
-                if r.k == Kind::PeerHead {
-                    let Some(p) = peer else { continue };
-                    pp.rect_filled(row_rect, 0.0, pal.peer_head);
-                    let span = |a: usize, b: usize| if b - a > 1 { format!("{}–{}", a + 1, b) } else { format!("{}", a + 1) };
-                    let text = if side_index(p.side) == side {
-                        let verb = if p.side == "old" { "moved from" } else { "moved to" };
-                        let sim = match (p.modified, p.similarity) {
-                            (true, Some(s)) => format!(" · modified, {:.0}% similar", s * 100.0),
-                            _ => String::new(),
-                        };
-                        format!("⇄ {verb} {}:{}{sim}", p.file, span(p.start, p.end))
-                    } else {
-                        let local = if side == OLD { &view.old_path } else { &view.new_path };
-                        format!("{}:{}", local.as_deref().unwrap_or(""), span(p.local[0], p.local[1]))
-                    };
-                    pp.text(Pos2::new(x0 + 10.0, row_rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.0), pal.fg);
-                    continue;
-                }
-
-                if line.is_none()
-                    && let (Some(p), Some(pl)) = (peer, r.pl)
-                {
-                    pp.rect_filled(row_rect, 0.0, pal.mov_line);
-                    pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
-                    gutter(&pp, m, row_rect, &(pl + 1).to_string(), "⇄", pal.mov_border, pal);
-                    let segs = p.lines.get(pl.wrapping_sub(p.start)).map(Vec::as_slice).unwrap_or(&[]);
-                    tp.galley(Pos2::new(tx, y), tp.layout_job(job(segs, m, pal, true)), pal.fg);
                     continue;
                 }
 
@@ -1189,6 +1240,16 @@ impl DiffView {
             if let Some(from) = filler_from {
                 let bottom = m.row_y(end, self.top);
                 hatch(&pp, Rect::from_min_max(Pos2::new(x0, from), Pos2::new(x0 + m.pane_w, bottom)), pal.filler);
+            }
+            // over the hatch: "⇄ moved to file:lines" chips
+            for (y, pi, hot) in labels {
+                let Some(p) = view.peers.get(pi) else { continue };
+                let text = format!("{}   ›", move_label(p));
+                let g = pp.layout_no_wrap(text, FontId::proportional(12.0), pal.fg);
+                let r = Rect::from_min_size(Pos2::new(x0 + 8.0, y + 1.0), Vec2::new(g.size().x + 14.0, m.rh - 2.0));
+                pp.rect_filled(r, 4.0, if hot { pal.mov_border.gamma_multiply(0.55) } else { pal.peer_head });
+                pp.rect_stroke(r, 4.0, Stroke::new(1.0, pal.mov_border), StrokeKind::Inside);
+                pp.galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, pal.fg);
             }
         }
         for x in [m.pane_x(OLD) + m.pane_w, m.pane_x(NEW)] {
@@ -1444,7 +1505,18 @@ pub(crate) fn seg_job(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, itali
 }
 
 /// VS Code's diagonal hatch for filler rows.
-fn hatch(p: &egui::Painter, r: Rect, color: Color32) {
+/// "⇄ moved to src/open.rs:43–46 · modified, 85% similar"
+fn move_label(p: &tree_diff::view::Peer) -> String {
+    let span = if p.end - p.start > 1 { format!("{}–{}", p.start + 1, p.end) } else { format!("{}", p.start + 1) };
+    let verb = if p.side == "old" { "moved from" } else { "moved to" };
+    let sim = match (p.modified, p.similarity) {
+        (true, Some(s)) => format!(" · modified, {:.0}% similar", s * 100.0),
+        _ => String::new(),
+    };
+    format!("⇄ {verb} {}:{span}{sim}", p.file)
+}
+
+pub(crate) fn hatch(p: &egui::Painter, r: Rect, color: Color32) {
     if r.height() <= 0.0 {
         return;
     }
@@ -1670,7 +1742,7 @@ mod tests {
     use super::*;
 
     fn row(o: Option<usize>, n: Option<usize>, k: Kind) -> Row {
-        Row { o, n, k, block: 0, change: None, peer: None, pl: None }
+        Row { o, n, k, block: 0, change: None, peer: None }
     }
 
     #[test]
