@@ -4,7 +4,7 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-10
 
 ### Added
 - Actions on a single change in the side-by-side diff, where they're easy to
@@ -12,6 +12,19 @@ All notable changes to graphite are listed here. The format follows
   Commit… in a commit's diff; Stage / Discard Change for unstaged changes;
   Unstage Change for staged ones), the same in a right-click menu (with Copy
   Old / New Lines), and tooltips on the small buttons between the panes.
+- Code moved to or from another file opens in a peek: click the striped
+  side of the move (labelled "⇄ moved to file:lines") and the other file
+  opens over that pane, scrolled level with the moved block, with a purple
+  trail joining the two and the words that changed on the way highlighted.
+  It follows the diff as it scrolls and scrolls on its own; Esc, × or a
+  click elsewhere closes it.
+
+### Changed
+- The diff no longer puts the other file's lines inline next to moved code;
+  that side shows the label (and a tooltip on hover) instead.
+
+### Fixed
+- A moved function's closing brace showed as deleted instead of moved.
 
 ## [0.2.1] - 2026-12-10
 
@@ -97,6 +110,7 @@ The first release.
   view.
 - App icon and desktop entry for Linux launchers.
 
+[0.3.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.3.0
 [0.2.1]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.2.1
 [0.2.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.2.0
 [0.1.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.1.0
