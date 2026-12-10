@@ -4,6 +4,15 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Actions on a single change in the side-by-side diff, where they're easy to
+  find: buttons on the change under the mouse or cursor (Remove from
+  Commit… in a commit's diff; Stage / Discard Change for unstaged changes;
+  Unstage Change for staged ones), the same in a right-click menu (with Copy
+  Old / New Lines), and tooltips on the small buttons between the panes.
+
 ## [0.2.1] - 2026-12-10
 
 ### Fixed

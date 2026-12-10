@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
     text::{LayoutJob, TextFormat},
 };
 use tree_diff::model::Seg;
@@ -101,6 +101,14 @@ pub struct DiffView {
     /// buffer version last sent for analysis
     pub requested_version: Option<u64>,
     hovered_button: Option<(usize, usize)>,
+    /// the labelled actions over the active change, as last drawn:
+    /// (rect, hunk index, action)
+    toolbar: Vec<(Rect, usize, usize)>,
+    hovered_tool: Option<usize>,
+    /// the change under the pointer, else the one under the cursor
+    active_hunk: Option<usize>,
+    /// the change a right-click menu is open for
+    menu_hunk: Option<Hunk>,
     /// editor font size (the font itself is egui's monospace family)
     pub font_size: f32,
     /// text for the system clipboard
@@ -188,6 +196,10 @@ impl DiffView {
             edited_at: None,
             requested_version: None,
             hovered_button: None,
+            toolbar: Vec::new(),
+            hovered_tool: None,
+            active_hunk: None,
+            menu_hunk: None,
             removable: false,
             font_size: 13.0,
             clipboard: None,
@@ -478,6 +490,7 @@ impl DiffView {
         self.draw_header(&painter, &m, rect, &pal);
         self.draw_rows(&painter, &m, &pal, focused);
         self.draw_buttons(&painter, &m, &pal);
+        self.draw_toolbar(ui, &painter, &m, &pal);
         self.draw_ruler(&painter, &m, rect, &pal);
         if let Some(text) = self.clipboard.take() {
             ui.ctx().copy_text(text);
@@ -489,8 +502,79 @@ impl DiffView {
             && p.y > m.body.top()
             && p.x < m.body.right()
             && self.hovered_button.is_none()
+            && self.hovered_tool.is_none()
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if self.hovered_tool.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // right-click on a change: its actions
+        if resp.secondary_clicked() {
+            self.menu_hunk = resp.interact_pointer_pos().and_then(|p| self.hunk_at(p, &m)).map(|h| self.hunks[h].clone());
+        }
+        if self.menu_hunk.is_some() {
+            resp.context_menu(|ui| self.hunk_menu(ui));
+        }
+        // what the small gap buttons do
+        if let Some((_, b)) = self.hovered_button
+            && let Some(&(label, _)) = self.actions().get(b)
+        {
+            resp.on_hover_text_at_pointer(label.trim_end_matches('…'));
+        }
+    }
+
+    /// The actions on one change: (label, `apply_hunk`'s `to_new`).
+    fn actions(&self) -> &'static [(&'static str, bool)] {
+        match self.kind {
+            DiffKind::Unstaged => &[("Stage Change", false), ("Discard Change", true)],
+            DiffKind::Staged => &[("Unstage Change", true)],
+            DiffKind::Commit if self.removable => &[("Remove from Commit…", true)],
+            DiffKind::Commit => &[],
+        }
+    }
+
+    /// The change on the row under `p` (either pane).
+    fn hunk_at(&self, p: Pos2, m: &Metrics) -> Option<usize> {
+        if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
+            return None;
+        }
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
+        if row < 0.0 {
+            return None;
+        }
+        let row = row as usize;
+        self.hunks.iter().position(|h| h.rows.contains(&row))
+    }
+
+    fn hunk_menu(&mut self, ui: &mut Ui) {
+        let Some(h) = self.menu_hunk.clone() else { return };
+        let lines = |r: [usize; 2]| r[1] - r[0];
+        let what = match (lines(h.o), lines(h.n)) {
+            (0, n) => format!("{n} added line{}", if n == 1 { "" } else { "s" }),
+            (o, 0) => format!("{o} deleted line{}", if o == 1 { "" } else { "s" }),
+            (o, n) => format!("{o} → {n} lines"),
+        };
+        ui.label(RichText::new(format!("Change: {what}")).small().weak());
+        if self.kind == DiffKind::Commit && !self.removable {
+            ui.add_enabled(false, egui::Button::new("Remove from Commit…"))
+                .on_disabled_hover_text("Only commits in the current branch's history (not stashes) can be changed");
+        }
+        for &(label, to_new) in self.actions() {
+            if ui.button(label).clicked() {
+                self.apply_hunk(&h, to_new);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Copy Old Lines").clicked() {
+            self.clipboard = Some(self.buf[OLD].lines.get(h.o[0]..h.o[1]).unwrap_or(&[]).join("\n"));
+            ui.close();
+        }
+        if ui.button("Copy New Lines").clicked() {
+            self.clipboard = Some(self.buf[NEW].lines.get(h.n[0]..h.n[1]).unwrap_or(&[]).join("\n"));
+            ui.close();
         }
     }
 
@@ -498,6 +582,15 @@ impl DiffView {
 
     fn input(&mut self, ui: &Ui, resp: &egui::Response, focused: bool, m: &Metrics) {
         self.hovered_button = resp.hover_pos().and_then(|p| self.button_at(p, m));
+        self.hovered_tool = resp.hover_pos().and_then(|p| self.toolbar.iter().position(|t| t.0.contains(p)));
+        // keep the bar of the change it's on while the pointer is over it
+        self.active_hunk = match self.hovered_tool {
+            Some(t) => Some(self.toolbar[t].1),
+            None => resp.hover_pos().and_then(|p| self.hunk_at(p, m)).or_else(|| {
+                let row = self.cursor_row();
+                self.hunks.iter().position(|h| h.rows.contains(&row))
+            }),
+        };
         if resp.hovered() {
             let d = ui.input(|i| i.smooth_scroll_delta);
             if d.y != 0.0 {
@@ -529,6 +622,7 @@ impl DiffView {
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
             && !on_ruler(origin)
             && self.button_at(origin, m).is_none()
+            && !self.toolbar.iter().any(|t| t.0.contains(origin))
             && self.click(origin, m)
         {
             let c = self.cur[self.side];
@@ -739,6 +833,12 @@ impl DiffView {
     /// Clicks a gap button, or puts the cursor where clicked. Returns
     /// whether the cursor was placed.
     fn click(&mut self, p: Pos2, m: &Metrics) -> bool {
+        if let Some(&(_, h, a)) = self.toolbar.iter().find(|t| t.0.contains(p))
+            && let (Some(hunk), Some(&(_, to_new))) = (self.hunks.get(h).cloned(), self.actions().get(a))
+        {
+            self.apply_hunk(&hunk, to_new);
+            return false;
+        }
         if let Some((h, b)) = self.button_at(p, m) {
             let hunk = self.hunks[h].clone();
             // unstaged: [stage, discard]; staged: [unstage]
@@ -1116,6 +1216,43 @@ impl DiffView {
                 let color = if !self.analysed { pal.line_no.gamma_multiply(0.5) } else if hovered { pal.fg } else { pal.line_no };
                 p.text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(15.0), color);
             }
+        }
+    }
+
+    /// Labelled buttons for the active change, at the top right of the new
+    /// pane (kept in view while the change is), like VS Code's inline actions.
+    fn draw_toolbar(&mut self, ui: &Ui, painter: &egui::Painter, m: &Metrics, pal: &Palette) {
+        self.toolbar.clear();
+        let actions = self.actions();
+        let Some((hi, h)) = self.active_hunk.and_then(|i| self.hunks.get(i).map(|h| (i, h.clone()))) else { return };
+        if actions.is_empty() {
+            return;
+        }
+        let (top, bottom) = (m.row_y(h.rows.start, self.top), m.row_y(h.rows.end, self.top));
+        if bottom <= m.body.top() || top >= m.body.bottom() {
+            return;
+        }
+        let font = FontId::proportional(12.0);
+        let height = (m.rh - 2.0).max(18.0);
+        // on the change's first row, or the top of the view if that's scrolled away
+        let y = top.max(m.body.top() + 1.0).min(bottom - height).max(top);
+        let mut x = m.pane_x(NEW) + m.pane_w - 8.0;
+        let p = painter.with_clip_rect(m.body);
+        for (a, &(label, _)) in actions.iter().enumerate().rev() {
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), pal.fg));
+            let r = Rect::from_min_size(Pos2::new(x - g.size().x - 16.0, y + 1.0), Vec2::new(g.size().x + 16.0, height));
+            let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|q| r.contains(q));
+            let danger = label.starts_with("Remove") || label.starts_with("Discard");
+            let fill = match (hovered, danger) {
+                (true, true) => pal.del_line.gamma_multiply(2.5),
+                (true, false) => pal.button_hover.gamma_multiply(2.0),
+                _ => pal.header,
+            };
+            p.rect_filled(r, 4.0, fill);
+            p.rect_stroke(r, 4.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+            p.galley(Pos2::new(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, if self.analysed { pal.fg } else { pal.line_no });
+            self.toolbar.push((r, hi, a));
+            x = r.left() - 6.0;
         }
     }
 
