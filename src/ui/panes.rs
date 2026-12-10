@@ -356,8 +356,8 @@ impl State {
                 ui.label(RichText::new(format!("  … and {} more", staged - 6)).color(c.fg_dim));
             }
             match plan.rewrites {
-                0 => ui.label(RichText::new("It's the latest commit: this is git commit --amend.").color(c.fg_dim)),
-                n => ui.label(RichText::new(format!("{} after it will be rewritten (fixup commit + autosquash rebase). Unstaged changes are kept; if the rebase would conflict, nothing changes.", if n == 1 { "1 commit".to_string() } else { format!("{n} commits") })).color(c.fg)),
+                0 => ui.label(RichText::new("It's the latest commit (like git commit --amend). Unstaged changes are kept.").color(c.fg_dim)),
+                n => ui.label(RichText::new(format!("{} after it will be replayed on top. Unstaged changes are kept; if a later commit would conflict, nothing changes.", if n == 1 { "1 commit".to_string() } else { format!("{n} commits") })).color(c.fg)),
             };
             if plan.pushed {
                 ui.label(RichText::new("This commit is already pushed: you'll need to force push afterwards.").color(c.modified));
@@ -767,10 +767,13 @@ impl State {
     fn remove_dialog(&mut self, ctx: &egui::Context, target: git2::Oid, removals: &[crate::repo::Removal]) {
         use crate::repo::Removal;
         let c = Colors::new(ctx.global_style().visuals.dark_mode);
-        let summary = self.repo.summary(target).unwrap_or_default();
-        // the commits replayed: target..HEAD
-        let later = self.repo.resolve("HEAD").and_then(|h| self.repo.log_between(h, target, 0)).map_or(0, |(_, n)| n);
-        let pushed = self.repo.is_pushed(target);
+        if self.remove_info.as_ref().is_none_or(|i| i.0 != target) {
+            let summary = self.repo.summary(target).unwrap_or_default();
+            // the commits replayed: target..HEAD
+            let later = self.repo.resolve("HEAD").and_then(|h| self.repo.log_between(h, target, 0)).map_or(0, |(_, n)| n);
+            self.remove_info = Some((target, summary, later, self.repo.is_pushed(target)));
+        }
+        let Some((_, summary, later, pushed)) = self.remove_info.clone() else { return };
         let what = match removals {
             [Removal::File(p)] => format!("Remove {} from this commit?", file_name(p)),
             [Removal::Change { path, .. }] => format!("Remove this change to {} from the commit?", file_name(path)),
@@ -821,6 +824,7 @@ impl State {
         }
         if let Some(choice) = decided {
             self.confirm = None;
+            self.remove_info = None;
             if let Some(keep) = choice {
                 self.remove_from_commit(target, removals, keep);
             }

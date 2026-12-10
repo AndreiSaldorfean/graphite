@@ -115,6 +115,10 @@ pub struct State {
     /// a merge / rebase / cherry-pick / revert in progress
     pub operation: Option<crate::repo::Operation>,
     pub confirm: Option<Confirm>,
+    /// what the remove-from-commit dialog says about its commit (summary,
+    /// commits replayed after it, already pushed), read once when it opens:
+    /// walking the history every frame froze the window on big repos
+    pub remove_info: Option<(Oid, String, usize, bool)>,
     /// files of the selected commit
     pub files: Vec<ChangedFile>,
     pub file: Option<FileSel>,
@@ -236,6 +240,7 @@ impl App {
             merge_path: None,
             operation: None,
             confirm: None,
+            remove_info: None,
             files: Vec::new(),
             file: None,
             analyses,

@@ -107,6 +107,19 @@ pub struct AmendPlan {
     pub pushed: bool,
 }
 
+/// A path's (blob, mode) in a tree, if it's there.
+fn entry_in(t: Option<&git2::Tree>, p: &str) -> Option<(Oid, i32)> {
+    t.and_then(|t| t.get_path(Path::new(p)).ok()).map(|e| (e.id(), e.filemode()))
+}
+
+fn mode_of(m: i32) -> git2::FileMode {
+    match m {
+        0o100755 => git2::FileMode::BlobExecutable,
+        0o120000 => git2::FileMode::Link,
+        _ => git2::FileMode::Blob,
+    }
+}
+
 pub struct Repo {
     git: Repository,
 }
@@ -373,60 +386,150 @@ impl Repo {
         if !self.status()?.staged.iter().any(|_| true) {
             bail!("nothing is staged");
         }
-        // the commits after target, which the rebase rewrites
-        let mut later = Vec::new();
-        if head.id() != target {
-            if !self.git.graph_descendant_of(head.id(), target)? {
-                bail!("that commit isn't in the history of {}", self.head_name());
-            }
-            let mut walk = self.git.revwalk()?;
-            walk.push(head.id())?;
-            walk.hide(target)?;
-            for id in walk {
-                let c = self.git.find_commit(id?)?;
-                if c.parent_count() > 1 {
-                    bail!("there's a merge commit after it ({}); rewriting history across merges isn't supported", &c.id().to_string()[..8]);
-                }
-                later.push(c.id());
-            }
-            if self.git.find_commit(target)?.parent_count() > 1 {
-                bail!("can't fix up a merge commit");
-            }
+        // the commits after target, which get rewritten
+        let later = self.later_commits(target, &head)?;
+        if !later.is_empty() && self.git.find_commit(target)?.parent_count() > 1 {
+            bail!("can't fix up a merge commit");
         }
         // already on a remote: rewriting it means a force push
-        let mut pushed = false;
-        for r in self.git.references_glob("refs/remotes/*")? {
-            if let Some(id) = r?.target()
-                && (id == target || self.git.graph_descendant_of(id, target)?)
-            {
-                pushed = true;
-                break;
-            }
-        }
-        Ok(AmendPlan { target, rewrites: later.len(), pushed })
+        Ok(AmendPlan { target, rewrites: later.len(), pushed: self.is_pushed(target) })
     }
 
-    /// Folds the staged changes into `plan.target`: `git commit --amend` for
-    /// HEAD, else a fixup commit and an autosquash rebase (like lazygit).
-    /// Unstaged changes are kept (autostash). If the rebase stops on a
-    /// conflict it is aborted and everything is put back as it was.
+    /// Folds the staged changes into `plan.target`: the commit is rewritten
+    /// with them and the commits after it replayed on top, all in memory
+    /// with libgit2 (no fixup commit, rebase, hooks or checkout: through the
+    /// git CLI that blocked the window for seconds, and forever when git
+    /// waited on a hook or a signing passphrase). The working tree isn't
+    /// touched, so unstaged changes stay as they are; nothing changes if a
+    /// later commit conflicts.
     pub fn amend_into(&self, plan: &AmendPlan) -> Result<()> {
-        let git = |args: &[&str]| self.git_cli(args).map(|_| ());
-        let target = plan.target.to_string();
-        if plan.rewrites == 0 {
-            return git(&["commit", "--amend", "--no-edit"]);
+        if self.git.state() != git2::RepositoryState::Clean {
+            bail!("a merge, rebase or cherry-pick is in progress; finish it first");
         }
-        git(&["commit", &format!("--fixup={target}")])?;
-        let base = match self.git.find_commit(plan.target)?.parent_count() {
-            0 => "--root".to_string(),
-            _ => format!("{target}~1"),
+        let head = self.git.head()?.peel_to_commit()?;
+        let mut index = self.git.index()?;
+        if index.has_conflicts() {
+            bail!("the index has conflicts; resolve them first");
+        }
+        let (head_tree, index_tree) = (head.tree()?, self.git.find_tree(index.write_tree()?)?);
+        // the staged paths (both names of a rename)
+        let mut paths: Vec<String> = Vec::new();
+        for d in self.git.diff_tree_to_tree(Some(&head_tree), Some(&index_tree), None)?.deltas() {
+            for f in [d.old_file(), d.new_file()] {
+                if let Some(p) = f.path().and_then(|p| p.to_str())
+                    && !paths.iter().any(|x| x == p)
+                {
+                    paths.push(p.to_string());
+                }
+            }
+        }
+        if paths.is_empty() {
+            bail!("nothing is staged");
+        }
+        let later = self.later_commits(plan.target, &head)?;
+        if later.len() != plan.rewrites {
+            bail!("the history changed since; try again");
+        }
+        let commit = self.git.find_commit(plan.target)?;
+        let new_tree = if later.is_empty() {
+            index_tree.id()
+        } else {
+            // the staged change (HEAD -> index) applied to the commit
+            let mut opts = git2::MergeOptions::new();
+            opts.find_renames(false);
+            let mut merged = self.git.merge_trees(&head_tree, &commit.tree()?, &index_tree, Some(&opts))?;
+            if merged.has_conflicts() {
+                bail!("the staged changes don't apply to that commit (later commits changed the same lines); nothing was changed");
+            }
+            merged.write_tree_to(&self.git)?
         };
-        if let Err(e) = git(&["-c", "rebase.updateRefs=false", "rebase", "--interactive", "--autosquash", "--autostash", &base]) {
-            // back to before: abort the rebase, then undo the fixup commit
-            // (its changes return to the index)
-            let _ = git(&["rebase", "--abort"]);
-            let _ = git(&["reset", "--soft", "HEAD~1"]);
-            bail!("{e:#} (it would conflict with a later commit; nothing was changed)");
+        let committer = self.git.signature().unwrap_or_else(|_| commit.committer().to_owned());
+        let parents: Vec<git2::Commit> = commit.parents().collect();
+        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+        let new_target = self.git.commit(None, &commit.author(), &committer, commit.message_raw().unwrap_or(""), &self.git.find_tree(new_tree)?, &parent_refs)?;
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let tip = self.replay(&later, self.git.find_commit(new_target)?, &paths, &committer)?;
+        self.move_head(&tip, &format!("graphite: amend staged changes into {}", &plan.target.to_string()[..8]))?;
+        // the index already holds the result, unless replaying merged it
+        // differently: then it takes the new HEAD (the working tree keeps
+        // what's on disk, so any difference shows as unstaged)
+        let tip_tree = tip.tree()?;
+        if tip_tree.id() != index_tree.id() {
+            index.read_tree(&tip_tree)?;
+            index.write()?;
+        }
+        Ok(())
+    }
+
+    /// The commits after `target` up to `head`, oldest first (to rewrite
+    /// them); errors if `target` isn't in head's history or a merge is.
+    fn later_commits(&self, target: Oid, head: &git2::Commit) -> Result<Vec<git2::Commit<'_>>> {
+        let mut later = Vec::new();
+        if head.id() == target {
+            return Ok(later);
+        }
+        if !self.git.graph_descendant_of(head.id(), target)? {
+            bail!("that commit isn't in the history of {}", self.head_name());
+        }
+        let mut walk = self.git.revwalk()?;
+        walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)?;
+        walk.push(head.id())?;
+        walk.hide(target)?;
+        for id in walk {
+            let c = self.git.find_commit(id?)?;
+            if c.parent_count() > 1 {
+                bail!("there's a merge commit after it ({}); rewriting history across merges isn't supported", &c.id().to_string()[..8]);
+            }
+            later.push(c);
+        }
+        Ok(later)
+    }
+
+    /// Replays `later` onto `onto`, in memory. Only `paths` differ between
+    /// the old and the rewritten history: a commit that leaves them alone
+    /// keeps its own tree with them carried over (instant); one that changes
+    /// them is cherry-picked. Errors (nothing changed) on a conflict.
+    fn replay<'r>(&'r self, later: &[git2::Commit], onto: git2::Commit<'r>, paths: &[&str], committer: &git2::Signature) -> Result<git2::Commit<'r>> {
+        use git2::build::TreeUpdateBuilder;
+        let mut tip = onto;
+        for c in later {
+            let (c_tree, tip_tree) = (c.tree()?, tip.tree()?);
+            let c_parent_tree = c.parent(0)?.tree()?;
+            let touches = paths.iter().any(|p| entry_in(Some(&c_tree), p) != entry_in(Some(&c_parent_tree), p));
+            let t = if touches {
+                // without rename detection, which compares every file in the tree
+                let mut opts = git2::MergeOptions::new();
+                opts.find_renames(false);
+                let mut index = self.git.cherrypick_commit(c, &tip, 0, Some(&opts))?;
+                if index.has_conflicts() {
+                    bail!("it conflicts with a later commit ({} {}); nothing was changed", &c.id().to_string()[..8], c.summary().ok().flatten().unwrap_or(""));
+                }
+                index.write_tree_to(&self.git)?
+            } else {
+                let mut update = TreeUpdateBuilder::new();
+                for p in paths {
+                    match entry_in(Some(&tip_tree), p) {
+                        Some((id, mode)) => update.upsert(*p, id, mode_of(mode)),
+                        None => update.remove(*p),
+                    };
+                }
+                update.create_updated(&self.git, &c_tree)?
+            };
+            let t = self.git.find_tree(t)?;
+            let id = self.git.commit(None, &c.author(), committer, c.message_raw().unwrap_or(""), &t, &[&tip])?;
+            tip = self.git.find_commit(id)?;
+        }
+        Ok(tip)
+    }
+
+    /// Points the current branch (or a detached HEAD) at `tip`.
+    fn move_head(&self, tip: &git2::Commit, reflog: &str) -> Result<()> {
+        let head_ref = self.git.head()?;
+        if head_ref.is_branch() {
+            let name = head_ref.name().map_err(|_| anyhow::anyhow!("bad branch name"))?.to_string();
+            self.git.find_reference(&name)?.set_target(tip.id(), reflog)?;
+        } else {
+            self.git.set_head_detached(tip.id())?;
         }
         Ok(())
     }
@@ -651,7 +754,29 @@ impl Repo {
     /// force push).
     pub fn is_pushed(&self, id: Oid) -> bool {
         let Ok(refs) = self.git.references_glob("refs/remotes/*") else { return false };
-        refs.flatten().filter_map(|r| r.target()).any(|t| t == id || self.git.graph_descendant_of(t, id).unwrap_or(false))
+        let tips: std::collections::HashSet<Oid> = refs.flatten().filter_map(|r| r.resolve().ok()?.target()).collect();
+        if tips.contains(&id) {
+            return true;
+        }
+        // One walk from all remote tips that stops at the commit's parents:
+        // the commit shows up in it if and only if a tip reaches it. (A
+        // merge-base per remote branch walked the history once per branch.)
+        let walk = || -> Result<bool> {
+            let mut walk = self.git.revwalk()?;
+            for t in &tips {
+                walk.push(*t)?;
+            }
+            for p in self.git.find_commit(id)?.parent_ids() {
+                walk.hide(p)?;
+            }
+            for c in walk {
+                if c? == id {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        walk().unwrap_or(false)
     }
 
     /// Takes files or changes out of a commit: the commit is rewritten
@@ -671,20 +796,7 @@ impl Repo {
             bail!("that commit isn't in the history of {}", self.head_name());
         }
         let head = self.git.head()?.peel_to_commit()?;
-        let mut later = Vec::new();
-        if head.id() != target {
-            let mut walk = self.git.revwalk()?;
-            walk.set_sorting(Sort::TOPOLOGICAL | Sort::REVERSE)?;
-            walk.push(head.id())?;
-            walk.hide(target)?;
-            for id in walk {
-                let c = self.git.find_commit(id?)?;
-                if c.parent_count() > 1 {
-                    bail!("there's a merge commit after it ({}); rewriting history across merges isn't supported", &c.id().to_string()[..8]);
-                }
-                later.push(c);
-            }
-        }
+        let later = self.later_commits(target, &head)?;
         let paths: Vec<&str> = removals.iter().map(Removal::path).collect();
         if !keep {
             for p in &paths {
@@ -701,12 +813,6 @@ impl Repo {
         let parent_tree = match commit.parent(0) {
             Ok(p) => Some(p.tree()?),
             Err(_) => None,
-        };
-        let entry_in = |t: Option<&git2::Tree>, p: &str| t.and_then(|t| t.get_path(Path::new(p)).ok()).map(|e| (e.id(), e.filemode()));
-        let mode_of = |m: i32| match m {
-            0o100755 => git2::FileMode::BlobExecutable,
-            0o120000 => git2::FileMode::Link,
-            _ => git2::FileMode::Blob,
         };
         let mut update = TreeUpdateBuilder::new();
         for r in removals {
@@ -743,27 +849,9 @@ impl Repo {
         let message = commit.message_raw().unwrap_or("");
         let new_target = self.git.commit(None, &commit.author(), &committer, message, &self.git.find_tree(new_tree_id)?, &parent_refs)?;
 
-        // the later commits, replayed onto it
-        let mut tip = self.git.find_commit(new_target)?;
-        for c in &later {
-            let mut index = self.git.cherrypick_commit(c, &tip, 0, None)?;
-            if index.has_conflicts() {
-                bail!("it conflicts with a later commit ({} {}); nothing was changed", &c.id().to_string()[..8], c.summary().ok().flatten().unwrap_or(""));
-            }
-            let t = self.git.find_tree(index.write_tree_to(&self.git)?)?;
-            let id = self.git.commit(None, &c.author(), &committer, c.message_raw().unwrap_or(""), &t, &[&tip])?;
-            tip = self.git.find_commit(id)?;
-        }
-
-        // move the branch (or a detached HEAD)
-        let what = format!("graphite: remove {} from {}", paths.join(", "), &target.to_string()[..8]);
-        let head_ref = self.git.head()?;
-        if head_ref.is_branch() {
-            let name = head_ref.name().map_err(|_| anyhow::anyhow!("bad branch name"))?.to_string();
-            self.git.find_reference(&name)?.set_target(tip.id(), &what)?;
-        } else {
-            self.git.set_head_detached(tip.id())?;
-        }
+        // the later commits, replayed onto it, and the branch moved there
+        let tip = self.replay(&later, self.git.find_commit(new_target)?, &paths, &committer)?;
+        self.move_head(&tip, &format!("graphite: remove {} from {}", paths.join(", "), &target.to_string()[..8]))?;
 
         // the index and working tree for those paths
         let (old_tree, new_tree) = (head.tree()?, tip.tree()?);
@@ -1097,3 +1185,5 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+
