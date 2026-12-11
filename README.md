@@ -56,8 +56,14 @@ staging, unstaging, discarding, editing and amending.
   or deleted for good; later commits are replayed on top
 - **Compare** any two branches, tags or commits (Graph → Compare…, or a
   commit's menu), either since they diverged like GitHub or tree against tree
+- **Search History**: commits whose changes or messages match some text or a
+  regular expression, with the matching lines; click one to open it there
+- **Inline blame** (a setting), like GitLens / gitsigns
+- Moved code shown as moved whatever the language, within a file or across
+  files, also when it changed a little on the way; **⇄ Moved Code** in the
+  graph lists only the commits that move code
 
-Planned: search, and more lazygit favourites. See the
+Planned: more lazygit favourites. See the
 [changelog](CHANGELOG.md) for what's in each release.
 
 ---

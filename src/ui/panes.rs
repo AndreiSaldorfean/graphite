@@ -8,7 +8,7 @@ use super::widgets::{self, Accent, FileRow, Icon, dir_row, file_row, icon_button
 use crate::app::{Comparison, Confirm, FileSel, Selection, State, Tab};
 use crate::diff::analysis::Source;
 use crate::repo::{ChangedFile, RefKind};
-use crate::settings::{FileView, Fonts, Theme};
+use crate::settings::{FileView, Fonts, Hinting, Theme};
 
 const LANE_W: f32 = 14.0;
 const GRAPH_ROW_H: f32 = 24.0;
@@ -112,6 +112,13 @@ impl State {
 
     /// The files of the commit (or stash) picked in the graph.
     pub fn commit_ui(&mut self, ui: &mut Ui) {
+        // analyse the commit (for its moved code) even with the diff closed
+        if self.compare.is_none()
+            && let Some(id) = self.commit
+        {
+            let ctx = ui.ctx().clone();
+            let _ = self.analyses.get(Source::Commit(id), move || ctx.request_repaint());
+        }
         // the pane works on `order`: lend it the Commit pane's
         std::mem::swap(&mut self.order, &mut self.commit_order);
         self.files_pane(ui, true);
@@ -492,7 +499,7 @@ impl State {
                     let selected = self.merge_path.as_deref() == Some(f.path.as_str());
                     let dirty = self.merges.get(&f.path).is_some_and(|m| m.dirty());
                     let name = format!("{}{}", file_name(&f.path), if dirty { " ●" } else { "" });
-                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: Some(c.deleted) });
+                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: Some(c.deleted), moved: false });
                     if resp.clicked() {
                         ops.push(Op::OpenMerge(f.path.clone()));
                     }
@@ -919,6 +926,9 @@ impl State {
     /// Files as a list (name, then the folder dimmed) or as a folder tree.
     #[allow(clippy::too_many_arguments)]
     fn file_rows(&self, ui: &mut Ui, files: &[ChangedFile], source: Source, key: &str, actions: &[(Icon, &str)], focused: bool, unsaved: &[String], accent: Option<Color32>, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
+        // files with moved code, once tree-diff has looked at them
+        let views = self.analyses.ready(source).cloned();
+        let moved = views.as_ref().map(|v| v.moved_files()).unwrap_or_default();
         let mut row = |ui: &mut Ui, f: &ChangedFile, depth: usize, detail: &str, order: &mut Vec<FileSel>, ops: &mut Vec<Op>| {
             let sel = FileSel { source, path: f.path.clone() };
             let selected = self.file.as_ref() == Some(&sel) || self.picked.contains(&sel);
@@ -926,7 +936,12 @@ impl State {
             if source == Source::Unstaged && unsaved.contains(&f.path) {
                 name.push_str(" ●");
             }
-            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
+            let moves = moved.get(f.path.as_str()).copied();
+            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent, moved: moves.is_some() });
+            let resp = match moves {
+                Some(n) => resp.on_hover_text(format!("⇄ code moved {} this file ({n} {})", if f.status == 'D' { "out of" } else { "into or out of" }, if n == 1 { "block" } else { "blocks" })),
+                None => resp,
+            };
             // buttons and the menu act on the selection when this row is in it
             let targets = || self.targets(Some(&sel));
             match (source, action) {
@@ -1061,8 +1076,46 @@ impl State {
                     }
                     self.compare_open = true;
                 }
+                let moved = egui::Button::new(RichText::new("⇄ Moved Code").color(if self.moves_filter { c.fg } else { c.fg_dim })).selected(self.moves_filter);
+                if ui.add(moved).on_hover_text("Only the commits that move code, within a file or between files").clicked() {
+                    self.moves_filter = !self.moves_filter;
+                }
+                if self.moves_filter {
+                    ui.add(egui::DragValue::new(&mut self.moves_min_lines).range(1..=500).speed(0.2).prefix("≥ ").suffix(" lines"))
+                        .on_hover_text("Only moves of at least this many lines (in all)");
+                }
             });
         });
+
+        // only commits that move code: scanned in the background, newest first
+        let filter = self.moves_filter;
+        let mut visible: Vec<usize> = (0..self.commits.len()).collect();
+        if filter {
+            let key = (self.commits.first().map(|c| c.id), self.commits.len());
+            if self.move_scan.as_ref().is_none_or(|(_, first, n)| (*first, *n) != key) {
+                let ids: Vec<git2::Oid> = self.commits.iter().map(|c| c.id).collect();
+                let ctx = ui.ctx().clone();
+                self.move_scan = Some((crate::moves::Scanner::start(&self.repo.git_dir(), &ids, move || ctx.request_repaint()), key.0, key.1));
+            }
+            let (scan, ..) = self.move_scan.as_mut().unwrap();
+            let running = scan.poll();
+            let min = self.moves_min_lines;
+            visible.retain(|&i| scan.found.get(&self.commits[i].id).is_some_and(|m| m.moves > 0 && m.lines >= min));
+            let ids: Vec<git2::Oid> = self.commits.iter().map(|c| c.id).collect();
+            let done = scan.scanned(&ids);
+            let text = if running {
+                format!("Looking for moved code… {done} of {} commits · {} found", ids.len(), visible.len())
+            } else {
+                format!("{} of {} commits move code", visible.len(), ids.len())
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                if running {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(text).small().color(c.fg_dim));
+            });
+        }
 
         // column headers
         let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
@@ -1132,8 +1185,9 @@ impl State {
         let mut compare_base: Option<(String, String)> = None;
         let mut mark_for_compare = None;
         let mut merge_branch = None;
-        egui::ScrollArea::vertical().id_salt("graph-scroll").auto_shrink(false).show_rows(ui, GRAPH_ROW_H, self.commits.len(), |ui, range| {
-            for i in range {
+        let move_info = |id: &git2::Oid| self.move_scan.as_ref().filter(|_| filter).and_then(|(s, ..)| s.found.get(id).copied());
+        egui::ScrollArea::vertical().id_salt(if filter { "graph-moves-scroll" } else { "graph-scroll" }).auto_shrink(false).show_rows(ui, GRAPH_ROW_H, visible.len(), |ui, range| {
+            for i in range.map(|k| visible[k]) {
                 let (commit, row) = (&self.commits[i], &self.rows[i]);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GRAPH_ROW_H), Sense::click());
                 let selected = self.selected == Some(Selection::Commit(commit.id));
@@ -1144,13 +1198,19 @@ impl State {
                 let x = |lane: usize| rect.left() + 8.0 + lane as f32 * LANE_W;
                 let (top, mid, bottom) = (rect.top(), rect.center().y, rect.bottom());
                 let color = |lane: usize| LANE_COLORS[lane % LANE_COLORS.len()];
-                for &(a, b) in &row.edges_in {
-                    gp.line_segment([Pos2::new(x(a), top), Pos2::new(x(b), mid)], Stroke::new(1.5, color(a)));
+                if filter {
+                    // a filtered list: no lanes, just where each commit sits
+                    gp.line_segment([Pos2::new(x(0), top), Pos2::new(x(0), bottom)], Stroke::new(1.5, c.border));
+                    gp.circle_filled(Pos2::new(x(0), mid), 4.0, Color32::from_rgb(0xa7, 0x8b, 0xfa));
+                } else {
+                    for &(a, b) in &row.edges_in {
+                        gp.line_segment([Pos2::new(x(a), top), Pos2::new(x(b), mid)], Stroke::new(1.5, color(a)));
+                    }
+                    for &(a, b) in &row.edges_out {
+                        gp.line_segment([Pos2::new(x(a), mid), Pos2::new(x(b), bottom)], Stroke::new(1.5, color(b)));
+                    }
+                    gp.circle_filled(Pos2::new(x(row.lane), mid), 4.0, color(row.lane));
                 }
-                for &(a, b) in &row.edges_out {
-                    gp.line_segment([Pos2::new(x(a), mid), Pos2::new(x(b), bottom)], Stroke::new(1.5, color(b)));
-                }
-                gp.circle_filled(Pos2::new(x(row.lane), mid), 4.0, color(row.lane));
 
                 let body = egui::TextStyle::Body.resolve(ui.style());
                 let fg = if selected { c.list_active_fg } else { c.fg };
@@ -1159,6 +1219,17 @@ impl State {
                 let mut tx = desc_x;
                 for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
                     tx += ref_badge(&dp, Pos2::new(tx, mid), &r.name, r.kind, &c) + 5.0;
+                }
+                if let Some(m) = move_info(&commit.id) {
+                    // "⇄ 3 moves · 46 lines" (↔ files: some went to another file)
+                    let what = format!("⇄ {} {} · {} {}{}", m.moves, if m.moves == 1 { "move" } else { "moves" }, m.lines, if m.lines == 1 { "line" } else { "lines" }, if m.across { " · across files" } else { "" });
+                    let purple = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+                    let g = dp.layout_no_wrap(what, FontId::proportional(11.5), purple);
+                    let r = Rect::from_min_size(Pos2::new(tx, mid - 8.5), Vec2::new(g.size().x + 10.0, 17.0));
+                    dp.rect_filled(r, 3.0, purple.gamma_multiply(0.15));
+                    dp.rect_stroke(r, 3.0, Stroke::new(1.0, purple.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                    dp.galley(Pos2::new(r.left() + 5.0, mid - g.size().y / 2.0), g, purple);
+                    tx = r.right() + 6.0;
                 }
                 dp.text(Pos2::new(tx, mid), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
                 if wide {
@@ -1363,6 +1434,206 @@ impl State {
         }
     }
 
+    // ------------------------------------------------------------ search
+
+    /// Searches the history: a query bar, then the commits found, each with
+    /// the lines that matched; a line opens the commit's diff there.
+    pub fn search_ui(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        if let Some(s) = &mut self.search {
+            s.poll();
+            if !s.done {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+        let mut run = false;
+        egui::Frame::NONE.inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 6 }).show(ui, |ui| {
+            let q = &mut self.search_query;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let toggles = 3.0 * 30.0;
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut q.pattern)
+                        .id_salt("search-pattern")
+                        .hint_text(if q.regex { "Regular expression" } else { "Search history" })
+                        .desired_width((ui.available_width() - toggles).max(80.0)),
+                );
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    run = true;
+                    edit.request_focus();
+                }
+                let toggle = |ui: &mut Ui, on: &mut bool, label: &str, tip: &str| {
+                    let text = RichText::new(label).monospace().color(if *on { c.fg } else { c.fg_dim });
+                    let b = egui::Button::new(text).selected(*on).min_size(Vec2::new(28.0, 22.0));
+                    if ui.add(b).on_hover_text(tip).clicked() {
+                        *on = !*on;
+                    }
+                };
+                toggle(ui, &mut q.match_case, "Aa", "Match Case");
+                toggle(ui, &mut q.regex, ".*", "Use Regular Expression (POSIX extended, as git log -G: \\w \\s \\b work)");
+                if ui.add(egui::Button::new("⏎").min_size(Vec2::new(28.0, 22.0))).on_hover_text("Search (Enter)").clicked() {
+                    run = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.add(egui::TextEdit::singleline(&mut q.paths).id_salt("search-paths").hint_text("files to include, e.g. src/*.c").desired_width(f32::INFINITY));
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut q.code, "Changes").on_hover_text("Lines added or removed by a commit");
+                ui.checkbox(&mut q.messages, "Messages").on_hover_text("Commit messages");
+                ui.checkbox(&mut q.all, "All branches").on_hover_text("Off: only HEAD's history");
+            });
+        });
+        let q = self.search_query.clone();
+        if run && !q.pattern.is_empty() && (q.code || q.messages) {
+            if q.regex && crate::search::matcher(&q).is_none() {
+                self.error = Some("that regular expression doesn't parse; lines are listed unhighlighted".into());
+            }
+            let ctx = ui.ctx().clone();
+            let dir = self.repo.workdir().unwrap_or_else(|| self.repo.git_dir());
+            self.search_folded.clear();
+            self.search = Some(crate::search::Search::start(dir, q, move || ctx.request_repaint()));
+        }
+
+        let Some(search) = &self.search else {
+            egui::Frame::NONE.inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new("Find the commits that added or removed matching lines, or whose message matches. Press Enter to search.").color(c.fg_dim)).wrap());
+            });
+            return;
+        };
+        // progress / summary
+        let (scanned, total) = (search.scanned.load(std::sync::atomic::Ordering::Relaxed), search.total.load(std::sync::atomic::Ordering::Relaxed));
+        let lines: usize = search.results.iter().flat_map(|r| &r.files).map(|f| f.hits.len() + f.more).sum();
+        let status = if let Some(e) = &search.error {
+            e.clone()
+        } else if !search.done {
+            format!("Searching… {scanned} of {total} commits · {} found", search.results.len())
+        } else {
+            let more = if search.truncated { " (first ones only)" } else { "" };
+            format!("{} commits{more}, {lines} lines · {:.1}s", search.results.len(), search.elapsed().as_secs_f32())
+        };
+        let mut cancel = false;
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 10, top: 0, bottom: 4 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(status).small().color(if search.error.is_some() { c.conflict } else { c.fg_dim }));
+                if !search.done {
+                    ui.spinner();
+                    if ui.small_button("Stop").clicked() {
+                        cancel = true;
+                    }
+                }
+            });
+        });
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, c.border);
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let matcher = search.matcher.clone();
+        let mut open: Option<(git2::Oid, String, usize, usize)> = None;
+        let mut fold: Option<git2::Oid> = None;
+        let mut pick: Option<git2::Oid> = None;
+        let mono = FontId::monospace(12.0);
+        egui::ScrollArea::vertical().id_salt("search-scroll").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for r in &search.results {
+                let folded = self.search_folded.contains(&r.id);
+                let commit = crate::repo::Commit { id: r.id, summary: r.summary.clone(), author: r.author.clone(), time: r.time, parents: Vec::new() };
+                let stripe = r.in_message.then_some(c.accent);
+                let resp = log_row(ui, &commit, !folded, now, stripe);
+                if resp.clicked() {
+                    fold = Some(r.id);
+                }
+                if resp.double_clicked() {
+                    pick = Some(r.id);
+                }
+                if folded {
+                    continue;
+                }
+                for f in &r.files {
+                    // the file, then its lines
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+                    let p = ui.painter_at(rect);
+                    if resp.hovered() {
+                        p.rect_filled(rect, 0.0, c.list_hover);
+                    }
+                    let icon = crate::ui::file_icons::for_path(&f.path, c.dark);
+                    let x = rect.left() + 26.0;
+                    p.text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(15.0), icon.color.unwrap_or(c.fg_dim));
+                    let (name, dir) = match f.path.rsplit_once('/') {
+                        Some((d, n)) => (n, d),
+                        None => (f.path.as_str(), ""),
+                    };
+                    let n = p.text(Pos2::new(x + 18.0, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), c.fg);
+                    p.text(Pos2::new(n.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, dir, FontId::proportional(11.5), c.fg_dim);
+                    if resp.clicked() {
+                        let first = f.hits.first().map_or((1, 0), |h| (if h.added { 1 } else { 0 }, h.line));
+                        open = Some((r.id, f.path.clone(), first.0, first.1));
+                    }
+                    for h in &f.hits {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 19.0), Sense::click());
+                        let p = ui.painter_at(rect);
+                        if resp.hovered() {
+                            p.rect_filled(rect, 0.0, c.list_hover);
+                        }
+                        let sign_color = if h.added { c.added } else { c.deleted };
+                        let y = rect.center().y;
+                        let ln = p.text(Pos2::new(rect.left() + 44.0, y), Align2::LEFT_CENTER, format!("{}{:>5}", if h.added { '+' } else { '−' }, h.line + 1), mono.clone(), sign_color);
+                        // the line, trimmed, its matches highlighted
+                        let text = h.text.trim_start();
+                        let mut job = egui::text::LayoutJob::default();
+                        let plain = egui::TextFormat { font_id: mono.clone(), color: c.fg, ..Default::default() };
+                        let hit = egui::TextFormat { font_id: mono.clone(), color: c.fg, background: c.modified.gamma_multiply(0.35), ..Default::default() };
+                        let mut at = 0;
+                        if let Some(re) = &matcher {
+                            for m in re.find_iter(text).take(20) {
+                                job.append(&text[at..m.start()], 0.0, plain.clone());
+                                job.append(&text[m.start()..m.end()], 0.0, hit.clone());
+                                at = m.end();
+                            }
+                        }
+                        job.append(&text[at..], 0.0, plain);
+                        job.wrap = egui::text::TextWrapping { max_width: (rect.right() - ln.right() - 16.0).max(10.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                        let g = ui.fonts_mut(|fo| fo.layout_job(job));
+                        p.galley(Pos2::new(ln.right() + 10.0, y - g.size().y / 2.0), g, c.fg);
+                        if resp.on_hover_text(format!("{}:{} ({})", f.path, h.line + 1, if h.added { "added" } else { "removed" })).clicked() {
+                            open = Some((r.id, f.path.clone(), if h.added { 1 } else { 0 }, h.line));
+                        }
+                    }
+                    if f.more > 0 {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(50.0);
+                            ui.label(RichText::new(format!("… {} more lines", f.more)).small().color(c.fg_dim));
+                        });
+                    }
+                }
+                if r.files.is_empty() && r.in_message {
+                    ui.horizontal(|ui| {
+                        ui.add_space(30.0);
+                        ui.label(RichText::new("matched in the commit message").small().color(c.fg_dim));
+                    });
+                    ui.add_space(2.0);
+                }
+            }
+        });
+        if cancel && let Some(s) = &mut self.search {
+            s.cancel();
+        }
+        if let Some(id) = fold
+            && !self.search_folded.remove(&id)
+        {
+            self.search_folded.insert(id);
+        }
+        if let Some(id) = pick {
+            self.search_folded.remove(&id);
+            self.select(Selection::Commit(id));
+            self.show = Some(Tab::Commit);
+        }
+        if let Some((id, path, side, line)) = open {
+            self.open_at(id, &path, side, line);
+        }
+    }
+
     // ------------------------------------------------------------ settings
 
     pub fn settings_ui(&mut self, ui: &mut Ui) {
@@ -1392,21 +1663,39 @@ impl State {
                         });
                 });
                 setting(ui, &c, "Appearance", "Font Family", "The font of the panes, tabs and menus.", |ui| {
-                    font_combo(ui, "ui-font", &mut s.ui_font, &fonts.all, "Built-in (Ubuntu Light)");
+                    font_combo(ui, "ui-font", &mut s.ui_font, &fonts.all, &[], "Built-in (Ubuntu Light)");
                 });
                 setting(ui, &c, "Appearance", "Font Size", "The size of that font, in points.", |ui| {
                     ui.add(egui::DragValue::new(&mut s.ui_font_size).range(9.0..=24.0).speed(0.1).fixed_decimals(0));
                 });
 
                 group(ui, &c, "Editor");
-                setting(ui, &c, "Editor", "Font Family", "The font of the diff editor. Only monospaced fonts are listed.", |ui| {
-                    font_combo(ui, "editor-font", &mut s.editor_font, &fonts.mono, "Built-in (Hack)");
+                setting(ui, &c, "Editor", "Font Family", "The font of the diff editor. Monospaced fonts are listed first; type to search.", |ui| {
+                    font_combo(ui, "editor-font", &mut s.editor_font, &fonts.mono, &fonts.all, "Built-in (Hack)");
                 });
                 setting(ui, &c, "Editor", "Font Size", "The size of the diff editor's font, in points.", |ui| {
                     ui.add(egui::DragValue::new(&mut s.editor_font_size).range(8.0..=32.0).speed(0.1).fixed_decimals(0));
                 });
                 setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
                     ui.checkbox(&mut s.vim, "Enable Vim key bindings");
+                });
+                setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
+                    ui.checkbox(&mut s.blame, "Show git blame in the diff view");
+                });
+
+                group(ui, &c, "Text Rendering");
+                setting(ui, &c, "Text Rendering", "Hinting", "How hard letters are snapped to the pixel grid. Slight matches GNOME's default; Full is the crispest on low-resolution screens; Off keeps the font's exact shapes.", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut s.hinting, Hinting::Off, "Off");
+                        ui.radio_value(&mut s.hinting, Hinting::Slight, "Slight");
+                        ui.radio_value(&mut s.hinting, Hinting::Full, "Full");
+                    });
+                });
+                setting(ui, &c, "Text Rendering", "Sub-pixel Positioning", "Place letters at fractional pixel offsets: more even spacing, softer edges. Off snaps every letter to whole pixels, which is sharper.", |ui| {
+                    ui.checkbox(&mut s.subpixel_positioning, "Position letters between pixels");
+                });
+                setting(ui, &c, "Text Rendering", "Contrast", "Thicken light text on dark backgrounds. Bolder, but edges look blockier.", |ui| {
+                    ui.checkbox(&mut s.text_contrast, "Boost text contrast in dark themes");
                 });
 
                 group(ui, &c, "Source Control");
@@ -1486,6 +1775,7 @@ impl State {
         if let Some(e) = &self.error {
             item(None, None, e, c.conflict);
         }
+        let left_end = x;
 
         let Some(s) = status else { return };
         let mut x = rect.right() - 10.0;
@@ -1495,6 +1785,15 @@ impl State {
             }
             let r = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font.clone(), c.fg);
             x = r.left() - 16.0;
+        }
+        // the cursor line's blame, in what room is left (like GitLens)
+        if let Some(b) = &s.blame
+            && x - left_end > 120.0
+        {
+            let mut job = egui::text::LayoutJob::simple_singleline(b.clone(), font.clone(), c.fg_dim);
+            job.wrap = egui::text::TextWrapping { max_width: x - left_end - 8.0, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            p.galley(Pos2::new(x - g.size().x, y - g.size().y / 2.0), g, c.fg_dim);
         }
     }
 }
@@ -1548,14 +1847,38 @@ fn setting(ui: &mut Ui, c: &Colors, category: &str, title: &str, description: &s
     add(ui);
 }
 
-fn font_combo(ui: &mut Ui, id: &str, value: &mut String, families: &[String], builtin: &str) {
+/// A font picker with a search box: `first` are listed on top (monospaced
+/// fonts for the editor), then the rest of `others`.
+fn font_combo(ui: &mut Ui, id: &str, value: &mut String, first: &[String], others: &[String], builtin: &str) {
     let shown = if value.is_empty() { builtin.to_string() } else { value.clone() };
-    egui::ComboBox::from_id_salt(id).width(320.0).height(420.0).selected_text(shown).show_ui(ui, |ui| {
-        ui.selectable_value(value, String::new(), builtin);
-        for f in families {
+    let query_id = Id::unique((id, "font-query"));
+    let inner = egui::ComboBox::from_id_salt(id).width(320.0).height(420.0).selected_text(shown).show_ui(ui, |ui| {
+        let mut query: String = ui.data(|d| d.get_temp(query_id)).unwrap_or_default();
+        let edit = ui.add(egui::TextEdit::singleline(&mut query).hint_text("Search fonts").desired_width(f32::INFINITY));
+        if !edit.has_focus() && query.is_empty() {
+            edit.request_focus();
+        }
+        ui.data_mut(|d| d.insert_temp(query_id, query.clone()));
+        let q = query.to_lowercase();
+        let hit = |f: &&String| q.is_empty() || f.to_lowercase().contains(&q);
+        if q.is_empty() {
+            ui.selectable_value(value, String::new(), builtin);
+        }
+        for f in first.iter().filter(hit) {
+            ui.selectable_value(value, f.clone(), f);
+        }
+        let rest: Vec<&String> = others.iter().filter(hit).filter(|f| !first.contains(f)).collect();
+        if !rest.is_empty() && !first.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Other fonts (may not be monospaced)").small().weak());
+        }
+        for f in rest {
             ui.selectable_value(value, f.clone(), f);
         }
     });
+    if inner.inner.is_none() {
+        ui.data_mut(|d| d.remove::<String>(query_id));
+    }
 }
 
 /// The activity bar; returns the pane whose icon was clicked.
@@ -1564,7 +1887,14 @@ pub fn activity_bar(ui: &mut Ui, visible: &[Tab]) -> Option<Tab> {
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0.0, c.activity_bg);
     ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, c.border));
-    let items = [(Icon::SourceControl, Tab::Changes, "Source Control"), (Icon::Graph, Tab::Graph, "Graph"), (Icon::Commit, Tab::Commit, "Commit"), (Icon::Stash, Tab::Stashes, "Stashes"), (Icon::Diff, Tab::Diff, "Diff")];
+    let items = [
+        (Icon::SourceControl, Tab::Changes, "Source Control"),
+        (Icon::Search, Tab::Search, "Search History"),
+        (Icon::Graph, Tab::Graph, "Graph"),
+        (Icon::Commit, Tab::Commit, "Commit"),
+        (Icon::Stash, Tab::Stashes, "Stashes"),
+        (Icon::Diff, Tab::Diff, "Diff"),
+    ];
     let mut clicked = None;
     let mut slot = |ui: &mut Ui, r: Rect, icon: Icon, tab: Tab, tip: &str| {
         let resp = ui.interact(r, Id::unique(("activity", tab)), Sense::click()).on_hover_text(tip);

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
+use eframe::epaint::FontColorTransferFunction;
+use eframe::epaint::text::{FontTweak, HintingTarget, SmoothHinting, TextOptions, VariationCoords};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -20,6 +22,17 @@ pub enum FileView {
     Tree,
 }
 
+/// How hard glyph outlines are snapped to the pixel grid.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Hinting {
+    /// the font's own shapes, a little soft
+    Off,
+    /// vertical snapping only, like FreeType's "slight" (GNOME's default)
+    Slight,
+    /// vertical and horizontal snapping: crispest stems
+    Full,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -32,6 +45,13 @@ pub struct Settings {
     pub ui_font_size: f32,
     pub vim: bool,
     pub file_view: FileView,
+    pub hinting: Hinting,
+    /// place glyphs at fractional pixel offsets (even spacing, softer edges)
+    pub subpixel_positioning: bool,
+    /// darken anti-aliased edges in dark mode (bolder, crisper text)
+    pub text_contrast: bool,
+    /// show who last changed each line, beside the diff
+    pub blame: bool,
 }
 
 impl Default for Settings {
@@ -44,6 +64,10 @@ impl Default for Settings {
             ui_font_size: 13.0,
             vim: true,
             file_view: FileView::List,
+            hinting: Hinting::Slight,
+            subpixel_positioning: false,
+            text_contrast: false,
+            blame: false,
         }
     }
 }
@@ -108,9 +132,10 @@ impl Fonts {
     }
 }
 
-/// The file of a font family's regular face, and its index in a collection.
-fn font_file(family: &str) -> Option<(PathBuf, u32)> {
-    let out = Command::new("fc-match").args(["-f", "%{family}\n%{file}\n%{index}", &format!("{family}:style=Regular")]).output().ok()?;
+/// A font family's regular face: its file, its index in a collection, and
+/// whether it is a variable font (whose default instance may not be regular).
+fn font_file(family: &str) -> Option<(PathBuf, u32, bool)> {
+    let out = Command::new("fc-match").args(["-f", "%{family}\n%{file}\n%{index}\n%{variable}", &format!("{family}:style=Regular")]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
     let found = lines.next()?;
@@ -118,7 +143,34 @@ fn font_file(family: &str) -> Option<(PathBuf, u32)> {
     if !found.split(',').any(|f| f.trim().eq_ignore_ascii_case(family)) {
         return None;
     }
-    Some((PathBuf::from(lines.next()?), lines.next().and_then(|i| i.parse().ok()).unwrap_or(0)))
+    let path = PathBuf::from(lines.next()?);
+    // fontconfig packs a variable font's named instance into the high bits
+    let index = lines.next().and_then(|i| i.parse::<u32>().ok()).unwrap_or(0) & 0xffff;
+    let variable = lines.next().is_some_and(|v| v.trim() == "True");
+    Some((path, index, variable))
+}
+
+/// How glyphs are rasterized: hinting, sub-pixel positioning and contrast.
+fn tweak_for(s: &Settings, mut tweak: FontTweak) -> FontTweak {
+    tweak.hinting = Some(s.hinting != Hinting::Off);
+    tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
+        light: s.hinting == Hinting::Slight,
+        // per-position rendering: stems land on whole pixels
+        symmetric_rendering: false,
+        preserve_linear_metrics: s.hinting != Hinting::Full,
+    });
+    tweak.subpixel_binning = Some(s.subpixel_positioning);
+    tweak
+}
+
+/// Text options of both themes' visuals.
+pub fn text_options(s: &Settings, dark: bool) -> TextOptions {
+    TextOptions {
+        font_hinting: s.hinting != Hinting::Off,
+        subpixel_binning: s.subpixel_positioning,
+        color_transfer_function: if dark && s.text_contrast { FontColorTransferFunction::DARK_MODE_DEFAULT } else { FontColorTransferFunction::Off },
+        ..TextOptions::default()
+    }
 }
 
 /// Puts the chosen fonts in front of egui's built-in ones (which stay as
@@ -133,12 +185,19 @@ pub fn apply_fonts(ctx: &egui::Context, s: &Settings) {
         if family.is_empty() {
             continue;
         }
-        let Some((path, index)) = font_file(family) else { continue };
+        let Some((path, index, variable)) = font_file(family) else { continue };
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let mut data = FontData::from_owned(bytes);
         data.index = index;
+        if variable {
+            data.tweak.coords = VariationCoords::new([("wght", 400.0)]);
+        }
         defs.font_data.insert(key.into(), data.into());
         defs.families.entry(target).or_default().insert(0, key.into());
+    }
+    for data in defs.font_data.values_mut() {
+        let tweak = tweak_for(s, data.tweak.clone());
+        std::sync::Arc::make_mut(data).tweak = tweak;
     }
     ctx.set_fonts(defs);
     let size = s.ui_font_size;

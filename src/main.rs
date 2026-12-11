@@ -3,12 +3,15 @@
 //! and (later) a merge resolver.
 
 mod app;
+mod blame;
 mod buffer;
 mod devshot;
 mod diff;
 mod graph;
 mod merge;
+mod moves;
 mod repo;
+mod search;
 mod settings;
 mod ui;
 mod vim;

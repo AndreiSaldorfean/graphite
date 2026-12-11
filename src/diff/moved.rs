@@ -131,7 +131,11 @@ impl MovedPeek {
         let (verb, when) = if moved_out { ("moved to", "after") } else { ("moved from", "before") };
         Some(Self {
             id: Id::unique(("moved-peek", local_path, pi, p.change)),
-            title: format!("⇄ {verb} {}:{span} ({when}){sim}", p.file),
+            title: if p.file == local_path {
+                format!("⇄ {verb} line{} {span} of this file ({when}){sim}", if p.end - p.start > 1 { "s" } else { "" })
+            } else {
+                format!("⇄ {verb} {}:{span} ({when}){sim}", p.file)
+            },
             digits: lines.len().max(1).to_string().len(),
             lines,
             start: p.start,

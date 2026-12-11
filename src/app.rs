@@ -36,6 +36,8 @@ pub enum Tab {
     Settings,
     /// the merge editor for a conflicted file
     Merge,
+    /// text searched across the history
+    Search,
 }
 
 /// Something risky waiting for the user's OK.
@@ -154,6 +156,19 @@ pub struct State {
     pub reset_layout: bool,
     window_focused: bool,
     shot: Option<crate::devshot::Shot>,
+    pub blames: crate::blame::Blames,
+    /// the history search being typed, and the one running or shown
+    pub search_query: crate::search::Query,
+    pub search: Option<crate::search::Search>,
+    /// result commits folded shut
+    pub search_folded: HashSet<Oid>,
+    /// put the cursor here once the diff of this file is open: (path, side, line)
+    pub pending_goto: Option<(String, usize, usize)>,
+    /// the graph lists only commits that move code (at least this many lines)
+    pub moves_filter: bool,
+    pub moves_min_lines: u32,
+    /// finding which commits of the graph move code, and for which history
+    pub move_scan: Option<(crate::moves::Scanner, Option<Oid>, usize)>,
 }
 
 pub struct App {
@@ -179,6 +194,7 @@ fn tab_named(name: &str) -> Option<Tab> {
         "diff" => Tab::Diff,
         "settings" => Tab::Settings,
         "merge" => Tab::Merge,
+        "search" => Tab::Search,
         _ => return None,
     })
 }
@@ -207,6 +223,9 @@ impl App {
         if env("GRAPHITE_TREE").is_some() {
             settings.file_view = FileView::Tree;
         }
+        if env("GRAPHITE_BLAME").is_some() {
+            settings.blame = true;
+        }
         if env("GRAPHITE_NO_VIM").is_some() {
             settings.vim = false;
         }
@@ -216,8 +235,16 @@ impl App {
         if let Some(f) = env("GRAPHITE_UI_FONT") {
             settings.ui_font = f;
         }
+        // screenshots: "off|slight|full[,subpixel][,flat]"
+        if let Some(t) = env("GRAPHITE_TEXT") {
+            use crate::settings::Hinting;
+            settings.hinting = if t.contains("off") { Hinting::Off } else if t.contains("full") { Hinting::Full } else { Hinting::Slight };
+            settings.subpixel_positioning = t.contains("subpixel");
+            settings.text_contrast = !t.contains("flat");
+        }
         let dock = if ephemeral { None } else { crate::settings::load_json::<DockState<Tab>>("layout.json") }.unwrap_or_else(default_layout);
         let analyses = Analyses::new(repo.git_dir());
+        let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
         let mut state = State {
             repo,
             branch: String::new(),
@@ -263,6 +290,14 @@ impl App {
             reset_layout: false,
             window_focused: true,
             shot,
+            blames: crate::blame::Blames::new(repo_workdir),
+            search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
+            search: None,
+            search_folded: HashSet::new(),
+            pending_goto: None,
+            moves_filter: false,
+            moves_min_lines: 3,
+            move_scan: None,
         };
         state.graph_focus = env("GRAPHITE_FOCUS");
         if let Some(q) = env("GRAPHITE_PICKER") {
@@ -300,6 +335,24 @@ impl App {
                 state.compare_open_commits.insert(id, files);
             }
         }
+        // screenshots: open the selected file at "side:line" (as a search result does)
+        if let (Some(spot), Some(sel)) = (env("GRAPHITE_GOTO"), state.file.clone())
+            && let Some((side, line)) = spot.split_once(':')
+            && let (Ok(side), Ok(line)) = (side.parse::<usize>(), line.parse::<usize>())
+            && let Source::Commit(id) = sel.source
+        {
+            state.open_at(id, &sel.path, side, line.saturating_sub(1));
+        }
+        // screenshots: search the history for this
+        if env("GRAPHITE_MOVES").is_some() {
+            state.moves_filter = true;
+        }
+        if let Some(pattern) = env("GRAPHITE_SEARCH") {
+            state.search_query.pattern = pattern;
+            state.search_query.regex = env("GRAPHITE_SEARCH_REGEX").is_some();
+            let dir = state.repo.workdir().unwrap_or_else(|| state.repo.git_dir());
+            state.search = Some(crate::search::Search::start(dir, state.search_query.clone(), || {}));
+        }
         if env("GRAPHITE_COMPARE_DIALOG").is_some() {
             state.compare_open = true;
             state.compare_inputs = ["main".into(), "feat".into()];
@@ -333,12 +386,17 @@ impl App {
             return;
         }
         let s = &self.state.settings;
-        let fonts_changed = self.applied.as_ref().is_none_or(|a| a.editor_font != s.editor_font || a.ui_font != s.ui_font || a.ui_font_size != s.ui_font_size);
+        let fonts_changed = self.applied.as_ref().is_none_or(|a| {
+            a.editor_font != s.editor_font || a.ui_font != s.ui_font || a.ui_font_size != s.ui_font_size || a.hinting != s.hinting || a.subpixel_positioning != s.subpixel_positioning
+        });
         if fonts_changed {
             crate::settings::apply_fonts(ctx, s);
         }
-        ctx.set_visuals_of(egui::Theme::Dark, theme::visuals(true));
-        ctx.set_visuals_of(egui::Theme::Light, theme::visuals(false));
+        for dark in [true, false] {
+            let mut v = theme::visuals(dark);
+            v.text_options = crate::settings::text_options(s, dark);
+            ctx.set_visuals_of(if dark { egui::Theme::Dark } else { egui::Theme::Light }, v);
+        }
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(6.0, 4.0);
             style.spacing.button_padding = egui::vec2(8.0, 3.0);
@@ -382,7 +440,7 @@ impl App {
         let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
             // editors: stack with the other editor, else below the graph
             Tab::Diff | Tab::Settings | Tab::Merge => (&[Tab::Diff, Tab::Merge, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
-            Tab::Changes | Tab::Stashes => (&[Tab::Changes, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
+            Tab::Changes | Tab::Stashes | Tab::Search => (&[Tab::Changes, Tab::Search, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
             // never stacked over local changes: below them, so both show
             Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
             Tab::Graph => (&[], &[Tab::Diff, Tab::Settings], |t, n, tabs| t.split_above(n, 0.32, tabs)),
@@ -401,7 +459,7 @@ impl App {
         let [_, new] = match node {
             Some(n) => split(surface, n, vec![tab]),
             // nothing to sit next to: a column on the right (editors, graph) or left
-            None if matches!(tab, Tab::Changes | Tab::Stashes | Tab::Commit) => surface.split_left(NodeIndex::root(), 0.24, vec![tab]),
+            None if matches!(tab, Tab::Changes | Tab::Stashes | Tab::Commit | Tab::Search) => surface.split_left(NodeIndex::root(), 0.24, vec![tab]),
             None => surface.split_right(NodeIndex::root(), 0.3, vec![tab]),
         };
         self.dock.set_focused_node_and_surface(NodePath { surface: main, node: new });
@@ -485,6 +543,18 @@ impl State {
             }
             Selection::Commit(id) => self.select_commit_files(id),
         }
+    }
+
+    /// Opens a commit's diff of `path` with the cursor on `line` of `side`
+    /// (0: before, 1: after), e.g. from a search result.
+    pub fn open_at(&mut self, id: Oid, path: &str, side: usize, line: usize) {
+        self.select(Selection::Commit(id));
+        if self.commit != Some(id) {
+            self.select_commit_files(id);
+        }
+        self.file = Some(FileSel { source: Source::Commit(id), path: path.to_string() });
+        self.pending_goto = Some((path.to_string(), side, line));
+        self.show = Some(Tab::Diff);
     }
 
     /// The Commit pane shows `id`'s files (leaving any comparison).
@@ -911,7 +981,15 @@ impl State {
             self.diff = Some((sel.clone(), view));
         }
 
-        let (_, d) = self.diff.as_mut().unwrap();
+        self.update_blame(ui.ctx());
+        let (sel_now, d) = self.diff.as_mut().unwrap();
+        if let Some((path, side, line)) = self.pending_goto.take() {
+            if *sel_now.path == path && d.analysed() {
+                d.goto_line(side, line);
+            } else if *sel_now.path == path {
+                self.pending_goto = Some((path, side, line)); // once it's analysed
+            }
+        }
         d.font_size = self.settings.editor_font_size;
         d.set_vim(self.settings.vim);
         d.ui(ui);
@@ -938,8 +1016,42 @@ impl State {
         }
     }
 
+    /// Hands the open diff its line blame, when that's turned on.
+    fn update_blame(&mut self, ctx: &egui::Context) {
+        use crate::blame::{Key, Rev};
+        let Some((sel, d)) = self.diff.as_mut() else { return };
+        d.show_blame = self.settings.blame;
+        if !self.settings.blame || !d.analysed() {
+            return;
+        }
+        if d.blame_keys.is_none() {
+            let commit = |id: Option<Oid>| id.map(|id| Rev::Commit(id.to_string()));
+            let text = |side: usize| Some(Rev::Text { hash: crate::blame::hash(&d.analysed_text(side)) });
+            let head = self.repo.resolve("HEAD").ok();
+            let revs = match sel.source {
+                Source::Commit(id) => [commit(self.repo.first_parent(id)), commit(Some(id))],
+                Source::Compare(a, b) => [commit(Some(a)), commit(Some(b))],
+                Source::Staged => [commit(head), text(1)],
+                Source::Unstaged => [text(0), text(1)],
+            };
+            let [old, new] = revs;
+            let key = |rev: Option<Rev>, side: usize| Some(Key { rev: rev?, path: d.path_of(side)? });
+            d.blame_keys = Some([key(old, 0), key(new, 1)]);
+        }
+        let keys = d.blame_keys.clone().unwrap_or_default();
+        for (side, key) in keys.iter().enumerate() {
+            let Some(key) = key else { continue };
+            let ctx = ctx.clone();
+            if let Some(b) = self.blames.get(key, || d.analysed_text(side), move || ctx.request_repaint()) {
+                d.blame[side] = Some(b);
+            }
+        }
+    }
+
     /// Back from the terminal: pick up commits, stashes and file changes.
     fn on_window_focus(&mut self) {
+        // new commits may own lines that weren't committed before
+        self.blames.clear();
         self.reload();
         {
             // a clean working-tree view reloads from disk; unsaved edits are kept
@@ -1009,6 +1121,7 @@ impl TabViewer for State {
                 None => "Diff".into(),
             },
             Tab::Settings => "Settings".into(),
+            Tab::Search => "Search History".into(),
             Tab::Merge => match self.merge_path.as_ref().and_then(|p| self.merges.get(p)) {
                 Some(m) => m.title().into(),
                 None => "Merge".into(),
@@ -1028,6 +1141,7 @@ impl TabViewer for State {
             Tab::Diff => self.diff_ui(ui),
             Tab::Settings => self.settings_ui(ui),
             Tab::Merge => self.merge_ui(ui),
+            Tab::Search => self.search_ui(ui),
         }
     }
 

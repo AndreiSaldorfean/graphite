@@ -24,6 +24,7 @@ pub enum Icon {
     Branch,
     ChevronRight,
     ChevronDown,
+    Search,
 }
 
 /// Paints `icon` into `rect` (drawn on a 24×24 grid).
@@ -63,6 +64,10 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             p.rect_stroke(Rect::from_min_max(at(3.5, 5.0), at(20.5, 9.5)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
             p.rect_stroke(Rect::from_min_max(at(5.0, 9.5), at(19.0, 20.0)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
             line((10.0, 13.5), (14.0, 13.5));
+        }
+        Icon::Search => {
+            ring(10.0, 10.0, 6.0);
+            line((14.5, 14.5), (20.0, 20.0));
         }
         Icon::Diff => {
             p.rect_stroke(Rect::from_min_max(at(3.0, 4.0), at(11.0, 20.0)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
@@ -244,7 +249,12 @@ pub struct FileRow<'a> {
     pub actions: &'a [(Icon, &'a str)],
     /// the section's accent colour
     pub stripe: Option<Color32>,
+    /// code moved into or out of it (shown purple)
+    pub moved: bool,
 }
+
+/// Moved code's colour (tree-diff's purple).
+pub const MOVED: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
 
 /// A file row. Returns the row's response and the clicked action, if any.
 pub fn file_row(ui: &mut Ui, row: FileRow) -> (Response, Option<usize>) {
@@ -272,13 +282,19 @@ pub fn file_row(ui: &mut Ui, row: FileRow) -> (Response, Option<usize>) {
     let text_clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right - 4.0, rect.bottom()));
     let tp = p.with_clip_rect(text_clip);
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let g = tp.layout_no_wrap(row.name.to_string(), font, color);
+    let name_color = if row.moved && row.status != 'D' { MOVED } else { color };
+    let g = tp.layout_no_wrap(row.name.to_string(), font, name_color);
     let name_w = g.size().x;
     let y = rect.center().y - g.size().y / 2.0;
-    tp.galley(Pos2::new(x, y), g, color);
+    tp.galley(Pos2::new(x, y), g, name_color);
+    if row.moved {
+        // a ⇄ after the name, so it shows on deleted files too
+        tp.text(Pos2::new(x + name_w + 5.0, rect.center().y), Align2::LEFT_CENTER, "⇄", FontId::proportional(12.0), MOVED);
+    }
     if row.status == 'D' {
         tp.line_segment([Pos2::new(x, rect.center().y), Pos2::new(x + name_w, rect.center().y)], Stroke::new(1.0, color));
     }
+    let name_w = if row.moved { name_w + 18.0 } else { name_w };
     if !row.detail.is_empty() {
         tp.text(Pos2::new(x + name_w + 6.0, rect.center().y), Align2::LEFT_CENTER, row.detail, FontId::proportional(11.5), c.fg_dim);
     }
@@ -332,20 +348,29 @@ pub fn format_time(t: i64, now: i64) -> String {
         _ if d < 3600 => plural(d / 60, "minute"),
         _ if d < 86_400 => plural(d / 3600, "hour"),
         _ if d < 86_400 * 7 => plural(d / 86_400, "day"),
-        _ => {
-            // days since the epoch to a civil date (Howard Hinnant's algorithm)
-            let z = t.div_euclid(86_400) + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z - era * 146_097;
-            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let day = doy - (153 * mp + 2) / 5 + 1;
-            let month = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = yoe + era * 400 + i64::from(month <= 2);
-            format!("{year}-{month:02}-{day:02}")
-        }
+        _ => civil(t).0,
     }
+}
+
+/// "2025-12-10 14:03 UTC"
+pub fn format_date(t: i64) -> String {
+    let (date, secs) = civil(t);
+    format!("{date} {:02}:{:02} UTC", secs / 3600, secs % 3600 / 60)
+}
+
+/// The UTC date of a time, and the seconds into that day.
+fn civil(t: i64) -> (String, i64) {
+    // days since the epoch to a civil date (Howard Hinnant's algorithm)
+    let z = t.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (format!("{year}-{month:02}-{day:02}"), t.rem_euclid(86_400))
 }
 
 #[cfg(test)]

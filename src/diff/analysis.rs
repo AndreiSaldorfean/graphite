@@ -36,6 +36,22 @@ pub struct Views {
 }
 
 impl Views {
+    /// The paths (either side) of files with code moved into or out of them,
+    /// with how many moved blocks each has.
+    pub fn moved_files(&self) -> std::collections::HashMap<&str, usize> {
+        let mut out = std::collections::HashMap::new();
+        for f in &self.files {
+            let n = f.blocks.iter().filter(|b| b.k == "mov").count();
+            if n == 0 {
+                continue;
+            }
+            for p in [&f.new_path, &f.old_path].into_iter().flatten() {
+                out.insert(p.as_str(), n);
+            }
+        }
+        out
+    }
+
     pub fn find(&self, path: &str) -> Option<usize> {
         let new = self.files.iter().position(|v| v.new_path.as_deref() == Some(path));
         new.or_else(|| self.files.iter().position(|v| v.old_path.as_deref() == Some(path)))
@@ -79,6 +95,11 @@ impl Analyses {
         } else {
             State::Running
         }
+    }
+
+    /// The views of `source` if they're ready, without starting anything.
+    pub fn ready(&self, source: Source) -> Option<&Arc<Views>> {
+        self.ready.get(&source)
     }
 
     /// (Re)analyses `source`. `overrides` replace working-tree files with

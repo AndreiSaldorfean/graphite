@@ -742,6 +742,11 @@ impl Repo {
         Ok(self.git.graph_ahead_behind(new, old)?)
     }
 
+    /// A commit's first parent (None for a root commit).
+    pub fn first_parent(&self, id: Oid) -> Option<Oid> {
+        self.git.find_commit(id).ok()?.parent_id(0).ok()
+    }
+
     /// The commit is HEAD or in its history (so it can be rewritten).
     pub fn in_head_history(&self, id: Oid) -> bool {
         match self.git.head().ok().and_then(|h| h.target()) {

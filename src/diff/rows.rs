@@ -181,6 +181,64 @@ mod tests {
             check(&v);
         }
     }
+
+    /// Lines of mov blocks on each side: (old, new).
+    fn moved_lines(v: &FileView) -> (Vec<usize>, Vec<usize>) {
+        let (mut o, mut n) = (Vec::new(), Vec::new());
+        for b in v.blocks.iter().filter(|b| b.k == "mov") {
+            o.extend(b.o.map_or(0..0, |r| r[0]..r[1]));
+            n.extend(b.n.map_or(0..0, |r| r[0]..r[1]));
+        }
+        (o, n)
+    }
+
+    #[test]
+    fn c_declarations_moved_to_a_header() {
+        let decls: String = (0..12).map(|i| format!("EXTERN const char e_error_{i}[] INIT(= N_(\"E{i}: something went wrong\"));\n")).collect();
+        let globals_old = format!("#pragma once\n\nEXTERN int global_busy INIT(= 0);\n\n{decls}\nEXTERN int other INIT(= 1);\n");
+        let globals_new = "#pragma once\n\nEXTERN int global_busy INIT(= 0);\n\nEXTERN int other INIT(= 1);\n".to_string();
+        let errors_new = format!("#pragma once\n\n#include \"nvim/macros_defs.h\"\n\n{decls}");
+        let vs = views("decls", &[("globals.h", &globals_old)], &[("globals.h", &globals_new), ("errors.h", &errors_new)]);
+        let errors = vs.iter().find(|v| v.new_path.as_deref() == Some("errors.h")).unwrap();
+        assert_eq!(moved_lines(errors).1, (4..16).collect::<Vec<_>>(), "the declarations show as moved in");
+        assert_eq!(errors.peers.len(), 1);
+        let globals = vs.iter().find(|v| v.new_path.as_deref() == Some("globals.h")).unwrap();
+        assert_eq!(moved_lines(globals).0, (4..16).collect::<Vec<_>>(), "and as moved out");
+        for v in &vs {
+            check(v);
+        }
+    }
+
+    #[test]
+    fn c_block_moved_within_a_function() {
+        let old = "int f(struct state *s, int n)\n{\n  int total = 0;\n  if (s->ready) {\n    s->count += n;\n    total = compute_total(s, n);\n  }\n  log_state(s, \"after compute\");\n  release_buffers(s->buffers, s->nbuffers);\n  return total;\n}\n";
+        // the if block moved below the two calls
+        let new = "int f(struct state *s, int n)\n{\n  int total = 0;\n  log_state(s, \"after compute\");\n  release_buffers(s->buffers, s->nbuffers);\n  if (s->ready) {\n    s->count += n;\n    total = compute_total(s, n);\n  }\n  return total;\n}\n";
+        let vs = views("within", &[("f.c", old)], &[("f.c", new)]);
+        let v = &vs[0];
+        let (o, n) = moved_lines(v);
+        assert!(!o.is_empty() && !n.is_empty(), "the move shows at both ends: {:?}", v.blocks);
+        assert_eq!(v.peers.len(), 2, "each end of a move within the file peeks at the other");
+        for (pi, p) in v.peers.iter().enumerate() {
+            let rows: Vec<Row> = build(v).into_iter().filter(|r| r.peer == Some(pi)).collect();
+            assert!(!rows.is_empty());
+            // the peer shows on the side its rows leave empty
+            assert!(rows.iter().all(|r| if p.side == "new" { r.n.is_none() && r.o.is_some() } else { r.o.is_none() && r.n.is_some() }), "peer on {}: {rows:?}", p.side);
+        }
+        assert!(v.annotations.iter().any(|a| a.text.contains("moved to")), "labelled: {:?}", v.annotations.iter().map(|a| &a.text).collect::<Vec<_>>());
+        check(v);
+    }
+
+    #[test]
+    fn c_new_macro_fakes_no_moves() {
+        let funcs: String = (0..6).map(|i| format!("void func_{i}(int a)\n{{\n  int x = a * {i};\n  call_something_{i}(x, a);\n  if (x > {i}) {{\n    report_{i}(x);\n  }}\n}}\n\n")).collect();
+        let mac = "#define ADJUST(pp) \\\n  { \\\n    pos_T *posp = pp; \\\n    if (posp->lnum >= line1) { \\\n      posp->lnum += amount; \\\n    } \\\n  }\n\n";
+        let old = format!("#include \"x.h\"\n\n{funcs}");
+        let new = format!("#include \"x.h\"\n\n{mac}{funcs}");
+        let vs = views("macro", &[("m.c", &old)], &[("m.c", &new)]);
+        assert_eq!(moved_lines(&vs[0]), (vec![], vec![]), "nothing moved");
+        check(&vs[0]);
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,53 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Search History** pane (magnifier in the activity bar): find the commits
+  whose changes add or remove matching lines (like `git log -G`), or whose
+  message matches. Plain text or regular expressions (`.*`), Match Case
+  (`Aa`), files to include, all branches or HEAD only. Results stream in as
+  they're found (one git per core), each commit with its matching lines;
+  click a line to open that commit's diff right there.
+- **Inline blame** (Settings → Editor → Inline Blame), like GitLens and
+  gitsigns: who last changed the cursor line and when, at the end of the
+  line and in the status bar; hover a line number for the full commit.
+  Works in commits, comparisons, and staged / unstaged changes (lines not
+  committed yet show as yours).
+- **Text Rendering** settings: hinting (Off / Slight / Full), sub-pixel
+  positioning, and dark-theme contrast.
+- The font pickers have a search box; the editor's lists monospaced fonts
+  first, then every other installed font.
+- Code moved within a file opens in the same peek as code moved between
+  files: click the striped side at either end ("↓ moved from lines 214–215")
+  and the other end opens over it, with the trail joining the two.
+- **⇄ Moved Code** filter in the graph: only the commits that move code
+  (within a file or between files, at least N lines), each labelled with
+  its moves ("⇄ 3 moves · 46 lines · across files"). The history is scanned
+  in the background, newest first, and remembered in `.git/graphite/moves`,
+  so only new commits are ever scanned again.
+- Files with code moved into or out of them are purple, with a ⇄, in the
+  commit's file list (and in local changes and comparisons), with a tooltip
+  saying how many moved blocks they have.
+
+### Changed
+- Text looks sharper: slight hinting, letters on whole pixels and no
+  contrast boost by default, which matches how GNOME draws text. Variable
+  fonts (Ubuntu Sans, Cantarell…) now use their regular weight instead of
+  their thinnest.
+- Moved code is found on lines too, whatever the language: blocks that left
+  one place and came back elsewhere, in the same file or another, also when
+  changed a little on the way. Moves inside functions, of declarations, in
+  macros and `#if` blocks now show (C especially).
+- Bigger diffs load faster (the file views are built in parallel).
+
+### Fixed
+- Adding a macro (or other code the parser misreads) made unchanged C
+  functions show as moved.
+- A function rewritten under the same name in another file showed as moved.
+- The "moved from (top level)" labels that pointed nowhere are gone.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

@@ -1561,6 +1561,7 @@ dependencies = [
  "eframe",
  "egui_dock",
  "git2",
+ "regex",
  "serde",
  "serde_json",
  "similar",
