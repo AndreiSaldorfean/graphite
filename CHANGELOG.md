@@ -4,6 +4,15 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- Take out only some lines of a change: select them (with the mouse, or
+  Vim's visual mode) and the change's buttons and right-click menu act on
+  the selection: **Remove Selected Lines from Commit…**, Stage / Unstage /
+  Discard Selected Lines. A selection can span several changes; the lines
+  around it stay as they are.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -157,6 +166,7 @@ The first release.
   view.
 - App icon and desktop entry for Linux launchers.
 
+[0.5.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.3.0
 [0.2.1]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.2.1

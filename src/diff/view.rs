@@ -433,6 +433,16 @@ impl DiffView {
         self.center_row = Some(row);
     }
 
+    /// Selects `n` lines from the cursor's (screenshots).
+    pub fn select_lines(&mut self, n: usize) {
+        let side = self.side;
+        let c = self.cur[side];
+        self.vim.start_selection((c.line, 0));
+        let last = (c.line + n.max(1) - 1).min(self.buf[side].lines.len().saturating_sub(1));
+        self.cur[side] = Cursor { line: last, col: 0, want: 0 };
+        self.active_hunk = self.hunks.iter().position(|h| h.rows.contains(&self.cursor_row()));
+    }
+
     pub fn version(&self) -> u64 {
         self.buf[NEW].version
     }
@@ -587,7 +597,7 @@ impl DiffView {
         }
         // what the small gap buttons do; where moved code went
         let tip = match (self.hovered_button, self.hovered_peer) {
-            (Some((_, b)), _) => self.actions().get(b).map(|&(label, _)| label.trim_end_matches('…').to_string()),
+            (Some((h, b)), _) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
             (None, Some((pi, empty))) => self.view().peers.get(pi).map(|p| {
                 let how = if empty { "Click to see it there" } else { "Click the striped side to see it there" };
                 format!("{}\n{how}", move_label(p, &self.path))
@@ -609,6 +619,34 @@ impl DiffView {
         };
         if let Some(tip) = tip {
             resp.on_hover_text_at_pointer(tip);
+        }
+    }
+
+    /// The rows the selection covers, when it touches the change `h` (then
+    /// the change's actions act on the selected lines only).
+    fn selected_rows(&self, h: &Hunk) -> Option<Range<usize>> {
+        let sel = self.vim.selection(&self.buf[self.side], &self.cur[self.side])?;
+        let (from, mut to) = (sel.from.0, sel.to.0);
+        // a mouse selection ending at the start of a line doesn't take that
+        // line (Vim's visual mode does: the cursor's character is in it)
+        if self.vim.plain && !sel.linewise && to > from && sel.to.1 == 0 {
+            to -= 1;
+        }
+        let line = |r: &Row| if self.side == OLD { r.o } else { r.n };
+        let first = self.rows.iter().position(|r| line(r).is_some_and(|l| l >= from))?;
+        let last = self.rows.iter().rposition(|r| line(r).is_some_and(|l| l <= to))?;
+        let rows = first..last + 1;
+        (first <= last && rows.start < h.rows.end && h.rows.start < rows.end).then_some(rows)
+    }
+
+    /// An action's label, for the selected lines when there's a selection in `h`.
+    fn action_label(&self, label: &str, h: Option<&Hunk>) -> String {
+        if h.and_then(|h| self.selected_rows(h)).is_none() {
+            return label.to_string();
+        }
+        match label {
+            "Remove from Commit…" => "Remove Selected Lines from Commit…".into(),
+            _ => label.replace(" Change", " Selected Lines"),
         }
     }
 
@@ -750,7 +788,7 @@ impl DiffView {
                 .on_disabled_hover_text("Only commits in the current branch's history (not stashes) can be changed");
         }
         for &(label, to_new) in self.actions() {
-            if ui.button(label).clicked() {
+            if ui.button(self.action_label(label, Some(&h))).clicked() {
                 self.apply_hunk(&h, to_new);
                 ui.close();
             }
@@ -986,12 +1024,22 @@ impl DiffView {
             return;
         }
         let clip = |b: &Buffer, r: [usize; 2]| b.lines[r[0].min(b.lines.len())..r[1].min(b.lines.len())].to_vec();
-        let old = clip(&self.buf[OLD], h.o);
-        let new = clip(&self.buf[NEW], h.n);
+        // a selection in the change: only its lines
+        let picked = self.selected_rows(h).and_then(|sel| pick(&self.rows, &self.hunks, &sel, &self.buf[OLD].lines, &self.buf[NEW].lines));
+        let partial = picked.is_some();
+        let (h, old, new) = match picked {
+            Some((span, reverted, applied)) => (span, reverted, applied),
+            None => (h.clone(), clip(&self.buf[OLD], h.o), clip(&self.buf[NEW], h.n)),
+        };
+        let h = &h;
+        if partial {
+            let side = self.side;
+            self.vim.leave(&mut self.buf[side], &mut self.cur[side]);
+        }
         match (self.kind, to_new) {
             (DiffKind::Unstaged, false) => {
                 self.requests.push(Request::Stage { o: h.o, lines: new, old_count: self.buf[OLD].lines.len() });
-                self.message = Some("staged".into());
+                self.message = Some(if partial { "staged the selected lines" } else { "staged" }.into());
             }
             (DiffKind::Unstaged, true) => {
                 if self.buf[NEW].readonly {
@@ -1018,7 +1066,7 @@ impl DiffView {
             }
             (DiffKind::Staged, true) => {
                 self.requests.push(Request::Unstage { n: h.n, lines: old, new_count: self.buf[NEW].lines.len() });
-                self.message = Some("unstaged".into());
+                self.message = Some(if partial { "unstaged the selected lines" } else { "unstaged" }.into());
             }
             (DiffKind::Staged, false) => self.message = Some("HEAD can't be changed here".into()),
             (DiffKind::Commit, _) if self.removable => {
@@ -1456,7 +1504,8 @@ impl DiffView {
         let mut x = m.pane_x(NEW) + m.pane_w - 8.0;
         let p = painter.with_clip_rect(m.body);
         for (a, &(label, _)) in actions.iter().enumerate().rev() {
-            let g = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), pal.fg));
+            let label = self.action_label(label, Some(&h));
+            let g = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), pal.fg));
             let r = Rect::from_min_size(Pos2::new(x - g.size().x - 16.0, y + 1.0), Vec2::new(g.size().x + 16.0, height));
             let hovered = ui.input(|i| i.pointer.hover_pos()).is_some_and(|q| r.contains(q));
             let danger = label.starts_with("Remove") || label.starts_with("Discard");
@@ -1724,6 +1773,37 @@ fn marks(rows: &[Row]) -> Vec<Mark> {
 /// Runs of changed rows as contiguous line ranges on both sides. A run whose
 /// lines aren't contiguous (code moved within the file) can't be applied as
 /// one block and is left out.
+/// Only some lines of the changes: the changes `sel` (rows) touches, as one
+/// span, with what its lines become when just the selected rows are
+/// reverted (new side: the commit / worktree / index without them) and when
+/// just they are applied (old side: with only them). None when the rows
+/// don't line up (then the whole change is used).
+fn pick(rows: &[Row], hunks: &[Hunk], sel: &Range<usize>, old: &[String], new: &[String]) -> Option<(Hunk, Vec<String>, Vec<String>)> {
+    let touched: Vec<&Hunk> = hunks.iter().filter(|h| h.rows.start < sel.end && sel.start < h.rows.end).collect();
+    let (first, last) = (touched.first()?, touched.last()?);
+    let span = Hunk { rows: first.rows.start..last.rows.end, o: [first.o[0], last.o[1]], n: [first.n[0], last.n[1]] };
+    let (mut reverted, mut applied) = (Vec::new(), Vec::new());
+    let (mut next_o, mut next_n) = (span.o[0], span.n[0]);
+    for i in span.rows.clone() {
+        let r = &rows[i];
+        // the span's lines, in order, each once
+        if r.o.is_some_and(|o| o != next_o) || r.n.is_some_and(|n| n != next_n) {
+            return None;
+        }
+        let o = r.o.map(|l| old.get(l).cloned()).map(Option::unwrap_or_default);
+        let n = r.n.map(|l| new.get(l).cloned()).map(Option::unwrap_or_default);
+        next_o += r.o.is_some() as usize;
+        next_n += r.n.is_some() as usize;
+        let chosen = r.k.changed() && sel.contains(&i);
+        reverted.extend(if chosen { o.clone() } else { n.clone() });
+        applied.extend(if chosen { n } else { o });
+    }
+    if next_o != span.o[1] || next_n != span.n[1] {
+        return None;
+    }
+    Some((span, reverted, applied))
+}
+
 fn hunks(rows: &[Row]) -> Vec<Hunk> {
     let mut out = Vec::new();
     let (mut next_o, mut next_n) = (0, 0);
@@ -1925,6 +2005,34 @@ mod tests {
         assert_eq!(h.len(), 2);
         assert_eq!((h[0].o, h[0].n, h[0].rows.clone()), ([1, 2], [1, 3], 1..4));
         assert_eq!((h[1].o, h[1].n), ([3, 3], [4, 5]));
+    }
+
+    #[test]
+    fn picks_only_the_selected_lines() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // old: a b c d      new: a B c X Y d
+        let old = s(&["a", "b", "c", "d"]);
+        let new = s(&["a", "B", "c", "X", "Y", "d"]);
+        let rows = vec![
+            row(Some(0), Some(0), Kind::Eq),
+            row(Some(1), Some(1), Kind::Chg), // b -> B
+            row(Some(2), Some(2), Kind::Eq),
+            row(None, Some(3), Kind::Chg), // + X
+            row(None, Some(4), Kind::Chg), // + Y
+            row(Some(3), Some(5), Kind::Eq),
+        ];
+        let h = hunks(&rows);
+        // just Y: the new side without Y; the old side with only Y
+        let (span, reverted, applied) = pick(&rows, &h, &(4..5), &old, &new).unwrap();
+        assert_eq!((span.o, span.n), ([3, 3], [3, 5]));
+        assert_eq!((reverted, applied), (s(&["X"]), s(&["Y"])));
+        // B and X across two changes (and the unchanged c between them)
+        let (span, reverted, applied) = pick(&rows, &h, &(1..4), &old, &new).unwrap();
+        assert_eq!((span.o, span.n), ([1, 3], [1, 5]));
+        assert_eq!(reverted, s(&["b", "c", "Y"]));
+        assert_eq!(applied, s(&["B", "c", "X"]));
+        // outside any change
+        assert!(pick(&rows, &h, &(0..1), &old, &new).is_none());
     }
 }
 

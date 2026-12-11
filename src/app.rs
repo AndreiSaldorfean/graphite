@@ -986,6 +986,10 @@ impl State {
         if let Some((path, side, line)) = self.pending_goto.take() {
             if *sel_now.path == path && d.analysed() {
                 d.goto_line(side, line);
+                // screenshots: select this many lines from there
+                if let Some(n) = std::env::var("GRAPHITE_SELECT").ok().and_then(|n| n.parse::<usize>().ok()) {
+                    d.select_lines(n);
+                }
             } else if *sel_now.path == path {
                 self.pending_goto = Some((path, side, line)); // once it's analysed
             }
