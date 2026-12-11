@@ -4,7 +4,7 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-11
 
 ### Added
 - **Search History** pane (magnifier in the activity bar): find the commits
@@ -157,6 +157,7 @@ The first release.
   view.
 - App icon and desktop entry for Linux launchers.
 
+[0.4.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.3.0
 [0.2.1]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.2.1
 [0.2.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.2.0
