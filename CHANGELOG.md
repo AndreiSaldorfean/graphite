@@ -28,6 +28,9 @@ All notable changes to graphite are listed here. The format follows
 - A **viewed** checkbox on each file of the review (or Space in the list),
   with a "2 / 13 viewed" count. A file that a later commit changes unchecks
   itself, and its box turns orange until you look at it again.
+- The review's changed files follow the list / tree switch too (button at
+  the top of the file list): folders fold, and turn green once every file
+  in them is viewed.
 - **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
   tools only), Codex (`codex exec --sandbox read-only`) or any command
   (prompt on stdin, answer on stdout). Its button opens a chat beside the

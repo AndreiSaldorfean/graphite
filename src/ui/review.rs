@@ -338,66 +338,53 @@ impl State {
     }
 
     fn review_files(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
-        let r = &self.review;
         let id = Id::unique("review-files-list");
         let focused = ui.memory(|m| m.has_focus(id));
-        ui.add_space(4.0);
-        let viewed = r.files.iter().filter(|f| r.is_viewed(&f.path)).count();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("   FILES CHANGED  {}", r.files.len())).small().color(c.fg_dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
-                let color = if viewed == r.files.len() { c.added } else { c.fg_dim };
-                ui.label(RichText::new(format!("{viewed} / {} viewed", r.files.len())).small().color(color));
+        let tree = self.settings.file_view == crate::settings::FileView::Tree;
+        let mut toggle_view = false;
+        let mut toggles = Vec::new();
+        let mut order: Vec<String> = Vec::new();
+        {
+            let r = &self.review;
+            let viewed = r.files.iter().filter(|f| r.is_viewed(&f.path)).count();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("   FILES CHANGED  {}", r.files.len())).small().color(c.fg_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    let (icon, tip) = if tree { (Icon::List, "View as List") } else { (Icon::Tree, "View as Tree") };
+                    if widgets::icon_button(ui, icon, tip).clicked() {
+                        toggle_view = true;
+                    }
+                    let color = if viewed == r.files.len() { c.added } else { c.fg_dim };
+                    ui.label(RichText::new(format!("{viewed} / {} viewed", r.files.len())).small().color(color));
+                });
             });
-        });
-        ui.add_space(2.0);
-        egui::ScrollArea::vertical().id_salt("review-files-scroll").auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for f in &r.files {
-                let selected = r.file.as_deref() == Some(f.path.as_str());
-                let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail: parent(&f.path), status: f.status, depth: 0, selected, focused, actions: &[], stripe: None, moved: false });
-                // how many notes, and if a task is open
-                let notes: Vec<_> = r.notes_in(&f.path).collect();
-                if !notes.is_empty() {
-                    let open = notes.iter().any(|n| n.kind == NoteKind::Task && !n.resolved);
-                    let p = ui.painter();
-                    let color = if open { TASK } else { COMMENT };
-                    widgets::tinted_badge(p, egui::pos2(resp.rect.right() - 26.0, resp.rect.center().y), &notes.len().to_string(), color, c);
-                }
-                // the "viewed" box, in the row's left margin
-                let done = r.is_viewed(&f.path);
-                let changed = r.changed_since_viewed(&f.path);
-                let boxr = egui::Rect::from_center_size(egui::pos2(resp.rect.left() + 11.0, resp.rect.center().y), Vec2::splat(12.0));
-                let hit = ui.interact(boxr.expand(3.0), Id::unique(("review-viewed", f.path.as_str())), Sense::click());
-                let tip = if done {
-                    "Reviewed. Click to mark it not reviewed"
-                } else if changed {
-                    "Changed since you reviewed it. Click to mark it reviewed again"
+            egui::ScrollArea::vertical().id_salt("review-files-scroll").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if tree {
+                    let mut files: Vec<&crate::repo::ChangedFile> = r.files.iter().collect();
+                    files.sort_by(|a, b| a.path.cmp(&b.path));
+                    self.files_tree(ui, c, &files, "", 0, focused, id, ops, &mut toggles, &mut order);
                 } else {
-                    "Mark as reviewed (unchecks itself if a later commit changes the file)"
-                };
-                let hit = hit.on_hover_text(tip);
-                let p = ui.painter();
-                if done {
-                    // reviewed files step back, like GitHub's "Viewed"
-                    p.rect_filled(resp.rect, 0.0, c.editor_bg.gamma_multiply(0.45));
-                    p.rect_filled(boxr, 2.0, c.added);
-                    p.line_segment([boxr.left_center() + Vec2::new(2.5, 0.0), boxr.center_bottom() + Vec2::new(-1.0, -3.0)], Stroke::new(1.6, Color32::BLACK));
-                    p.line_segment([boxr.center_bottom() + Vec2::new(-1.0, -3.0), boxr.right_top() + Vec2::new(-2.5, 3.0)], Stroke::new(1.6, Color32::BLACK));
-                } else {
-                    let color = if changed { TASK } else if hit.hovered() || resp.hovered() { c.fg } else { c.fg_dim.gamma_multiply(0.7) };
-                    p.rect_stroke(boxr, 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                    for f in &r.files {
+                        self.review_file_row(ui, c, f, 0, parent(&f.path), focused, id, ops);
+                        order.push(f.path.clone());
+                    }
                 }
-                if hit.clicked() {
-                    ops.push(Op::Viewed(f.path.clone(), !done));
-                } else if resp.clicked() {
-                    ui.memory_mut(|m| m.request_focus(id));
-                    ops.push(Op::File(f.path.clone()));
-                }
+            });
+        }
+        if toggle_view {
+            use crate::settings::FileView;
+            self.settings.file_view = if tree { FileView::List } else { FileView::Tree };
+        }
+        for k in toggles {
+            if !self.collapsed.remove(&k) {
+                self.collapsed.insert(k);
             }
-        });
-        // ↑ / ↓ move between files while the list has the keyboard; Space marks one reviewed
+        }
+        // ↑ / ↓ move between the files shown while the list has the keyboard; Space marks one reviewed
+        let r = &self.review;
         if focused
             && ui.input(|i| i.key_pressed(egui::Key::Space))
             && let Some(p) = r.file.clone()
@@ -406,15 +393,89 @@ impl State {
         }
         if focused {
             let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
-            let at = r.file.as_ref().and_then(|p| r.files.iter().position(|f| &f.path == p));
+            let at = r.file.as_ref().and_then(|p| order.iter().position(|f| f == p));
             let next = match (at, up, down) {
                 (Some(i), true, _) if i > 0 => Some(i - 1),
-                (Some(i), _, true) if i + 1 < r.files.len() => Some(i + 1),
+                (Some(i), _, true) if i + 1 < order.len() => Some(i + 1),
+                (None, _, true) if !order.is_empty() => Some(0),
                 _ => None,
             };
             if let Some(i) = next {
-                ops.push(Op::File(r.files[i].path.clone()));
+                ops.push(Op::File(order[i].clone()));
             }
+        }
+    }
+
+    /// The files under folder `dir` (sorted by path): sub-folders first, then files.
+    #[allow(clippy::too_many_arguments)]
+    fn files_tree(&self, ui: &mut Ui, c: &Colors, files: &[&crate::repo::ChangedFile], dir: &str, depth: usize, focused: bool, list: Id, ops: &mut Vec<Op>, toggles: &mut Vec<String>, order: &mut Vec<String>) {
+        let rest = |p: &str| -> String { if dir.is_empty() { p.to_string() } else { p[dir.len() + 1..].to_string() } };
+        let mut subdirs: Vec<String> = files.iter().filter_map(|f| rest(&f.path).split_once('/').map(|(d, _)| d.to_string())).collect();
+        subdirs.dedup();
+        for sub in subdirs {
+            let full = if dir.is_empty() { sub.clone() } else { format!("{dir}/{sub}") };
+            let inside: Vec<&crate::repo::ChangedFile> = files.iter().copied().filter(|f| f.path.starts_with(&format!("{full}/"))).collect();
+            let key = format!("review-files:{full}");
+            let open = !self.collapsed.contains(&key);
+            // all reviewed: the folder says so
+            let done = inside.iter().all(|f| self.review.is_viewed(&f.path));
+            let resp_clicked = widgets::dir_row(ui, &sub, depth, open, if done { Some(c.added) } else { None });
+            if resp_clicked {
+                toggles.push(key);
+            }
+            if open {
+                self.files_tree(ui, c, &inside, &full, depth + 1, focused, list, ops, toggles, order);
+            }
+        }
+        for f in files.iter().filter(|f| !rest(&f.path).contains('/')) {
+            self.review_file_row(ui, c, f, depth, "", focused, list, ops);
+            order.push(f.path.clone());
+        }
+    }
+
+    /// A file of the review: viewed box, name, note count.
+    #[allow(clippy::too_many_arguments)]
+    fn review_file_row(&self, ui: &mut Ui, c: &Colors, f: &crate::repo::ChangedFile, depth: usize, detail: &str, focused: bool, list: Id, ops: &mut Vec<Op>) {
+        let r = &self.review;
+        let selected = r.file.as_deref() == Some(f.path.as_str());
+        let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail, status: f.status, depth, selected, focused, actions: &[], stripe: None, moved: false });
+        // how many notes, and if a task is open
+        let notes: Vec<_> = r.notes_in(&f.path).collect();
+        if !notes.is_empty() {
+            let open = notes.iter().any(|n| n.kind == NoteKind::Task && !n.resolved);
+            let color = if open { TASK } else { COMMENT };
+            widgets::tinted_badge(ui.painter(), egui::pos2(resp.rect.right() - 26.0, resp.rect.center().y), &notes.len().to_string(), color, c);
+        }
+        // the "viewed" box, just left of the file icon
+        let done = r.is_viewed(&f.path);
+        let changed = r.changed_since_viewed(&f.path);
+        let x = resp.rect.left() + 11.0 + depth as f32 * 12.0;
+        let boxr = egui::Rect::from_center_size(egui::pos2(x, resp.rect.center().y), Vec2::splat(12.0));
+        let hit = ui.interact(boxr.expand(3.0), Id::unique(("review-viewed", f.path.as_str())), Sense::click());
+        let tip = if done {
+            "Reviewed. Click to mark it not reviewed"
+        } else if changed {
+            "Changed since you reviewed it. Click to mark it reviewed again"
+        } else {
+            "Mark as reviewed (unchecks itself if a later commit changes the file)"
+        };
+        let hit = hit.on_hover_text(tip);
+        let p = ui.painter();
+        if done {
+            // reviewed files step back, like GitHub's "Viewed"
+            p.rect_filled(resp.rect, 0.0, c.editor_bg.gamma_multiply(0.45));
+            p.rect_filled(boxr, 2.0, c.added);
+            p.line_segment([boxr.left_center() + Vec2::new(2.5, 0.0), boxr.center_bottom() + Vec2::new(-1.0, -3.0)], Stroke::new(1.6, Color32::BLACK));
+            p.line_segment([boxr.center_bottom() + Vec2::new(-1.0, -3.0), boxr.right_top() + Vec2::new(-2.5, 3.0)], Stroke::new(1.6, Color32::BLACK));
+        } else {
+            let color = if changed { TASK } else if hit.hovered() || resp.hovered() { c.fg } else { c.fg_dim.gamma_multiply(0.7) };
+            p.rect_stroke(boxr, 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+        }
+        if hit.clicked() {
+            ops.push(Op::Viewed(f.path.clone(), !done));
+        } else if resp.clicked() {
+            ui.memory_mut(|m| m.request_focus(list));
+            ops.push(Op::File(f.path.clone()));
         }
     }
 
