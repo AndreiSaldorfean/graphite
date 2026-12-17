@@ -372,11 +372,20 @@ impl App {
         }
         // screenshots: the Branch Review's "commits" or "diff" tab, the AI chat
         if let Some(sub) = env("GRAPHITE_REVIEW") {
-            state.review.sub = if sub == "commits" { crate::review::Sub::Commits } else { crate::review::Sub::Diff };
+            state.review.sub = match sub.as_str() {
+                "commits" => crate::review::Sub::Commits,
+                "notes" => crate::review::Sub::Notes,
+                _ => crate::review::Sub::Diff,
+            };
             if let Some(f) = env("GRAPHITE_REVIEW_FILE") {
                 state.review.file = Some(f);
             }
             state.review.start_ai = env("GRAPHITE_REVIEW_AI").is_some();
+            // and jump to this note in the diff, as clicking it in Notes does
+            if let Some(id) = env("GRAPHITE_REVIEW_JUMP").and_then(|i| i.parse().ok()) {
+                state.review.refresh(&state.repo);
+                state.review.jump_to(id);
+            }
         }
         if env("GRAPHITE_COMPARE_DIALOG").is_some() {
             state.compare_open = true;

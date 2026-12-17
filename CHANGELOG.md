@@ -19,6 +19,10 @@ All notable changes to graphite are listed here. The format follows
   can be resolved, and **Merge…** (check out the target, merge the branch
   into it) waits until none are open. Notes follow their line when the
   branch gets more commits, and are kept per branch in `.git/graphite/review/`.
+- **Notes** tab in Branch Review lists every comment and task by file
+  (filter: All, Open tasks, All tasks, Comments), with the line it's on.
+  Click one to open its file in the Diff tab at that line, card unfolded.
+  The "open tasks" and "comments" counts in the header open it too.
 - **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
   tools only), Codex (`codex exec --sandbox read-only`) or any command
   (prompt on stdin, answer on stdout). Its button opens a chat beside the

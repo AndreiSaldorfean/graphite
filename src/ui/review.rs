@@ -8,7 +8,7 @@ use crate::app::{Confirm, Selection, State, Tab};
 use crate::diff::analysis::State as Analysis;
 use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
 use crate::review::assistant::{self, Role};
-use crate::review::{Author, Draft, NoteKind, Sub};
+use crate::review::{Author, Draft, Filter, NoteKind, Sub};
 use crate::ui::panes::placeholder;
 use crate::ui::theme::Colors;
 use crate::ui::widgets::{self, FileRow, Icon, file_row, paint_icon};
@@ -25,6 +25,10 @@ enum Op {
     StartReview,
     Send,
     Merge,
+    /// open the Notes tab with this filter
+    Notes(Filter),
+    /// show a note in the diff, with the code around it
+    Jump(u64),
 }
 
 fn file_name(path: &str) -> &str {
@@ -69,6 +73,7 @@ impl State {
         match self.review.sub {
             Sub::Commits => self.review_commits(ui, &c, &mut ops),
             Sub::Diff => self.review_diff(ui, &c, &mut ops),
+            Sub::Notes => self.review_notes(ui, &c, &mut ops),
         }
         self.review_ops(ops, ui.ctx());
     }
@@ -98,6 +103,11 @@ impl State {
                     let text = std::mem::take(&mut self.review.chat.input);
                     self.send_to_assistant(text, ctx);
                 }
+                Op::Notes(f) => {
+                    self.review.filter = f;
+                    self.review.sub = Sub::Notes;
+                }
+                Op::Jump(id) => self.review.jump_to(id),
                 Op::Merge => self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() }),
             }
         }
@@ -159,7 +169,8 @@ impl State {
                 self.target_picker(ui, ops);
                 ui.add_space(12.0);
                 let r = &mut self.review;
-                for (sub, label) in [(Sub::Commits, format!("Commits  {}", r.total_commits)), (Sub::Diff, format!("Diff  {}", r.files.len()))] {
+                let notes = r.saved.notes.len();
+                for (sub, label) in [(Sub::Commits, format!("Commits  {}", r.total_commits)), (Sub::Diff, format!("Diff  {}", r.files.len())), (Sub::Notes, format!("Notes  {notes}"))] {
                     if tab_button(ui, &label, r.sub == sub, c).clicked() {
                         r.sub = sub;
                     }
@@ -199,11 +210,16 @@ impl State {
                     }
                     if open_tasks > 0 {
                         let text = format!("{open_tasks} open task{}", if open_tasks == 1 { "" } else { "s" });
-                        chip(ui, &text, TASK, c);
+                        if chip(ui, &text, TASK, c).interact(Sense::click()).on_hover_text("List the open tasks").clicked() {
+                            ops.push(Op::Notes(Filter::OpenTasks));
+                        }
                     }
-                    let total = self.review.saved.notes.len();
-                    if total > 0 {
-                        ui.label(RichText::new(format!("{total} note{}", if total == 1 { "" } else { "s" })).color(c.fg_dim));
+                    let comments = self.review.saved.notes.iter().filter(|n| n.kind == NoteKind::Comment).count();
+                    if comments > 0 {
+                        let text = format!("{comments} comment{}", if comments == 1 { "" } else { "s" });
+                        if chip(ui, &text, COMMENT, c).interact(Sense::click()).on_hover_text("List the comments").clicked() {
+                            ops.push(Op::Notes(Filter::Comments));
+                        }
                     }
                 });
             });
@@ -408,6 +424,11 @@ impl State {
             m
         };
         let Some((_, view)) = self.review.view.as_mut() else { return };
+        if let Some(id) = self.review.pending_jump.take()
+            && let Some(n) = self.review.saved.notes.iter().find(|n| n.id == id && n.path == path)
+        {
+            view.goto_line(n.side, n.line);
+        }
         view.notes = marks;
         view.font_size = self.settings.editor_font_size;
         view.set_vim(self.settings.vim);
@@ -590,6 +611,99 @@ impl State {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------ notes
+
+    /// Every comment and task, by file; click one to see it in the diff.
+    fn review_notes(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let r = &self.review;
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 4 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for f in [Filter::All, Filter::OpenTasks, Filter::Tasks, Filter::Comments] {
+                    let n = r.saved.notes.iter().filter(|n| f.keeps(n)).count();
+                    if ui.selectable_label(r.filter == f, format!("{}  {n}", f.label())).clicked() {
+                        ops.push(Op::Notes(f));
+                    }
+                }
+            });
+        });
+        let mut notes: Vec<&crate::review::Note> = r.saved.notes.iter().filter(|n| r.filter.keeps(n)).collect();
+        if notes.is_empty() {
+            let what = match r.filter {
+                Filter::OpenTasks => "No open tasks.",
+                Filter::Tasks => "No tasks yet.",
+                Filter::Comments => "No comments yet.",
+                Filter::All => "No comments or tasks yet. In the Diff tab, click the + at the left of a line (or right-click it) to add one.",
+            };
+            placeholder(ui, what);
+            return;
+        }
+        // in the order of the file list, then by line
+        let order = |p: &str| r.files.iter().position(|f| f.path == p).unwrap_or(usize::MAX);
+        notes.sort_by_key(|n| (order(&n.path), n.path.clone(), n.line, n.side, n.id));
+        let now = crate::review::now_secs();
+        egui::ScrollArea::vertical().id_salt("review-notes").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut last: Option<&str> = None;
+            for n in notes {
+                if last != Some(n.path.as_str()) {
+                    last = Some(n.path.as_str());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        let icon = crate::ui::file_icons::for_path(&n.path, c.dark);
+                        ui.label(RichText::new(icon.glyph.to_string()).font(crate::ui::file_icons::font(16.0)).color(icon.color.unwrap_or(c.fg)));
+                        ui.label(RichText::new(file_name(&n.path)).strong().color(c.fg));
+                        ui.label(RichText::new(parent(&n.path)).small().color(c.fg_dim));
+                        if !r.files.iter().any(|f| f.path == n.path) {
+                            ui.label(RichText::new("(no longer changed)").small().color(c.fg_dim));
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+                let row = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
+                    egui::Frame::NONE.inner_margin(Margin { left: 28, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            let (who, color) = match n.author {
+                                Author::You => ("You", COMMENT),
+                                Author::Assistant => (self.settings.assistant.kind.label(), AI),
+                            };
+                            avatar(ui, if n.author == Author::You { "Y" } else { "A" }, color);
+                            ui.label(RichText::new(who).strong().color(c.fg));
+                            let (kind, kc) = if n.kind == NoteKind::Task { ("TASK", TASK) } else { ("COMMENT", COMMENT) };
+                            chip(ui, kind, kc, c);
+                            if n.resolved {
+                                chip(ui, "RESOLVED", c.added, c);
+                            }
+                            let side = if n.side == 0 { "before" } else { "after" };
+                            ui.label(RichText::new(format!("line {} ({side})", n.line + 1)).small().color(c.fg_dim));
+                            if n.created > 0 {
+                                ui.label(RichText::new(widgets::format_time(n.created, now)).small().color(c.fg_dim));
+                            }
+                        });
+                        let text = RichText::new(&n.text).color(if n.resolved { c.fg_dim } else { c.fg });
+                        let text = if n.resolved && n.kind == NoteKind::Task { text.strikethrough() } else { text };
+                        ui.add(egui::Label::new(text).wrap());
+                        if !n.line_text.trim().is_empty() {
+                            ui.add(egui::Label::new(RichText::new(n.line_text.trim()).family(egui::FontFamily::Monospace).size(11.5).color(c.fg_dim)).truncate());
+                        }
+                    });
+                });
+                let resp = ui.interact(row.response.rect, Id::unique(("review-note-row", n.id)), Sense::click()).on_hover_text("Show it in the diff");
+                if resp.hovered() {
+                    ui.painter().rect_filled(row.response.rect, 0.0, c.list_hover.gamma_multiply(0.5));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bar = if n.kind == NoteKind::Task && !n.resolved { TASK } else if n.resolved { c.fg_dim } else { COMMENT };
+                ui.painter().rect_filled(egui::Rect::from_min_size(row.response.rect.min + Vec2::new(14.0, 6.0), Vec2::new(3.0, row.response.rect.height() - 12.0)), 1.0, bar);
+                if resp.clicked() {
+                    ops.push(Op::Jump(n.id));
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------ chat

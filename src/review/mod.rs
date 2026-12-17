@@ -71,6 +71,37 @@ pub struct Saved {
 pub enum Sub {
     Commits,
     Diff,
+    /// every comment and task, to jump to
+    Notes,
+}
+
+/// Which notes the Notes tab lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter {
+    All,
+    OpenTasks,
+    Tasks,
+    Comments,
+}
+
+impl Filter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::All => "All",
+            Filter::OpenTasks => "Open tasks",
+            Filter::Tasks => "All tasks",
+            Filter::Comments => "Comments",
+        }
+    }
+
+    pub fn keeps(self, n: &Note) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::OpenTasks => n.kind == NoteKind::Task && !n.resolved,
+            Filter::Tasks => n.kind == NoteKind::Task,
+            Filter::Comments => n.kind == NoteKind::Comment,
+        }
+    }
 }
 
 /// A note being written (or edited).
@@ -117,6 +148,9 @@ pub struct Review {
     pub stale: bool,
     /// start the AI review on the next frame (screenshots)
     pub start_ai: bool,
+    pub filter: Filter,
+    /// put the diff's cursor on this note's line once its file is open
+    pub pending_jump: Option<u64>,
     /// branch the saved notes belong to, so a checkout loads the right ones
     loaded_for: Option<String>,
     git_dir: PathBuf,
@@ -146,6 +180,8 @@ impl Review {
             error: None,
             stale: true,
             start_ai: false,
+            filter: Filter::All,
+            pending_jump: None,
             loaded_for: None,
             git_dir,
         }
@@ -278,6 +314,16 @@ impl Review {
     /// The diff the review shows: (merge base, branch head).
     pub fn source(&self) -> Option<crate::diff::analysis::Source> {
         Some(crate::diff::analysis::Source::Compare(self.base?, self.head?))
+    }
+
+    /// Shows a note in the Diff tab: its file, its line, its card unfolded.
+    pub fn jump_to(&mut self, id: u64) {
+        if let Some(n) = self.saved.notes.iter().find(|n| n.id == id) {
+            self.file = Some(n.path.clone());
+            self.sub = Sub::Diff;
+            self.folded.remove(&id);
+            self.pending_jump = Some(id);
+        }
     }
 
     pub fn open_tasks(&self) -> usize {
