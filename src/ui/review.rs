@@ -615,19 +615,35 @@ impl State {
 
     // ------------------------------------------------------------ notes
 
-    /// Every comment and task, by file; click one to see it in the diff.
+    /// Every comment and task, by file (a flat list of files, or a folder
+    /// tree); click one to see it in the diff.
     fn review_notes(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
-        let r = &self.review;
-        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 4 }).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for f in [Filter::All, Filter::OpenTasks, Filter::Tasks, Filter::Comments] {
-                    let n = r.saved.notes.iter().filter(|n| f.keeps(n)).count();
-                    if ui.selectable_label(r.filter == f, format!("{}  {n}", f.label())).clicked() {
-                        ops.push(Op::Notes(f));
+        let mut toggle_view = false;
+        let tree = self.settings.file_view == crate::settings::FileView::Tree;
+        {
+            let r = &self.review;
+            egui::Frame::NONE.inner_margin(Margin { left: 12, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for f in [Filter::All, Filter::OpenTasks, Filter::Tasks, Filter::Comments] {
+                        let n = r.saved.notes.iter().filter(|n| f.keeps(n)).count();
+                        if ui.selectable_label(r.filter == f, format!("{}  {n}", f.label())).clicked() {
+                            ops.push(Op::Notes(f));
+                        }
                     }
-                }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (icon, tip) = if tree { (Icon::List, "View as List") } else { (Icon::Tree, "View as Tree") };
+                        if widgets::icon_button(ui, icon, tip).clicked() {
+                            toggle_view = true;
+                        }
+                    });
+                });
             });
-        });
+        }
+        if toggle_view {
+            use crate::settings::FileView;
+            self.settings.file_view = if tree { FileView::List } else { FileView::Tree };
+        }
+        let r = &self.review;
         let mut notes: Vec<&crate::review::Note> = r.saved.notes.iter().filter(|n| r.filter.keeps(n)).collect();
         if notes.is_empty() {
             let what = match r.filter {
@@ -639,71 +655,150 @@ impl State {
             placeholder(ui, what);
             return;
         }
-        // in the order of the file list, then by line
+        // list: in the order of the file list; tree: by folder
         let order = |p: &str| r.files.iter().position(|f| f.path == p).unwrap_or(usize::MAX);
-        notes.sort_by_key(|n| (order(&n.path), n.path.clone(), n.line, n.side, n.id));
-        let now = crate::review::now_secs();
+        if tree {
+            notes.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)).then(a.side.cmp(&b.side)).then(a.id.cmp(&b.id)));
+        } else {
+            notes.sort_by_key(|n| (order(&n.path), n.path.clone(), n.line, n.side, n.id));
+        }
+        let mut toggles = Vec::new();
         egui::ScrollArea::vertical().id_salt("review-notes").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut last: Option<&str> = None;
-            for n in notes {
-                if last != Some(n.path.as_str()) {
-                    last = Some(n.path.as_str());
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        let icon = crate::ui::file_icons::for_path(&n.path, c.dark);
-                        ui.label(RichText::new(icon.glyph.to_string()).font(crate::ui::file_icons::font(16.0)).color(icon.color.unwrap_or(c.fg)));
-                        ui.label(RichText::new(file_name(&n.path)).strong().color(c.fg));
-                        ui.label(RichText::new(parent(&n.path)).small().color(c.fg_dim));
-                        if !r.files.iter().any(|f| f.path == n.path) {
-                            ui.label(RichText::new("(no longer changed)").small().color(c.fg_dim));
-                        }
-                    });
-                    ui.add_space(2.0);
-                }
-                let row = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
-                    egui::Frame::NONE.inner_margin(Margin { left: 28, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal(|ui| {
-                            let (who, color) = match n.author {
-                                Author::You => ("You", COMMENT),
-                                Author::Assistant => (self.settings.assistant.kind.label(), AI),
-                            };
-                            avatar(ui, if n.author == Author::You { "Y" } else { "A" }, color);
-                            ui.label(RichText::new(who).strong().color(c.fg));
-                            let (kind, kc) = if n.kind == NoteKind::Task { ("TASK", TASK) } else { ("COMMENT", COMMENT) };
-                            chip(ui, kind, kc, c);
-                            if n.resolved {
-                                chip(ui, "RESOLVED", c.added, c);
-                            }
-                            let side = if n.side == 0 { "before" } else { "after" };
-                            ui.label(RichText::new(format!("line {} ({side})", n.line + 1)).small().color(c.fg_dim));
-                            if n.created > 0 {
-                                ui.label(RichText::new(widgets::format_time(n.created, now)).small().color(c.fg_dim));
-                            }
-                        });
-                        let text = RichText::new(&n.text).color(if n.resolved { c.fg_dim } else { c.fg });
-                        let text = if n.resolved && n.kind == NoteKind::Task { text.strikethrough() } else { text };
-                        ui.add(egui::Label::new(text).wrap());
-                        if !n.line_text.trim().is_empty() {
-                            ui.add(egui::Label::new(RichText::new(n.line_text.trim()).family(egui::FontFamily::Monospace).size(11.5).color(c.fg_dim)).truncate());
-                        }
-                    });
-                });
-                let resp = ui.interact(row.response.rect, Id::unique(("review-note-row", n.id)), Sense::click()).on_hover_text("Show it in the diff");
-                if resp.hovered() {
-                    ui.painter().rect_filled(row.response.rect, 0.0, c.list_hover.gamma_multiply(0.5));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let bar = if n.kind == NoteKind::Task && !n.resolved { TASK } else if n.resolved { c.fg_dim } else { COMMENT };
-                ui.painter().rect_filled(egui::Rect::from_min_size(row.response.rect.min + Vec2::new(14.0, 6.0), Vec2::new(3.0, row.response.rect.height() - 12.0)), 1.0, bar);
-                if resp.clicked() {
-                    ops.push(Op::Jump(n.id));
+            if tree {
+                self.notes_tree(ui, c, &notes, "", 0, ops, &mut toggles);
+            } else {
+                let mut i = 0;
+                while i < notes.len() {
+                    let path = notes[i].path.as_str();
+                    let j = notes[i..].iter().position(|n| n.path != path).map_or(notes.len(), |k| i + k);
+                    self.notes_file(ui, c, &notes[i..j], 0, false, ops, &mut toggles);
+                    i = j;
                 }
             }
         });
+        for k in toggles {
+            if !self.collapsed.remove(&k) {
+                self.collapsed.insert(k);
+            }
+        }
+    }
+
+    /// The notes under folder `dir` (sorted by path): its sub-folders, then its files.
+    #[allow(clippy::too_many_arguments)]
+    fn notes_tree(&self, ui: &mut Ui, c: &Colors, notes: &[&crate::review::Note], dir: &str, depth: usize, ops: &mut Vec<Op>, toggles: &mut Vec<String>) {
+        let rest = |p: &'_ str| -> String { if dir.is_empty() { p.to_string() } else { p[dir.len() + 1..].to_string() } };
+        let mut subdirs: Vec<String> = notes.iter().filter_map(|n| rest(&n.path).split_once('/').map(|(d, _)| d.to_string())).collect();
+        subdirs.dedup();
+        for sub in subdirs {
+            let full = if dir.is_empty() { sub.clone() } else { format!("{dir}/{sub}") };
+            let inside: Vec<&crate::review::Note> = notes.iter().copied().filter(|n| n.path.starts_with(&format!("{full}/"))).collect();
+            let key = format!("review-notes:{full}");
+            let open = !self.collapsed.contains(&key);
+            let label = format!("{sub}  ({})", inside.len());
+            if widgets::dir_row(ui, &label, depth, open, None) {
+                toggles.push(key);
+            }
+            if open {
+                self.notes_tree(ui, c, &inside, &full, depth + 1, ops, toggles);
+            }
+        }
+        let files: Vec<&crate::review::Note> = notes.iter().copied().filter(|n| !rest(&n.path).contains('/')).collect();
+        let mut i = 0;
+        while i < files.len() {
+            let path = files[i].path.as_str();
+            let j = files[i..].iter().position(|n| n.path != path).map_or(files.len(), |k| i + k);
+            self.notes_file(ui, c, &files[i..j], depth, true, ops, toggles);
+            i = j;
+        }
+    }
+
+    /// One file's header and its notes (`tree`: indented, folds).
+    #[allow(clippy::too_many_arguments)]
+    fn notes_file(&self, ui: &mut Ui, c: &Colors, notes: &[&crate::review::Note], depth: usize, tree: bool, ops: &mut Vec<Op>, toggles: &mut Vec<String>) {
+        let Some(first) = notes.first() else { return };
+        let path = first.path.as_str();
+        let key = format!("review-notes-file:{path}");
+        let open = !tree || !self.collapsed.contains(&key);
+        let indent = depth as f32 * 12.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if tree { widgets::ROW_H } else { 28.0 }), Sense::click());
+        let p = ui.painter_at(rect);
+        if tree && resp.hovered() {
+            p.rect_filled(rect, 0.0, c.list_hover);
+        }
+        let mut x = rect.left() + 4.0 + indent;
+        if tree {
+            paint_icon(&p, egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.fg);
+            x += 18.0;
+        } else {
+            x += 8.0;
+        }
+        let icon = crate::ui::file_icons::for_path(path, c.dark);
+        p.text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(18.0), icon.color.unwrap_or(c.fg));
+        let g = p.text(egui::pos2(x + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, file_name(path), FontId::proportional(13.0), c.fg);
+        let mut detail = if tree { String::new() } else { parent(path).to_string() };
+        if !self.review.files.iter().any(|f| f.path == path) {
+            detail.push_str(if detail.is_empty() { "(no longer changed)" } else { "  (no longer changed)" });
+        }
+        let open_tasks = notes.iter().filter(|n| n.kind == NoteKind::Task && !n.resolved).count();
+        if !detail.is_empty() {
+            p.text(egui::pos2(g.right() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, detail, FontId::proportional(11.5), c.fg_dim);
+        }
+        let color = if open_tasks > 0 { TASK } else { COMMENT };
+        widgets::tinted_badge(&p, egui::pos2(rect.right() - 10.0, rect.center().y), &notes.len().to_string(), color, c);
+        if tree && resp.clicked() {
+            toggles.push(key);
+        }
+        if !open {
+            return;
+        }
+        let now = crate::review::now_secs();
+        let left = (28 + indent as i32 + if tree { 18 } else { 0 }).min(120) as i8;
+        for n in notes {
+            let row = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
+                egui::Frame::NONE.inner_margin(Margin { left, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        let (who, color) = match n.author {
+                            Author::You => ("You", COMMENT),
+                            Author::Assistant => (self.settings.assistant.kind.label(), AI),
+                        };
+                        avatar(ui, if n.author == Author::You { "Y" } else { "A" }, color);
+                        ui.label(RichText::new(who).strong().color(c.fg));
+                        let (kind, kc) = if n.kind == NoteKind::Task { ("TASK", TASK) } else { ("COMMENT", COMMENT) };
+                        chip(ui, kind, kc, c);
+                        if n.resolved {
+                            chip(ui, "RESOLVED", c.added, c);
+                        }
+                        let side = if n.side == 0 { "before" } else { "after" };
+                        ui.label(RichText::new(format!("line {} ({side})", n.line + 1)).small().color(c.fg_dim));
+                        if n.created > 0 {
+                            ui.label(RichText::new(widgets::format_time(n.created, now)).small().color(c.fg_dim));
+                        }
+                    });
+                    let text = RichText::new(&n.text).color(if n.resolved { c.fg_dim } else { c.fg });
+                    let text = if n.resolved && n.kind == NoteKind::Task { text.strikethrough() } else { text };
+                    ui.add(egui::Label::new(text).wrap());
+                    if !n.line_text.trim().is_empty() {
+                        ui.add(egui::Label::new(RichText::new(n.line_text.trim()).family(egui::FontFamily::Monospace).size(11.5).color(c.fg_dim)).truncate());
+                    }
+                });
+            });
+            let rect = row.response.rect;
+            let resp = ui.interact(rect, Id::unique(("review-note-row", n.id)), Sense::click()).on_hover_text("Show it in the diff");
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, c.list_hover.gamma_multiply(0.5));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bar = if n.kind == NoteKind::Task && !n.resolved { TASK } else if n.resolved { c.fg_dim } else { COMMENT };
+            let bx = rect.left() + left as f32 - 14.0;
+            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(bx, rect.top() + 6.0), Vec2::new(3.0, rect.height() - 12.0)), 1.0, bar);
+            if resp.clicked() {
+                ops.push(Op::Jump(n.id));
+            }
+        }
+        ui.add_space(4.0);
     }
 
     // ------------------------------------------------------------ chat

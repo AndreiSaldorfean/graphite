@@ -23,6 +23,8 @@ All notable changes to graphite are listed here. The format follows
   (filter: All, Open tasks, All tasks, Comments), with the line it's on.
   Click one to open its file in the Diff tab at that line, card unfolded.
   The "open tasks" and "comments" counts in the header open it too.
+  It follows the list / tree view switch: files one after another, or a
+  folder tree where folders and files fold.
 - **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
   tools only), Codex (`codex exec --sandbox read-only`) or any command
   (prompt on stdin, answer on stdout). Its button opens a chat beside the
