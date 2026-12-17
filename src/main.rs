@@ -11,6 +11,7 @@ mod graph;
 mod merge;
 mod moves;
 mod repo;
+mod review;
 mod search;
 mod settings;
 mod ui;

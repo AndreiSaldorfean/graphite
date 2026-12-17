@@ -25,6 +25,8 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     Search,
+    /// a pull request: Branch Review
+    Review,
 }
 
 /// Paints `icon` into `rect` (drawn on a 24×24 grid).
@@ -64,6 +66,17 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             p.rect_stroke(Rect::from_min_max(at(3.5, 5.0), at(20.5, 9.5)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
             p.rect_stroke(Rect::from_min_max(at(5.0, 9.5), at(19.0, 20.0)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
             line((10.0, 13.5), (14.0, 13.5));
+        }
+        Icon::Review => {
+            // a branch leaving a line and an arrow bringing it back
+            ring(6.0, 5.5, 2.5);
+            ring(6.0, 18.5, 2.5);
+            ring(18.0, 18.5, 2.5);
+            line((6.0, 8.0), (6.0, 16.0));
+            line((18.0, 16.0), (18.0, 9.0));
+            curve((18.0, 9.0), (18.0, 6.5), (16.0, 5.5), (13.0, 5.5));
+            line((13.0, 5.5), (15.5, 3.0));
+            line((13.0, 5.5), (15.5, 8.0));
         }
         Icon::Search => {
             ring(10.0, 10.0, 6.0);

@@ -38,6 +38,8 @@ pub enum Tab {
     Merge,
     /// text searched across the history
     Search,
+    /// the checked-out branch against a target, like a pull request
+    Review,
 }
 
 /// Something risky waiting for the user's OK.
@@ -55,6 +57,8 @@ pub enum Confirm {
     MergeBranch(String),
     /// take files or changes out of a commit (asks: keep them or not)
     RemoveFromCommit { target: Oid, removals: Vec<crate::repo::Removal> },
+    /// check out `target` and merge the reviewed `branch` into it
+    MergeReview { branch: String, target: String },
 }
 
 /// Comparing two revisions.
@@ -169,6 +173,8 @@ pub struct State {
     pub moves_min_lines: u32,
     /// finding which commits of the graph move code, and for which history
     pub move_scan: Option<(crate::moves::Scanner, Option<Oid>, usize)>,
+    /// Branch Review: the branch against its target, notes, AI chat
+    pub review: crate::review::Review,
 }
 
 pub struct App {
@@ -195,6 +201,7 @@ fn tab_named(name: &str) -> Option<Tab> {
         "settings" => Tab::Settings,
         "merge" => Tab::Merge,
         "search" => Tab::Search,
+        "review" => Tab::Review,
         _ => return None,
     })
 }
@@ -229,6 +236,14 @@ impl App {
         if env("GRAPHITE_NO_VIM").is_some() {
             settings.vim = false;
         }
+        // screenshots: "claude", "codex" or "custom:<command>"
+        if let Some(a) = env("GRAPHITE_ASSISTANT") {
+            use crate::review::assistant::Kind;
+            settings.assistant = match a.split_once(':') {
+                Some(("custom", cmd)) => crate::review::assistant::Config { kind: Kind::Custom, command: cmd.to_string() },
+                _ => crate::review::assistant::Config { kind: if a == "codex" { Kind::Codex } else { Kind::ClaudeCode }, command: String::new() },
+            };
+        }
         if let Some(f) = env("GRAPHITE_EDITOR_FONT") {
             settings.editor_font = f;
         }
@@ -244,6 +259,7 @@ impl App {
         }
         let dock = if ephemeral { None } else { crate::settings::load_json::<DockState<Tab>>("layout.json") }.unwrap_or_else(default_layout);
         let analyses = Analyses::new(repo.git_dir());
+        let review = crate::review::Review::new(repo.git_dir());
         let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
         let mut state = State {
             repo,
@@ -298,6 +314,7 @@ impl App {
             moves_filter: false,
             moves_min_lines: 3,
             move_scan: None,
+            review,
         };
         state.graph_focus = env("GRAPHITE_FOCUS");
         if let Some(q) = env("GRAPHITE_PICKER") {
@@ -352,6 +369,14 @@ impl App {
             state.search_query.regex = env("GRAPHITE_SEARCH_REGEX").is_some();
             let dir = state.repo.workdir().unwrap_or_else(|| state.repo.git_dir());
             state.search = Some(crate::search::Search::start(dir, state.search_query.clone(), || {}));
+        }
+        // screenshots: the Branch Review's "commits" or "diff" tab, the AI chat
+        if let Some(sub) = env("GRAPHITE_REVIEW") {
+            state.review.sub = if sub == "commits" { crate::review::Sub::Commits } else { crate::review::Sub::Diff };
+            if let Some(f) = env("GRAPHITE_REVIEW_FILE") {
+                state.review.file = Some(f);
+            }
+            state.review.start_ai = env("GRAPHITE_REVIEW_AI").is_some();
         }
         if env("GRAPHITE_COMPARE_DIALOG").is_some() {
             state.compare_open = true;
@@ -439,7 +464,7 @@ impl App {
         let find = |dock: &DockState<Tab>, tabs: &[Tab]| tabs.iter().find_map(|t| dock.find_tab(t).filter(|p| p.surface == main));
         let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
             // editors: stack with the other editor, else below the graph
-            Tab::Diff | Tab::Settings | Tab::Merge => (&[Tab::Diff, Tab::Merge, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
+            Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review => (&[Tab::Diff, Tab::Merge, Tab::Review, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
             Tab::Changes | Tab::Stashes | Tab::Search => (&[Tab::Changes, Tab::Search, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
             // never stacked over local changes: below them, so both show
             Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
@@ -793,6 +818,15 @@ impl State {
             }
             // decided in the dialog itself (two choices)
             Confirm::RemoveFromCommit { .. } => {}
+            Confirm::MergeReview { branch, target } => {
+                if let Err(e) = self.repo.git_cli(&["checkout", &target]) {
+                    self.error = Some(format!("checking out {target}: {e:#}"));
+                    self.reload_all();
+                    return;
+                }
+                self.reload_all();
+                self.confirmed(Confirm::MergeBranch(branch));
+            }
             Confirm::MergeBranch(name) => {
                 let result = self.repo.merge(&name);
                 self.reload_all();
@@ -897,6 +931,8 @@ impl State {
         for r in requests {
             let result = match r {
                 Request::Save => self.save(),
+                // only the Branch Review's diff takes notes
+                Request::AddNote { .. } | Request::ToggleNotes { .. } => Ok(()),
                 Request::RemoveFromCommit { n, lines } => {
                     if let Source::Commit(target) = sel_source {
                         self.confirm = Some(Confirm::RemoveFromCommit { target, removals: vec![crate::repo::Removal::Change { path: path.clone(), n, lines }] });
@@ -1056,6 +1092,7 @@ impl State {
     fn on_window_focus(&mut self) {
         // new commits may own lines that weren't committed before
         self.blames.clear();
+        self.review.stale = true;
         self.reload();
         {
             // a clean working-tree view reloads from disk; unsaved edits are kept
@@ -1076,6 +1113,7 @@ impl State {
     }
 
     pub fn reload_all(&mut self) {
+        self.review.stale = true;
         self.close_diff();
         self.analyses.clear();
         self.reload();
@@ -1126,6 +1164,10 @@ impl TabViewer for State {
             },
             Tab::Settings => "Settings".into(),
             Tab::Search => "Search History".into(),
+            Tab::Review => match self.review.open_tasks() {
+                0 => "Branch Review".into(),
+                n => format!("Branch Review · {n} task{}", if n == 1 { "" } else { "s" }).into(),
+            },
             Tab::Merge => match self.merge_path.as_ref().and_then(|p| self.merges.get(p)) {
                 Some(m) => m.title().into(),
                 None => "Merge".into(),
@@ -1135,7 +1177,7 @@ impl TabViewer for State {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let c = theme::Colors::of(ui);
-        let bg = if matches!(tab, Tab::Diff | Tab::Settings | Tab::Merge) { c.editor_bg } else { c.sidebar_bg };
+        let bg = if matches!(tab, Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review) { c.editor_bg } else { c.sidebar_bg };
         ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
         match tab {
             Tab::Changes => self.changes_ui(ui),
@@ -1146,6 +1188,7 @@ impl TabViewer for State {
             Tab::Settings => self.settings_ui(ui),
             Tab::Merge => self.merge_ui(ui),
             Tab::Search => self.search_ui(ui),
+            Tab::Review => self.review_ui(ui),
         }
     }
 
@@ -1170,6 +1213,9 @@ impl eframe::App for App {
                 && !d.refresh(views.clone())
             {
                 s.close_diff();
+            }
+            if s.review.source() == Some(source) {
+                s.review.view = None;
             }
         }
         let focused = ctx.input(|i| i.focused);

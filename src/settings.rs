@@ -52,6 +52,8 @@ pub struct Settings {
     pub text_contrast: bool,
     /// show who last changed each line, beside the diff
     pub blame: bool,
+    /// the code assistant for AI review
+    pub assistant: crate::review::assistant::Config,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             subpixel_positioning: false,
             text_contrast: false,
             blame: false,
+            assistant: Default::default(),
         }
     }
 }

@@ -2,5 +2,6 @@
 
 pub mod file_icons;
 pub mod panes;
+pub mod review;
 pub mod theme;
 pub mod widgets;

@@ -859,6 +859,12 @@ impl State {
                 (format!("Use the {side} version of {}?", file_name(path)), format!("The whole file becomes the {side} side's version (deleted if that side deleted it) and is marked resolved. Any resolution work in it is lost."), "Use It", true)
             }
             Confirm::RemoveFromCommit { .. } => return, // its own dialog
+            Confirm::MergeReview { branch, target } => (
+                format!("Merge {branch} into {target}?"),
+                format!("Checks out {target} and runs git merge {branch} in it, locally (nothing is pushed). If it conflicts, the conflicted files show under MERGE CHANGES to resolve."),
+                "Merge",
+                false,
+            ),
             Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files show under MERGE CHANGES to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
         };
         let mut decided = None;
@@ -1706,6 +1712,37 @@ impl State {
                     });
                 });
 
+                group(ui, &c, "AI Review");
+                setting(ui, &c, "AI Review", "Code Assistant", "The assistant that reviews a branch in Branch Review. Once it's connected, an AI Review button opens a chat beside the diff: it reads the changes with git (read-only) and your comments and tasks, gives a summary, and can leave its own inline notes.", |ui| {
+                    use crate::review::assistant::{Connection, Kind};
+                    let a = &mut s.assistant;
+                    egui::ComboBox::from_id_salt("assistant").width(320.0).selected_text(a.kind.label()).show_ui(ui, |ui| {
+                        for k in [Kind::None, Kind::ClaudeCode, Kind::Codex, Kind::Custom] {
+                            ui.selectable_value(&mut a.kind, k, k.label());
+                        }
+                    });
+                    if a.kind != Kind::None {
+                        ui.add_space(4.0);
+                        let hint = match a.kind {
+                            Kind::Custom => "Command, e.g. my-reviewer --stdin (prompt on stdin, answer on stdout)",
+                            Kind::ClaudeCode => "Path to claude (empty: found on PATH)",
+                            _ => "Path to codex (empty: found on PATH)",
+                        };
+                        ui.add(egui::TextEdit::singleline(&mut a.command).hint_text(hint).desired_width(420.0));
+                        let (text, color) = match a.connection() {
+                            Connection::Ready(t) => (format!("● Connected. {t}"), c.added),
+                            Connection::Missing(t) => (format!("● Not connected. {t}"), c.deleted),
+                            Connection::Off => (String::new(), c.fg_dim),
+                        };
+                        ui.label(RichText::new(text).color(color));
+                        if a.kind == Kind::ClaudeCode {
+                            ui.label(RichText::new("Uses your Claude Code sign-in. Runs `claude -p` in the repository with only read tools allowed.").small().color(c.fg_dim));
+                        } else if a.kind == Kind::Codex {
+                            ui.label(RichText::new("Uses your Codex sign-in. Runs `codex exec --sandbox read-only` in the repository.").small().color(c.fg_dim));
+                        }
+                    }
+                });
+
                 group(ui, &c, "Layout");
                 setting(ui, &c, "Layout", "Panes", "Drag a pane by its tab: drop it on an edge of another pane to split it there (left, right, top or bottom), or on a tab bar to stack it. The activity bar on the left brings closed panes back.", |ui| {
                     if ui.button("Reset Pane Layout").clicked() {
@@ -1894,6 +1931,7 @@ pub fn activity_bar(ui: &mut Ui, visible: &[Tab]) -> Option<Tab> {
         (Icon::Commit, Tab::Commit, "Commit"),
         (Icon::Stash, Tab::Stashes, "Stashes"),
         (Icon::Diff, Tab::Diff, "Diff"),
+        (Icon::Review, Tab::Review, "Branch Review"),
     ];
     let mut clicked = None;
     let mut slot = |ui: &mut Ui, r: Rect, icon: Icon, tab: Tab, tip: &str| {

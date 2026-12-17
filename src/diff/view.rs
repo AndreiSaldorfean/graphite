@@ -34,6 +34,8 @@ const TAB: usize = 4;
 const GAP: f32 = 26.0;
 const RULER: f32 = 14.0;
 const SCROLLOFF: f32 = 3.0;
+/// room at the left of the gutter for note markers (Branch Review)
+const NOTE_W: f32 = 18.0;
 
 /// What the two sides are, which decides what can be edited or staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +60,30 @@ pub enum Request {
     Save,
     /// take a change out of the commit: its lines `n` become `lines`
     RemoveFromCommit { n: [usize; 2], lines: Vec<String> },
+    /// put an inline note on a line (`task`: a task, else a comment)
+    AddNote { side: usize, line: usize, task: bool },
+    /// show / hide the notes on a line
+    ToggleNotes { side: usize, line: usize },
+}
+
+/// A line with inline review notes, as the gutter marks it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteMark {
+    pub side: usize,
+    pub line: usize,
+    /// an open task is on it (else only comments or resolved tasks)
+    pub open_task: bool,
+    pub resolved: bool,
+}
+
+/// Where the view drew itself last frame, for things laid over it.
+#[derive(Clone, Copy, Debug)]
+pub struct Geometry {
+    pub body: Rect,
+    pub pane_x: [f32; 2],
+    pub pane_w: f32,
+    pub gutter: f32,
+    pub rh: f32,
 }
 
 /// A run of changed rows as line ranges on both sides (0-based, half-open).
@@ -129,6 +155,15 @@ pub struct DiffView {
     /// text for the system clipboard
     clipboard: Option<String>,
     dragging: bool,
+    /// inline notes can be added (Branch Review)
+    pub commentable: bool,
+    /// lines with notes, marked in the gutter
+    pub notes: Vec<NoteMark>,
+    /// the line whose "+" (add a note) the pointer is on
+    hovered_add: Option<(usize, usize)>,
+    /// the line a right-click menu is open for
+    menu_line: Option<(usize, usize)>,
+    geometry: Option<Geometry>,
 }
 
 /// What the window's status bar shows for the diff view.
@@ -229,6 +264,11 @@ impl DiffView {
             font_size: 13.0,
             clipboard: None,
             dragging: false,
+            commentable: false,
+            notes: Vec::new(),
+            hovered_add: None,
+            menu_line: None,
+            geometry: None,
         };
         v.adopt(views, idx, true);
         if v.buf[NEW].lines.is_empty() {
@@ -515,7 +555,7 @@ impl DiffView {
         );
         let m = Metrics {
             pane_w: ((body.width() - GAP) / 2.0).max(50.0),
-            gutter: (self.digits() as f32 + 1.0) * cw + 24.0,
+            gutter: (self.digits() as f32 + 1.0) * cw + 24.0 + if self.commentable { NOTE_W } else { 0.0 },
             font,
             cw,
             rh,
@@ -538,11 +578,13 @@ impl DiffView {
         }
         self.input(ui, &resp, focused, &m);
         self.clamp_scroll(&m);
+        self.geometry = Some(Geometry { body: m.body, pane_x: [m.pane_x(OLD), m.pane_x(NEW)], pane_w: m.pane_w, gutter: m.gutter, rh: m.rh });
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
         self.draw_header(&painter, &m, rect, &pal);
         self.blame_rect = self.draw_rows(&painter, &m, &pal, focused);
+        self.draw_notes(&painter, &m, &pal);
         self.draw_buttons(&painter, &m, &pal);
         self.draw_toolbar(ui, &painter, &m, &pal);
         self.draw_ruler(&painter, &m, rect, &pal);
@@ -561,7 +603,7 @@ impl DiffView {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         let on_within_move = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| self.within_move_at(p, &m).is_some());
-        if self.hovered_tool.is_some() || matches!(self.hovered_peer, Some((_, true))) || on_within_move {
+        if self.hovered_tool.is_some() || self.hovered_add.is_some() || matches!(self.hovered_peer, Some((_, true))) || on_within_move {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if let Some((pi, peek)) = &mut self.moved {
@@ -591,12 +633,16 @@ impl DiffView {
         // right-click on a change: its actions
         if resp.secondary_clicked() {
             self.menu_hunk = resp.interact_pointer_pos().and_then(|p| self.hunk_at(p, &m)).map(|h| self.hunks[h].clone());
+            self.menu_line = resp.interact_pointer_pos().filter(|_| self.commentable).and_then(|p| self.line_at(p, &m));
         }
-        if self.menu_hunk.is_some() {
+        if self.menu_hunk.is_some() || self.menu_line.is_some() {
             resp.context_menu(|ui| self.hunk_menu(ui));
         }
         // what the small gap buttons do; where moved code went
-        let tip = match (self.hovered_button, self.hovered_peer) {
+        let note_tip = self.hovered_add.map(|(side, line)| {
+            if self.notes.iter().any(|n| n.side == side && n.line == line) { "Show / hide the notes on this line\nRight-click for a comment or a task" } else { "Add a comment on this line\nRight-click to add a task" }.to_string()
+        });
+        let tip = if note_tip.is_some() { note_tip } else { match (self.hovered_button, self.hovered_peer) {
             (Some((h, b)), _) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
             (None, Some((pi, empty))) => self.view().peers.get(pi).map(|p| {
                 let how = if empty { "Click to see it there" } else { "Click the striped side to see it there" };
@@ -616,7 +662,7 @@ impl DiffView {
                     let o = self.blame_of(side, line)?;
                     Some(crate::blame::details(&o, now_secs()))
                 }),
-        };
+        } };
         if let Some(tip) = tip {
             resp.on_hover_text_at_pointer(tip);
         }
@@ -762,6 +808,51 @@ impl DiffView {
     }
 
     /// The change on the row under `p` (either pane).
+    /// The line (side, buffer line) under `p`, anywhere in a pane.
+    fn line_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
+        if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
+            return None;
+        }
+        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
+        let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
+        Some((side, if side == OLD { r.o } else { r.n }?))
+    }
+
+    /// The note button at the left of the gutter under `p`.
+    fn add_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
+        if !self.commentable {
+            return None;
+        }
+        let (side, line) = self.line_at(p, m)?;
+        let x = p.x - m.pane_x(side);
+        (0.0..NOTE_W).contains(&x).then_some((side, line))
+    }
+
+    /// The screen rect of a line on one side (pane wide), if it's in view.
+    pub fn line_rect(&self, side: usize, line: usize) -> Option<Rect> {
+        let g = self.geometry?;
+        let row = *self.line_row[side].get(line)?;
+        let y = g.body.top() + row as f32 * g.rh - self.top;
+        if y + g.rh < g.body.top() || y > g.body.bottom() {
+            return None;
+        }
+        Some(Rect::from_min_size(Pos2::new(g.pane_x[side], y), Vec2::new(g.pane_w, g.rh)))
+    }
+
+    pub fn geometry(&self) -> Option<Geometry> {
+        self.geometry
+    }
+
+    /// The text of a line on a side.
+    pub fn line_text(&self, side: usize, line: usize) -> Option<&str> {
+        self.buf[side].lines.get(line).map(String::as_str)
+    }
+
+    pub fn lines(&self, side: usize) -> &[String] {
+        &self.buf[side].lines
+    }
+
     fn hunk_at(&self, p: Pos2, m: &Metrics) -> Option<usize> {
         if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
             return None;
@@ -775,6 +866,20 @@ impl DiffView {
     }
 
     fn hunk_menu(&mut self, ui: &mut Ui) {
+        if let Some((side, line)) = self.menu_line {
+            ui.label(RichText::new(format!("Line {} ({})", line + 1, if side == OLD { "before" } else { "after" })).small().weak());
+            if ui.button("Add Comment…").clicked() {
+                self.requests.push(Request::AddNote { side, line, task: false });
+                ui.close();
+            }
+            if ui.button("Add Task…").clicked() {
+                self.requests.push(Request::AddNote { side, line, task: true });
+                ui.close();
+            }
+            if self.menu_hunk.is_some() {
+                ui.separator();
+            }
+        }
         let Some(h) = self.menu_hunk.clone() else { return };
         let lines = |r: [usize; 2]| r[1] - r[0];
         let what = match (lines(h.o), lines(h.n)) {
@@ -807,6 +912,7 @@ impl DiffView {
     // ------------------------------------------------------------ input
 
     fn input(&mut self, ui: &Ui, resp: &egui::Response, focused: bool, m: &Metrics) {
+        self.hovered_add = resp.hover_pos().and_then(|p| self.add_at(p, m));
         self.hovered_button = resp.hover_pos().and_then(|p| self.button_at(p, m));
         self.hovered_tool = resp.hover_pos().and_then(|p| self.toolbar.iter().position(|t| t.0.contains(p)));
         self.hovered_peer = resp.hover_pos().filter(|_| self.hovered_tool.is_none()).and_then(|p| self.peer_at(p, m));
@@ -1079,6 +1185,11 @@ impl DiffView {
     /// Clicks a gap button, or puts the cursor where clicked. Returns
     /// whether the cursor was placed.
     fn click(&mut self, p: Pos2, m: &Metrics) -> bool {
+        if let Some((side, line)) = self.add_at(p, m) {
+            let has = self.notes.iter().any(|n| n.side == side && n.line == line);
+            self.requests.push(if has { Request::ToggleNotes { side, line } } else { Request::AddNote { side, line, task: false } });
+            return false;
+        }
         if let Some(&(_, h, a)) = self.toolbar.iter().find(|t| t.0.contains(p))
             && let (Some(hunk), Some(&(_, to_new))) = (self.hunks.get(h).cloned(), self.actions().get(a))
         {
@@ -1459,6 +1570,37 @@ impl DiffView {
             painter.line_segment([Pos2::new(x, m.body.top()), Pos2::new(x, m.body.bottom())], Stroke::new(1.0, pal.border));
         }
         blame_rects
+    }
+
+    /// Note markers and the add-a-note button, at the left of the gutter.
+    fn draw_notes(&self, painter: &egui::Painter, m: &Metrics, pal: &Palette) {
+        if !self.commentable {
+            return;
+        }
+        for side in [OLD, NEW] {
+            let pane = Rect::from_min_size(Pos2::new(m.pane_x(side), m.body.top()), Vec2::new(m.pane_w, m.body.height()));
+            let p = painter.with_clip_rect(pane);
+            let spot = |line: usize| {
+                let row = *self.line_row[side].get(line)?;
+                let y = m.row_y(row, self.top);
+                (y + m.rh >= m.body.top() && y <= m.body.bottom()).then(|| Rect::from_min_size(Pos2::new(m.pane_x(side) + 2.0, y + 2.0), Vec2::new(NOTE_W - 4.0, m.rh - 4.0)))
+            };
+            for n in self.notes.iter().filter(|n| n.side == side) {
+                let Some(r) = spot(n.line) else { continue };
+                let color = if n.open_task { pal.note_task } else if n.resolved { pal.line_no } else { pal.note_comment };
+                p.rect_filled(r, 3.0, color);
+                let glyph = if n.open_task { "!" } else if n.resolved { "✓" } else { "…" };
+                p.text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(11.0), pal.bg);
+            }
+            if let Some((s, line)) = self.hovered_add
+                && s == side
+                && !self.notes.iter().any(|n| n.side == side && n.line == line)
+                && let Some(r) = spot(line)
+            {
+                p.rect_filled(r, 3.0, pal.note_comment);
+                p.text(r.center(), Align2::CENTER_CENTER, "+", FontId::proportional(14.0), pal.bg);
+            }
+        }
     }
 
     fn draw_buttons(&self, painter: &egui::Painter, m: &Metrics, pal: &Palette) {
@@ -1870,6 +2012,9 @@ pub(crate) struct Palette {
     pub(crate) selection: Color32,
     pub(crate) staged: Color32,
     pub(crate) unstaged: Color32,
+    /// inline review notes: open tasks, comments
+    pub(crate) note_task: Color32,
+    pub(crate) note_comment: Color32,
     pub(crate) dark: bool,
 }
 
@@ -1909,6 +2054,8 @@ impl Palette {
                 selection: Color32::from_rgb(0x26, 0x4f, 0x78),
                 staged: Color32::from_rgb(0x81, 0xb8, 0x8b),
                 unstaged: Color32::from_rgb(0xe2, 0xc0, 0x8d),
+                note_task: Color32::from_rgb(0xe5, 0xa5, 0x4b),
+                note_comment: Color32::from_rgb(0x4d, 0xaa, 0xfc),
                 dark,
             }
         } else {
@@ -1940,6 +2087,8 @@ impl Palette {
                 selection: Color32::from_rgb(0xad, 0xd6, 0xff),
                 staged: Color32::from_rgb(0x58, 0x7c, 0x0c),
                 unstaged: Color32::from_rgb(0x89, 0x55, 0x03),
+                note_task: Color32::from_rgb(0xb2, 0x6b, 0x00),
+                note_comment: Color32::from_rgb(0x00, 0x5f, 0xb8),
                 dark,
             }
         }

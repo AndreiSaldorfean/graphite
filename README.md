@@ -59,6 +59,15 @@ staging, unstaging, discarding, editing and amending.
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
 - **Inline blame** (a setting), like GitLens / gitsigns
+- **Branch Review**: review a local branch like a pull request before you
+  push it. Pick the branch it would merge into (e.g. `develop`); the Commits
+  and Diff tabs show what it brings in since the merge base. Leave inline
+  **comments** and **tasks** on any line; open tasks hold back Merge until
+  they're resolved. Notes stay in `.git/graphite/review/`, never pushed.
+- **AI Review**: connect Claude Code, Codex or any command in Settings, then
+  chat with it beside the diff. It reads the changes with git (read-only),
+  takes your comments and tasks into account, sums the branch up, and can
+  leave its own inline notes.
 - Moved code shown as moved whatever the language, within a file or across
   files, also when it changed a little on the way; **⇄ Moved Code** in the
   graph lists only the commits that move code

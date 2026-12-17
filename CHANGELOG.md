@@ -4,6 +4,27 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Branch Review** pane (activity bar): the checked-out branch against a
+  target branch you pick (local or remote), from their merge base like a
+  pull request. **Commits** lists what the branch adds (hash, title,
+  description, author, date; click one to open it); **Diff** has the changed
+  files and a side-by-side diff. Shows how far ahead / behind the branch is,
+  and that uncommitted changes aren't part of it.
+- Inline **comments** and **tasks** on the review's diff: click the `+` at
+  the left of the gutter (or right-click a line), write it, Ctrl+Enter. Cards
+  show under their line; markers in the gutter fold and unfold them. Tasks
+  can be resolved, and **Merge…** (check out the target, merge the branch
+  into it) waits until none are open. Notes follow their line when the
+  branch gets more commits, and are kept per branch in `.git/graphite/review/`.
+- **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
+  tools only), Codex (`codex exec --sandbox read-only`) or any command
+  (prompt on stdin, answer on stdout). Its button opens a chat beside the
+  diff that reviews the branch with your notes in mind, summarizes it, and
+  can leave its own inline comments and tasks.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
