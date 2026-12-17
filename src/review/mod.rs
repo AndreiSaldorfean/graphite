@@ -65,6 +65,10 @@ pub struct Saved {
     pub target: String,
     pub notes: Vec<Note>,
     pub next_id: u64,
+    /// files marked as reviewed: path -> the version that was reviewed
+    /// (its blob at the branch head, "deleted" for a deleted file); a newer
+    /// version of the file isn't reviewed any more
+    pub viewed: std::collections::HashMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,6 +136,8 @@ pub struct Review {
     /// commits on the target since the branch left it
     pub behind: usize,
     pub files: Vec<ChangedFile>,
+    /// each changed file's version at the branch head (see `Saved::viewed`)
+    pub versions: std::collections::HashMap<String, String>,
     /// the file the Diff tab shows
     pub file: Option<String>,
     pub view: Option<(String, DiffView)>,
@@ -168,6 +174,7 @@ impl Review {
             total_commits: 0,
             behind: 0,
             files: Vec::new(),
+            versions: std::collections::HashMap::new(),
             file: None,
             view: None,
             sub: Sub::Diff,
@@ -299,6 +306,7 @@ impl Review {
         self.total_commits = total;
         self.behind = repo.log_between(t, h, 0).map_or(0, |(_, n)| n);
         self.files = repo.compare_files(b, h).unwrap_or_default();
+        self.versions = self.files.iter().map(|f| (f.path.clone(), repo.blob_at(h, &f.path).map_or_else(|| "deleted".to_string(), |b| b.to_string()))).collect();
         if self.file.as_ref().is_none_or(|f| !self.files.iter().any(|x| &x.path == f)) {
             self.file = self.files.first().map(|f| f.path.clone());
         }
@@ -324,6 +332,28 @@ impl Review {
             self.folded.remove(&id);
             self.pending_jump = Some(id);
         }
+    }
+
+    /// The file was marked reviewed, and hasn't changed since.
+    pub fn is_viewed(&self, path: &str) -> bool {
+        self.saved.viewed.get(path).is_some_and(|v| self.versions.get(path) == Some(v))
+    }
+
+    /// Marked reviewed once, then changed by a later commit.
+    pub fn changed_since_viewed(&self, path: &str) -> bool {
+        self.saved.viewed.contains_key(path) && !self.is_viewed(path)
+    }
+
+    pub fn set_viewed(&mut self, path: &str, on: bool) {
+        match (on, self.versions.get(path)) {
+            (true, Some(v)) => {
+                self.saved.viewed.insert(path.to_string(), v.clone());
+            }
+            _ => {
+                self.saved.viewed.remove(path);
+            }
+        }
+        self.save();
     }
 
     pub fn open_tasks(&self) -> usize {
@@ -396,6 +426,22 @@ mod tests {
         r.reanchor("a.rs", [&old, &new]);
         assert_eq!(r.saved.notes[0].line, 3);
         assert_eq!(r.saved.notes[1].line, 0, "a line that's gone keeps its place");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_newer_version_is_not_viewed() {
+        let dir = std::env::temp_dir().join(format!("graphite-viewed-test-{}", std::process::id()));
+        let mut r = Review::new(dir.clone());
+        r.loaded_for = Some("feat".into());
+        r.versions.insert("a.rs".into(), "v1".into());
+        r.set_viewed("a.rs", true);
+        assert!(r.is_viewed("a.rs"));
+        r.versions.insert("a.rs".into(), "v2".into());
+        assert!(!r.is_viewed("a.rs"));
+        assert!(r.changed_since_viewed("a.rs"));
+        r.set_viewed("a.rs", false);
+        assert!(!r.changed_since_viewed("a.rs"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

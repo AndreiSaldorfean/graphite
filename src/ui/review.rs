@@ -29,6 +29,8 @@ enum Op {
     Notes(Filter),
     /// show a note in the diff, with the code around it
     Jump(u64),
+    /// mark a file reviewed or not
+    Viewed(String, bool),
 }
 
 fn file_name(path: &str) -> &str {
@@ -108,6 +110,7 @@ impl State {
                     self.review.sub = Sub::Notes;
                 }
                 Op::Jump(id) => self.review.jump_to(id),
+                Op::Viewed(path, on) => self.review.set_viewed(&path, on),
                 Op::Merge => self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() }),
             }
         }
@@ -339,7 +342,15 @@ impl State {
         let id = Id::unique("review-files-list");
         let focused = ui.memory(|m| m.has_focus(id));
         ui.add_space(4.0);
-        ui.label(RichText::new(format!("   FILES CHANGED  {}", r.files.len())).small().color(c.fg_dim));
+        let viewed = r.files.iter().filter(|f| r.is_viewed(&f.path)).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("   FILES CHANGED  {}", r.files.len())).small().color(c.fg_dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                let color = if viewed == r.files.len() { c.added } else { c.fg_dim };
+                ui.label(RichText::new(format!("{viewed} / {} viewed", r.files.len())).small().color(color));
+            });
+        });
         ui.add_space(2.0);
         egui::ScrollArea::vertical().id_salt("review-files-scroll").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -354,13 +365,45 @@ impl State {
                     let color = if open { TASK } else { COMMENT };
                     widgets::tinted_badge(p, egui::pos2(resp.rect.right() - 26.0, resp.rect.center().y), &notes.len().to_string(), color, c);
                 }
-                if resp.clicked() {
+                // the "viewed" box, in the row's left margin
+                let done = r.is_viewed(&f.path);
+                let changed = r.changed_since_viewed(&f.path);
+                let boxr = egui::Rect::from_center_size(egui::pos2(resp.rect.left() + 11.0, resp.rect.center().y), Vec2::splat(12.0));
+                let hit = ui.interact(boxr.expand(3.0), Id::unique(("review-viewed", f.path.as_str())), Sense::click());
+                let tip = if done {
+                    "Reviewed. Click to mark it not reviewed"
+                } else if changed {
+                    "Changed since you reviewed it. Click to mark it reviewed again"
+                } else {
+                    "Mark as reviewed (unchecks itself if a later commit changes the file)"
+                };
+                let hit = hit.on_hover_text(tip);
+                let p = ui.painter();
+                if done {
+                    // reviewed files step back, like GitHub's "Viewed"
+                    p.rect_filled(resp.rect, 0.0, c.editor_bg.gamma_multiply(0.45));
+                    p.rect_filled(boxr, 2.0, c.added);
+                    p.line_segment([boxr.left_center() + Vec2::new(2.5, 0.0), boxr.center_bottom() + Vec2::new(-1.0, -3.0)], Stroke::new(1.6, Color32::BLACK));
+                    p.line_segment([boxr.center_bottom() + Vec2::new(-1.0, -3.0), boxr.right_top() + Vec2::new(-2.5, 3.0)], Stroke::new(1.6, Color32::BLACK));
+                } else {
+                    let color = if changed { TASK } else if hit.hovered() || resp.hovered() { c.fg } else { c.fg_dim.gamma_multiply(0.7) };
+                    p.rect_stroke(boxr, 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                }
+                if hit.clicked() {
+                    ops.push(Op::Viewed(f.path.clone(), !done));
+                } else if resp.clicked() {
                     ui.memory_mut(|m| m.request_focus(id));
                     ops.push(Op::File(f.path.clone()));
                 }
             }
         });
-        // ↑ / ↓ move between files while the list has the keyboard
+        // ↑ / ↓ move between files while the list has the keyboard; Space marks one reviewed
+        if focused
+            && ui.input(|i| i.key_pressed(egui::Key::Space))
+            && let Some(p) = r.file.clone()
+        {
+            ops.push(Op::Viewed(p.clone(), !r.is_viewed(&p)));
+        }
         if focused {
             let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
             let at = r.file.as_ref().and_then(|p| r.files.iter().position(|f| &f.path == p));

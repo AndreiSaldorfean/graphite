@@ -25,6 +25,9 @@ All notable changes to graphite are listed here. The format follows
   The "open tasks" and "comments" counts in the header open it too.
   It follows the list / tree view switch: files one after another, or a
   folder tree where folders and files fold.
+- A **viewed** checkbox on each file of the review (or Space in the list),
+  with a "2 / 13 viewed" count. A file that a later commit changes unchecks
+  itself, and its box turns orange until you look at it again.
 - **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
   tools only), Codex (`codex exec --sandbox read-only`) or any command
   (prompt on stdin, answer on stdout). Its button opens a chat beside the
