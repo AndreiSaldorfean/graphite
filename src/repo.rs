@@ -733,6 +733,17 @@ impl Repo {
         Ok((out, total))
     }
 
+    /// The blob of `path` in commit `id`'s tree (None: not there).
+    pub fn blob_at(&self, id: Oid, path: &str) -> Option<Oid> {
+        let tree = self.git.find_commit(id).ok()?.tree().ok()?;
+        entry_in(Some(&tree), path).map(|(b, _)| b)
+    }
+
+    /// A commit's message after its summary line (empty if there's none).
+    pub fn body(&self, id: Oid) -> String {
+        self.git.find_commit(id).ok().and_then(|c| c.body().ok().flatten().map(|b| b.trim().to_string())).unwrap_or_default()
+    }
+
     pub fn merge_base(&self, a: Oid, b: Oid) -> Result<Oid> {
         Ok(self.git.merge_base(a, b)?)
     }

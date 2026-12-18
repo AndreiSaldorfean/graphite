@@ -4,6 +4,39 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Branch Review** pane (activity bar): the checked-out branch against a
+  target branch you pick (local or remote), from their merge base like a
+  pull request. **Commits** lists what the branch adds (hash, title,
+  description, author, date; click one to open it); **Diff** has the changed
+  files and a side-by-side diff. Shows how far ahead / behind the branch is,
+  and that uncommitted changes aren't part of it.
+- Inline **comments** and **tasks** on the review's diff: click the `+` at
+  the left of the gutter (or right-click a line), write it, Ctrl+Enter. Cards
+  show under their line; markers in the gutter fold and unfold them. Tasks
+  can be resolved, and **Merge…** (check out the target, merge the branch
+  into it) waits until none are open. Notes follow their line when the
+  branch gets more commits, and are kept per branch in `.git/graphite/review/`.
+- **Notes** tab in Branch Review lists every comment and task by file
+  (filter: All, Open tasks, All tasks, Comments), with the line it's on.
+  Click one to open its file in the Diff tab at that line, card unfolded.
+  The "open tasks" and "comments" counts in the header open it too.
+  It follows the list / tree view switch: files one after another, or a
+  folder tree where folders and files fold.
+- A **viewed** checkbox on each file of the review (or Space in the list),
+  with a "2 / 13 viewed" count. A file that a later commit changes unchecks
+  itself, and its box turns orange until you look at it again.
+- The review's changed files follow the list / tree switch too (button at
+  the top of the file list): folders fold, and turn green once every file
+  in them is viewed.
+- **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
+  tools only), Codex (`codex exec --sandbox read-only`) or any command
+  (prompt on stdin, answer on stdout). Its button opens a chat beside the
+  diff that reviews the branch with your notes in mind, summarizes it, and
+  can leave its own inline comments and tasks.
+
 ## [0.5.0] - 2026-12-11
 
 ### Added

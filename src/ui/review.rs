@@ -1,0 +1,1049 @@
+//! The Branch Review pane: the checked-out branch against a target branch,
+//! as a pull request would show it, with Commits and Diff tabs, inline
+//! comments and tasks on the diff, and an AI review chat beside it.
+
+use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
+
+use crate::app::{Confirm, Selection, State, Tab};
+use crate::diff::analysis::State as Analysis;
+use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
+use crate::review::assistant::{self, Role};
+use crate::review::{Author, Draft, Filter, NoteKind, Sub};
+use crate::ui::panes::placeholder;
+use crate::ui::theme::Colors;
+use crate::ui::widgets::{self, FileRow, Icon, file_row, paint_icon};
+
+const TASK: Color32 = Color32::from_rgb(0xe5, 0xa5, 0x4b);
+const COMMENT: Color32 = Color32::from_rgb(0x4d, 0xaa, 0xfc);
+const AI: Color32 = Color32::from_rgb(0xc0, 0x8b, 0xfa);
+
+/// Something the pane's widgets asked for, done once they're drawn.
+enum Op {
+    Target(String),
+    OpenCommit(git2::Oid),
+    File(String),
+    StartReview,
+    Send,
+    Merge,
+    /// open the Notes tab with this filter
+    Notes(Filter),
+    /// show a note in the diff, with the code around it
+    Jump(u64),
+    /// mark a file reviewed or not
+    Viewed(String, bool),
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn line_of(segs: &[tree_diff::model::Seg]) -> String {
+    segs.iter().map(|s| s.0.as_str()).collect()
+}
+
+impl State {
+    pub fn review_ui(&mut self, ui: &mut Ui) {
+        if self.review.stale {
+            self.review.stale = false;
+            self.review.refresh(&self.repo);
+        }
+        self.poll_assistant();
+        let c = Colors::of(ui);
+        let mut ops = Vec::new();
+        if std::mem::take(&mut self.review.start_ai) {
+            ops.push(Op::StartReview);
+        }
+
+        self.review_header(ui, &c, &mut ops);
+        if let Some(e) = self.review.error.clone() {
+            placeholder(ui, &e);
+            self.review_ops(ops, ui.ctx());
+            return;
+        }
+        if self.review.chat_open {
+            egui::Panel::right("review-chat")
+                .resizable(true)
+                .default_size(380.0)
+                .size_range(260.0..=900.0)
+                .frame(egui::Frame::NONE.fill(c.sidebar_bg).inner_margin(Margin::same(10)))
+                .show(ui, |ui| self.chat_ui(ui, &c, &mut ops));
+        }
+        match self.review.sub {
+            Sub::Commits => self.review_commits(ui, &c, &mut ops),
+            Sub::Diff => self.review_diff(ui, &c, &mut ops),
+            Sub::Notes => self.review_notes(ui, &c, &mut ops),
+        }
+        self.review_ops(ops, ui.ctx());
+    }
+
+    fn review_ops(&mut self, ops: Vec<Op>, ctx: &egui::Context) {
+        for op in ops {
+            match op {
+                Op::Target(t) => self.review.set_target(&self.repo, t),
+                Op::OpenCommit(id) => {
+                    self.select(Selection::Commit(id));
+                    if self.commit != Some(id) {
+                        self.select_commit_files(id);
+                    }
+                    self.show = Some(Tab::Commit);
+                }
+                Op::File(path) => {
+                    self.review.file = Some(path);
+                    self.review.sub = Sub::Diff;
+                }
+                Op::StartReview => {
+                    self.review.chat_open = true;
+                    if self.review.chat.messages.is_empty() {
+                        self.send_to_assistant(assistant::REVIEW_REQUEST.to_string(), ctx);
+                    }
+                }
+                Op::Send => {
+                    let text = std::mem::take(&mut self.review.chat.input);
+                    self.send_to_assistant(text, ctx);
+                }
+                Op::Notes(f) => {
+                    self.review.filter = f;
+                    self.review.sub = Sub::Notes;
+                }
+                Op::Jump(id) => self.review.jump_to(id),
+                Op::Viewed(path, on) => self.review.set_viewed(&path, on),
+                Op::Merge => self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() }),
+            }
+        }
+    }
+
+    fn send_to_assistant(&mut self, text: String, ctx: &egui::Context) {
+        let r = &mut self.review;
+        let (Some(base), Some(head)) = (r.base, r.head) else { return };
+        let Some(workdir) = self.repo.workdir() else { return };
+        let files: Vec<String> = r.files.iter().map(|f| format!("{} ({})", f.path, f.status)).collect();
+        let notes = r.saved.notes.clone();
+        let cx = assistant::Context { branch: &r.branch, target: &r.target, base: base.to_string(), head: head.to_string(), files, notes: &notes };
+        let ctx = ctx.clone();
+        r.chat.send(&self.settings.assistant, workdir, text, &cx, move || ctx.request_repaint());
+    }
+
+    /// Puts the notes the assistant asked for on the diff.
+    fn poll_assistant(&mut self) {
+        let suggested = self.review.chat.poll();
+        if suggested.is_empty() {
+            return;
+        }
+        let views = self.review.source().and_then(|s| self.analyses.ready(s).cloned());
+        for s in suggested {
+            let Some(f) = self.review.files.iter().find(|f| f.path == s.path || f.path.ends_with(&format!("/{}", s.path))) else { continue };
+            let path = f.path.clone();
+            let side = s.side();
+            let line = s.line.saturating_sub(1);
+            let text = views
+                .as_ref()
+                .and_then(|v| v.find(&path).map(|i| &v.files[i]))
+                .and_then(|f| if side == 0 { f.old_lines.get(line) } else { f.new_lines.get(line) })
+                .map(|segs| line_of(segs))
+                .unwrap_or_default();
+            let note = s.text.trim().to_string();
+            // asking again shouldn't pile up the same notes
+            if self.review.notes_in(&path).any(|n| n.side == side && n.line == line && n.text == note) {
+                continue;
+            }
+            self.review.add_note(&path, side, line, text, s.kind(), Author::Assistant, note);
+        }
+    }
+
+    // ------------------------------------------------------------ header
+
+    fn review_header(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let open_tasks = self.review.open_tasks();
+        let ai_ready = self.settings.assistant.ready();
+        let busy = self.review.chat.busy();
+        let branch = self.review.branch.clone();
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // branch → target
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                paint_icon(ui.painter(), ir, Icon::Branch, c.fg_dim);
+                chip(ui, &branch, c.accent, c);
+                ui.label(RichText::new("→").color(c.fg_dim)).on_hover_text("would be merged into");
+                self.target_picker(ui, ops);
+                ui.add_space(12.0);
+                let r = &mut self.review;
+                let notes = r.saved.notes.len();
+                for (sub, label) in [(Sub::Commits, format!("Commits  {}", r.total_commits)), (Sub::Diff, format!("Diff  {}", r.files.len())), (Sub::Notes, format!("Notes  {notes}"))] {
+                    if tab_button(ui, &label, r.sub == sub, c).clicked() {
+                        r.sub = sub;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // AI Review: shown once an assistant is set up
+                    if ai_ready {
+                        let label = if busy { "AI Review…" } else { "AI Review" };
+                        let btn = egui::Button::new(RichText::new(format!("✦ {label}")).color(Color32::WHITE)).fill(c.focus);
+                        let resp = ui.add(btn).on_hover_text(format!("Chat with {} about these changes. It reads the diff and your notes, and can leave its own.", self.settings.assistant.kind.label()));
+                        if resp.clicked() {
+                            if self.review.chat_open && !self.review.chat.messages.is_empty() {
+                                self.review.chat_open = false;
+                            } else {
+                                ops.push(Op::StartReview);
+                            }
+                        }
+                    } else {
+                        let resp = ui.add(egui::Button::new(RichText::new("✦ AI Review").color(c.fg_dim)).frame(false)).on_hover_text("Connect Claude Code, Codex or another assistant in Settings → AI Review");
+                        if resp.clicked() {
+                            self.show = Some(Tab::Settings);
+                        }
+                    }
+                    let local_target = self.repo.resolve(&format!("refs/heads/{}", self.review.target)).is_ok();
+                    let can_merge = open_tasks == 0 && self.review.total_commits > 0 && local_target;
+                    let why = if !local_target {
+                        "Pick a local branch to merge into"
+                    } else if open_tasks > 0 {
+                        "Resolve the open tasks first"
+                    } else if self.review.total_commits == 0 {
+                        "Nothing to merge"
+                    } else {
+                        "Check out the target branch and merge this one into it"
+                    };
+                    if ui.add_enabled(can_merge, egui::Button::new("Merge…")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
+                        ops.push(Op::Merge);
+                    }
+                    if open_tasks > 0 {
+                        let text = format!("{open_tasks} open task{}", if open_tasks == 1 { "" } else { "s" });
+                        if chip(ui, &text, TASK, c).interact(Sense::click()).on_hover_text("List the open tasks").clicked() {
+                            ops.push(Op::Notes(Filter::OpenTasks));
+                        }
+                    }
+                    let comments = self.review.saved.notes.iter().filter(|n| n.kind == NoteKind::Comment).count();
+                    if comments > 0 {
+                        let text = format!("{comments} comment{}", if comments == 1 { "" } else { "s" });
+                        if chip(ui, &text, COMMENT, c).interact(Sense::click()).on_hover_text("List the comments").clicked() {
+                            ops.push(Op::Notes(Filter::Comments));
+                        }
+                    }
+                });
+            });
+            // where the branch stands
+            let r = &self.review;
+            let mut info = Vec::new();
+            if let Some(b) = r.base {
+                info.push(format!("{} commit{} ahead", r.total_commits, if r.total_commits == 1 { "" } else { "s" }));
+                if r.behind > 0 {
+                    info.push(format!("{} behind {}", r.behind, r.target));
+                }
+                info.push(format!("from merge base {}", &b.to_string()[..8]));
+            }
+            let uncommitted = self.status.staged.len() + self.status.unstaged.len();
+            if uncommitted > 0 {
+                info.push(format!("{uncommitted} uncommitted file{} not included", if uncommitted == 1 { "" } else { "s" }));
+            }
+            if !info.is_empty() {
+                ui.label(RichText::new(info.join("  ·  ")).small().color(c.fg_dim));
+            }
+        });
+        let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, c.border);
+    }
+
+    fn target_picker(&mut self, ui: &mut Ui, ops: &mut Vec<Op>) {
+        let current = self.review.target.clone();
+        let inner = egui::ComboBox::from_id_salt("review-target").width(180.0).height(380.0).selected_text(if current.is_empty() { "pick a branch".into() } else { current.clone() }).show_ui(ui, |ui| {
+            let q = &mut self.review.target_query;
+            let edit = ui.add(egui::TextEdit::singleline(q).hint_text("Search branches").desired_width(f32::INFINITY));
+            if !edit.has_focus() && q.is_empty() {
+                edit.request_focus();
+            }
+            let q = q.to_lowercase();
+            for b in crate::review::Review::targets(&self.repo, &self.review.branch) {
+                if !q.is_empty() && !b.to_lowercase().contains(&q) {
+                    continue;
+                }
+                if ui.selectable_label(b == current, &b).clicked() {
+                    ops.push(Op::Target(b));
+                    ui.close();
+                }
+            }
+        });
+        inner.response.on_hover_text("The branch this one would be merged into");
+        if inner.inner.is_none() {
+            self.review.target_query.clear();
+        }
+    }
+
+    // ------------------------------------------------------------ commits
+
+    fn review_commits(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let r = &self.review;
+        if r.commits.is_empty() {
+            placeholder(ui, &format!("{} has no commits that {} doesn't have.", r.branch, r.target));
+            return;
+        }
+        let now = crate::review::now_secs();
+        egui::ScrollArea::vertical().id_salt("review-commits").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // column header
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+            let cols = columns(hr);
+            let p = ui.painter_at(hr);
+            for (x, label) in [(cols[1], "Commit"), (cols[2], "Title"), (cols[3], "Description"), (cols[4], "Author"), (cols[5], "Date")] {
+                p.text(egui::pos2(x, hr.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(11.5), c.fg_dim);
+            }
+            p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, c.border));
+            for (commit, body) in &r.commits {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+                let p = ui.painter_at(rect);
+                if resp.hovered() {
+                    p.rect_filled(rect, 0.0, c.list_hover);
+                }
+                let cols = columns(rect);
+                let y = rect.center().y;
+                p.circle_stroke(egui::pos2(cols[0] + 8.0, y), 5.0, Stroke::new(1.5, c.accent));
+                p.text(egui::pos2(cols[1], y), egui::Align2::LEFT_CENTER, &commit.id.to_string()[..7], FontId::monospace(12.0), c.fg_dim);
+                let clip = |a: f32, b: f32| p.with_clip_rect(egui::Rect::from_min_max(egui::pos2(a, rect.top()), egui::pos2(b - 12.0, rect.bottom())));
+                clip(cols[2], cols[3]).text(egui::pos2(cols[2], y), egui::Align2::LEFT_CENTER, &commit.summary, FontId::proportional(13.0), c.fg);
+                let desc = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                clip(cols[3], cols[4]).text(egui::pos2(cols[3], y), egui::Align2::LEFT_CENTER, desc, FontId::proportional(12.5), c.fg_dim);
+                clip(cols[4], cols[5]).text(egui::pos2(cols[4], y), egui::Align2::LEFT_CENTER, &commit.author, FontId::proportional(12.5), c.fg_dim);
+                p.text(egui::pos2(cols[5], y), egui::Align2::LEFT_CENTER, widgets::format_time(commit.time, now), FontId::proportional(12.5), c.fg_dim);
+                p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, c.border.gamma_multiply(0.5)));
+                let resp = if body.is_empty() { resp } else { resp.on_hover_text(format!("{}\n\n{body}", commit.summary)) };
+                if resp.clicked() {
+                    ops.push(Op::OpenCommit(commit.id));
+                }
+            }
+            if r.total_commits > r.commits.len() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("  …and {} more", r.total_commits - r.commits.len())).color(c.fg_dim));
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ diff
+
+    fn review_diff(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        if self.review.files.is_empty() {
+            placeholder(ui, "No changes between the branch and its merge base.");
+            return;
+        }
+        egui::Panel::left("review-files")
+            .resizable(true)
+            .default_size(240.0)
+            .size_range(140.0..=600.0)
+            .frame(egui::Frame::NONE.fill(c.sidebar_bg))
+            .show(ui, |ui| self.review_files(ui, c, ops));
+        self.review_view(ui, c);
+    }
+
+    fn review_files(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let id = Id::unique("review-files-list");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let tree = self.settings.file_view == crate::settings::FileView::Tree;
+        let mut toggle_view = false;
+        let mut toggles = Vec::new();
+        let mut order: Vec<String> = Vec::new();
+        {
+            let r = &self.review;
+            let viewed = r.files.iter().filter(|f| r.is_viewed(&f.path)).count();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("   FILES CHANGED  {}", r.files.len())).small().color(c.fg_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    let (icon, tip) = if tree { (Icon::List, "View as List") } else { (Icon::Tree, "View as Tree") };
+                    if widgets::icon_button(ui, icon, tip).clicked() {
+                        toggle_view = true;
+                    }
+                    let color = if viewed == r.files.len() { c.added } else { c.fg_dim };
+                    ui.label(RichText::new(format!("{viewed} / {} viewed", r.files.len())).small().color(color));
+                });
+            });
+            egui::ScrollArea::vertical().id_salt("review-files-scroll").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if tree {
+                    let mut files: Vec<&crate::repo::ChangedFile> = r.files.iter().collect();
+                    files.sort_by(|a, b| a.path.cmp(&b.path));
+                    self.files_tree(ui, c, &files, "", 0, focused, id, ops, &mut toggles, &mut order);
+                } else {
+                    for f in &r.files {
+                        self.review_file_row(ui, c, f, 0, parent(&f.path), focused, id, ops);
+                        order.push(f.path.clone());
+                    }
+                }
+            });
+        }
+        if toggle_view {
+            use crate::settings::FileView;
+            self.settings.file_view = if tree { FileView::List } else { FileView::Tree };
+        }
+        for k in toggles {
+            if !self.collapsed.remove(&k) {
+                self.collapsed.insert(k);
+            }
+        }
+        // ↑ / ↓ move between the files shown while the list has the keyboard; Space marks one reviewed
+        let r = &self.review;
+        if focused
+            && ui.input(|i| i.key_pressed(egui::Key::Space))
+            && let Some(p) = r.file.clone()
+        {
+            ops.push(Op::Viewed(p.clone(), !r.is_viewed(&p)));
+        }
+        if focused {
+            let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
+            let at = r.file.as_ref().and_then(|p| order.iter().position(|f| f == p));
+            let next = match (at, up, down) {
+                (Some(i), true, _) if i > 0 => Some(i - 1),
+                (Some(i), _, true) if i + 1 < order.len() => Some(i + 1),
+                (None, _, true) if !order.is_empty() => Some(0),
+                _ => None,
+            };
+            if let Some(i) = next {
+                ops.push(Op::File(order[i].clone()));
+            }
+        }
+    }
+
+    /// The files under folder `dir` (sorted by path): sub-folders first, then files.
+    #[allow(clippy::too_many_arguments)]
+    fn files_tree(&self, ui: &mut Ui, c: &Colors, files: &[&crate::repo::ChangedFile], dir: &str, depth: usize, focused: bool, list: Id, ops: &mut Vec<Op>, toggles: &mut Vec<String>, order: &mut Vec<String>) {
+        let rest = |p: &str| -> String { if dir.is_empty() { p.to_string() } else { p[dir.len() + 1..].to_string() } };
+        let mut subdirs: Vec<String> = files.iter().filter_map(|f| rest(&f.path).split_once('/').map(|(d, _)| d.to_string())).collect();
+        subdirs.dedup();
+        for sub in subdirs {
+            let full = if dir.is_empty() { sub.clone() } else { format!("{dir}/{sub}") };
+            let inside: Vec<&crate::repo::ChangedFile> = files.iter().copied().filter(|f| f.path.starts_with(&format!("{full}/"))).collect();
+            let key = format!("review-files:{full}");
+            let open = !self.collapsed.contains(&key);
+            // all reviewed: the folder says so
+            let done = inside.iter().all(|f| self.review.is_viewed(&f.path));
+            let resp_clicked = widgets::dir_row(ui, &sub, depth, open, if done { Some(c.added) } else { None });
+            if resp_clicked {
+                toggles.push(key);
+            }
+            if open {
+                self.files_tree(ui, c, &inside, &full, depth + 1, focused, list, ops, toggles, order);
+            }
+        }
+        for f in files.iter().filter(|f| !rest(&f.path).contains('/')) {
+            self.review_file_row(ui, c, f, depth, "", focused, list, ops);
+            order.push(f.path.clone());
+        }
+    }
+
+    /// A file of the review: viewed box, name, note count.
+    #[allow(clippy::too_many_arguments)]
+    fn review_file_row(&self, ui: &mut Ui, c: &Colors, f: &crate::repo::ChangedFile, depth: usize, detail: &str, focused: bool, list: Id, ops: &mut Vec<Op>) {
+        let r = &self.review;
+        let selected = r.file.as_deref() == Some(f.path.as_str());
+        let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail, status: f.status, depth, selected, focused, actions: &[], stripe: None, moved: false });
+        // how many notes, and if a task is open
+        let notes: Vec<_> = r.notes_in(&f.path).collect();
+        if !notes.is_empty() {
+            let open = notes.iter().any(|n| n.kind == NoteKind::Task && !n.resolved);
+            let color = if open { TASK } else { COMMENT };
+            widgets::tinted_badge(ui.painter(), egui::pos2(resp.rect.right() - 26.0, resp.rect.center().y), &notes.len().to_string(), color, c);
+        }
+        // the "viewed" box, just left of the file icon
+        let done = r.is_viewed(&f.path);
+        let changed = r.changed_since_viewed(&f.path);
+        let x = resp.rect.left() + 11.0 + depth as f32 * 12.0;
+        let boxr = egui::Rect::from_center_size(egui::pos2(x, resp.rect.center().y), Vec2::splat(12.0));
+        let hit = ui.interact(boxr.expand(3.0), Id::unique(("review-viewed", f.path.as_str())), Sense::click());
+        let tip = if done {
+            "Reviewed. Click to mark it not reviewed"
+        } else if changed {
+            "Changed since you reviewed it. Click to mark it reviewed again"
+        } else {
+            "Mark as reviewed (unchecks itself if a later commit changes the file)"
+        };
+        let hit = hit.on_hover_text(tip);
+        let p = ui.painter();
+        if done {
+            // reviewed files step back, like GitHub's "Viewed"
+            p.rect_filled(resp.rect, 0.0, c.editor_bg.gamma_multiply(0.45));
+            p.rect_filled(boxr, 2.0, c.added);
+            p.line_segment([boxr.left_center() + Vec2::new(2.5, 0.0), boxr.center_bottom() + Vec2::new(-1.0, -3.0)], Stroke::new(1.6, Color32::BLACK));
+            p.line_segment([boxr.center_bottom() + Vec2::new(-1.0, -3.0), boxr.right_top() + Vec2::new(-2.5, 3.0)], Stroke::new(1.6, Color32::BLACK));
+        } else {
+            let color = if changed { TASK } else if hit.hovered() || resp.hovered() { c.fg } else { c.fg_dim.gamma_multiply(0.7) };
+            p.rect_stroke(boxr, 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+        }
+        if hit.clicked() {
+            ops.push(Op::Viewed(f.path.clone(), !done));
+        } else if resp.clicked() {
+            ui.memory_mut(|m| m.request_focus(list));
+            ops.push(Op::File(f.path.clone()));
+        }
+    }
+
+    fn review_view(&mut self, ui: &mut Ui, c: &Colors) {
+        let (Some(source), Some(path)) = (self.review.source(), self.review.file.clone()) else {
+            placeholder(ui, "Pick a file");
+            return;
+        };
+        if self.review.view.as_ref().is_some_and(|(p, _)| *p != path) {
+            self.review.view = None;
+        }
+        if self.review.view.is_none() {
+            let ctx = ui.ctx().clone();
+            let views = match self.analyses.get(source, move || ctx.request_repaint()) {
+                Analysis::Running => {
+                    ui.centered_and_justified(|ui| ui.spinner());
+                    return;
+                }
+                Analysis::Failed(e) => {
+                    let e = format!("tree-diff failed: {e}");
+                    placeholder(ui, &e);
+                    return;
+                }
+                Analysis::Ready(v) => v.clone(),
+            };
+            let Some(idx) = views.find(&path) else {
+                placeholder(ui, &format!("No tree-diff view for {path} (or a binary file)"));
+                return;
+            };
+            let mut view = DiffView::new(views, idx, DiffKind::Commit, None);
+            view.commentable = true;
+            let lines = [view.lines(0).to_vec(), view.lines(1).to_vec()];
+            self.review.reanchor(&path, [&lines[0], &lines[1]]);
+            self.review.view = Some((path.clone(), view));
+        }
+
+        // gutter marks for the notes of this file
+        let marks: Vec<NoteMark> = {
+            let mut m: Vec<NoteMark> = Vec::new();
+            for n in self.review.notes_in(&path) {
+                let open = n.kind == NoteKind::Task && !n.resolved;
+                match m.iter_mut().find(|x| x.side == n.side && x.line == n.line) {
+                    Some(x) => {
+                        x.open_task |= open;
+                        x.resolved &= n.resolved;
+                    }
+                    None => m.push(NoteMark { side: n.side, line: n.line, open_task: open, resolved: n.resolved }),
+                }
+            }
+            m
+        };
+        let Some((_, view)) = self.review.view.as_mut() else { return };
+        if let Some(id) = self.review.pending_jump.take()
+            && let Some(n) = self.review.saved.notes.iter().find(|n| n.id == id && n.path == path)
+        {
+            view.goto_line(n.side, n.line);
+        }
+        view.notes = marks;
+        view.font_size = self.settings.editor_font_size;
+        view.set_vim(self.settings.vim);
+        view.show_blame = false;
+        view.ui(ui);
+        for req in view.take_requests() {
+            match req {
+                Request::AddNote { side, line, task } => {
+                    self.review.draft = Some(Draft { path: path.clone(), side, line, kind: if task { NoteKind::Task } else { NoteKind::Comment }, text: String::new(), editing: None, fresh: true });
+                }
+                Request::ToggleNotes { side, line } => {
+                    let ids: Vec<u64> = self.review.notes_in(&path).filter(|n| n.side == side && n.line == line).map(|n| n.id).collect();
+                    let all_folded = ids.iter().all(|i| self.review.folded.contains(i));
+                    for i in ids {
+                        if all_folded {
+                            self.review.folded.remove(&i);
+                        } else {
+                            self.review.folded.insert(i);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.note_cards(ui, c, &path);
+    }
+
+    /// The notes of the shown lines, as cards under their line.
+    fn note_cards(&mut self, ui: &mut Ui, c: &Colors, path: &str) {
+        let Some((_, view)) = self.review.view.as_ref() else { return };
+        let Some(g) = view.geometry() else { return };
+        let mut spots: Vec<(usize, usize)> = self.review.notes_in(path).filter(|n| !self.review.folded.contains(&n.id)).map(|n| (n.side, n.line)).collect();
+        if let Some(d) = self.review.draft.as_ref().filter(|d| d.path == path) {
+            spots.push((d.side, d.line));
+        }
+        spots.sort();
+        spots.dedup();
+        enum Act {
+            Resolve(u64, bool),
+            Edit(u64),
+            Delete(u64),
+            Fold(u64),
+            Save,
+            Cancel,
+        }
+        let mut acts = Vec::new();
+        let clip = ui.clip_rect().intersect(g.body);
+        // cards of nearby lines stack instead of covering each other
+        let mut next_y = [f32::NEG_INFINITY; 2];
+        for (side, line) in spots {
+            let Some(row) = view.line_rect(side, line) else { continue };
+            let x = row.left() + g.gutter;
+            let width = (g.pane_w - g.gutter - 14.0).clamp(220.0, 520.0);
+            let pos = egui::pos2(x, (row.bottom() + 2.0).max(next_y[side.min(1)]));
+            if pos.y > clip.bottom() - 30.0 {
+                continue;
+            }
+            let notes: Vec<_> = self.review.notes_in(path).filter(|n| n.side == side && n.line == line && !self.review.folded.contains(&n.id)).cloned().collect();
+            let draft_here = self.review.draft.as_ref().is_some_and(|d| d.path == path && d.side == side && d.line == line);
+            let shown = egui::Area::new(Id::unique(("review-note", path.to_string(), side, line)))
+                .fixed_pos(pos)
+                .order(egui::Order::Middle)
+                .constrain_to(clip)
+                .show(ui.ctx(), |ui| {
+                    ui.set_clip_rect(clip);
+                    egui::Frame::NONE
+                        .fill(c.editor_bg)
+                        .stroke(Stroke::new(1.0, c.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(90) })
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            for (i, n) in notes.iter().enumerate() {
+                                if i > 0 {
+                                    ui.separator();
+                                }
+                                if self.review.draft.as_ref().is_some_and(|d| d.editing == Some(n.id)) {
+                                    continue;
+                                }
+                                ui.horizontal(|ui| {
+                                    let (who, color) = match n.author {
+                                        Author::You => ("You", COMMENT),
+                                        Author::Assistant => (self.settings.assistant.kind.label(), AI),
+                                    };
+                                    avatar(ui, if n.author == Author::You { "Y" } else { "A" }, color);
+                                    ui.label(RichText::new(who).strong().color(c.fg));
+                                    let (kind, kc) = if n.kind == NoteKind::Task { ("TASK", TASK) } else { ("COMMENT", COMMENT) };
+                                    chip(ui, kind, kc, c);
+                                    if n.resolved {
+                                        chip(ui, "RESOLVED", c.added, c);
+                                    }
+                                });
+                                let text = RichText::new(&n.text).color(if n.resolved { c.fg_dim } else { c.fg });
+                                let text = if n.resolved && n.kind == NoteKind::Task { text.strikethrough() } else { text };
+                                ui.add(egui::Label::new(text).wrap());
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if n.kind == NoteKind::Task {
+                                        let mut done = n.resolved;
+                                        if ui.checkbox(&mut done, "Resolved").changed() {
+                                            acts.push(Act::Resolve(n.id, done));
+                                        }
+                                    }
+                                    if ui.small_button("Edit").clicked() {
+                                        acts.push(Act::Edit(n.id));
+                                    }
+                                    if ui.small_button("Delete").clicked() {
+                                        acts.push(Act::Delete(n.id));
+                                    }
+                                    if ui.small_button("Hide").on_hover_text("Fold it into the marker in the gutter (click the marker to show it again)").clicked() {
+                                        acts.push(Act::Fold(n.id));
+                                    }
+                                });
+                            }
+                            if draft_here && let Some(d) = self.review.draft.as_mut() {
+                                if !notes.is_empty() {
+                                    ui.separator();
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut d.kind, NoteKind::Comment, "Comment");
+                                    ui.radio_value(&mut d.kind, NoteKind::Task, "Task").on_hover_text("Something to do before merging; it holds back Merge until resolved");
+                                });
+                                let hint = if d.kind == NoteKind::Task { "What needs doing here?" } else { "Leave a comment" };
+                                let edit = ui.add(egui::TextEdit::multiline(&mut d.text).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
+                                if std::mem::take(&mut d.fresh) {
+                                    edit.request_focus();
+                                }
+                                let (save, cancel) = ui.input(|i| (i.key_pressed(egui::Key::Enter) && i.modifiers.command, i.key_pressed(egui::Key::Escape)));
+                                ui.horizontal(|ui| {
+                                    let label = if d.editing.is_some() { "Save" } else if d.kind == NoteKind::Task { "Add Task" } else { "Add Comment" };
+                                    if ui.add_enabled(!d.text.trim().is_empty(), egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(c.focus)).clicked() || (save && !d.text.trim().is_empty()) {
+                                        acts.push(Act::Save);
+                                    }
+                                    if ui.button("Cancel").clicked() || cancel {
+                                        acts.push(Act::Cancel);
+                                    }
+                                    ui.label(RichText::new("Ctrl+Enter / Esc").small().color(c.fg_dim));
+                                });
+                            }
+                        });
+                });
+            next_y[side.min(1)] = shown.response.rect.bottom() + 4.0;
+        }
+        let mut save = false;
+        for a in acts {
+            match a {
+                Act::Resolve(id, done) => {
+                    if let Some(n) = self.review.note_mut(id) {
+                        n.resolved = done;
+                    }
+                    self.review.save();
+                }
+                Act::Edit(id) => {
+                    if let Some(n) = self.review.saved.notes.iter().find(|n| n.id == id) {
+                        self.review.draft = Some(Draft { path: n.path.clone(), side: n.side, line: n.line, kind: n.kind, text: n.text.clone(), editing: Some(id), fresh: true });
+                    }
+                }
+                Act::Delete(id) => self.review.remove_note(id),
+                Act::Fold(id) => {
+                    self.review.folded.insert(id);
+                }
+                Act::Save => save = true,
+                Act::Cancel => self.review.draft = None,
+            }
+        }
+        if save && let Some(d) = self.review.draft.take() {
+            let text = d.text.trim().to_string();
+            match d.editing {
+                Some(id) => {
+                    if let Some(n) = self.review.note_mut(id) {
+                        n.text = text;
+                        n.kind = d.kind;
+                    }
+                    self.review.save();
+                }
+                None => {
+                    let lt = self.review.view.as_ref().and_then(|(_, v)| v.line_text(d.side, d.line)).unwrap_or("").to_string();
+                    self.review.add_note(&d.path, d.side, d.line, lt, d.kind, Author::You, text);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ notes
+
+    /// Every comment and task, by file (a flat list of files, or a folder
+    /// tree); click one to see it in the diff.
+    fn review_notes(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let mut toggle_view = false;
+        let tree = self.settings.file_view == crate::settings::FileView::Tree;
+        {
+            let r = &self.review;
+            egui::Frame::NONE.inner_margin(Margin { left: 12, right: 8, top: 8, bottom: 4 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for f in [Filter::All, Filter::OpenTasks, Filter::Tasks, Filter::Comments] {
+                        let n = r.saved.notes.iter().filter(|n| f.keeps(n)).count();
+                        if ui.selectable_label(r.filter == f, format!("{}  {n}", f.label())).clicked() {
+                            ops.push(Op::Notes(f));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (icon, tip) = if tree { (Icon::List, "View as List") } else { (Icon::Tree, "View as Tree") };
+                        if widgets::icon_button(ui, icon, tip).clicked() {
+                            toggle_view = true;
+                        }
+                    });
+                });
+            });
+        }
+        if toggle_view {
+            use crate::settings::FileView;
+            self.settings.file_view = if tree { FileView::List } else { FileView::Tree };
+        }
+        let r = &self.review;
+        let mut notes: Vec<&crate::review::Note> = r.saved.notes.iter().filter(|n| r.filter.keeps(n)).collect();
+        if notes.is_empty() {
+            let what = match r.filter {
+                Filter::OpenTasks => "No open tasks.",
+                Filter::Tasks => "No tasks yet.",
+                Filter::Comments => "No comments yet.",
+                Filter::All => "No comments or tasks yet. In the Diff tab, click the + at the left of a line (or right-click it) to add one.",
+            };
+            placeholder(ui, what);
+            return;
+        }
+        // list: in the order of the file list; tree: by folder
+        let order = |p: &str| r.files.iter().position(|f| f.path == p).unwrap_or(usize::MAX);
+        if tree {
+            notes.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)).then(a.side.cmp(&b.side)).then(a.id.cmp(&b.id)));
+        } else {
+            notes.sort_by_key(|n| (order(&n.path), n.path.clone(), n.line, n.side, n.id));
+        }
+        let mut toggles = Vec::new();
+        egui::ScrollArea::vertical().id_salt("review-notes").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if tree {
+                self.notes_tree(ui, c, &notes, "", 0, ops, &mut toggles);
+            } else {
+                let mut i = 0;
+                while i < notes.len() {
+                    let path = notes[i].path.as_str();
+                    let j = notes[i..].iter().position(|n| n.path != path).map_or(notes.len(), |k| i + k);
+                    self.notes_file(ui, c, &notes[i..j], 0, false, ops, &mut toggles);
+                    i = j;
+                }
+            }
+        });
+        for k in toggles {
+            if !self.collapsed.remove(&k) {
+                self.collapsed.insert(k);
+            }
+        }
+    }
+
+    /// The notes under folder `dir` (sorted by path): its sub-folders, then its files.
+    #[allow(clippy::too_many_arguments)]
+    fn notes_tree(&self, ui: &mut Ui, c: &Colors, notes: &[&crate::review::Note], dir: &str, depth: usize, ops: &mut Vec<Op>, toggles: &mut Vec<String>) {
+        let rest = |p: &'_ str| -> String { if dir.is_empty() { p.to_string() } else { p[dir.len() + 1..].to_string() } };
+        let mut subdirs: Vec<String> = notes.iter().filter_map(|n| rest(&n.path).split_once('/').map(|(d, _)| d.to_string())).collect();
+        subdirs.dedup();
+        for sub in subdirs {
+            let full = if dir.is_empty() { sub.clone() } else { format!("{dir}/{sub}") };
+            let inside: Vec<&crate::review::Note> = notes.iter().copied().filter(|n| n.path.starts_with(&format!("{full}/"))).collect();
+            let key = format!("review-notes:{full}");
+            let open = !self.collapsed.contains(&key);
+            let label = format!("{sub}  ({})", inside.len());
+            if widgets::dir_row(ui, &label, depth, open, None) {
+                toggles.push(key);
+            }
+            if open {
+                self.notes_tree(ui, c, &inside, &full, depth + 1, ops, toggles);
+            }
+        }
+        let files: Vec<&crate::review::Note> = notes.iter().copied().filter(|n| !rest(&n.path).contains('/')).collect();
+        let mut i = 0;
+        while i < files.len() {
+            let path = files[i].path.as_str();
+            let j = files[i..].iter().position(|n| n.path != path).map_or(files.len(), |k| i + k);
+            self.notes_file(ui, c, &files[i..j], depth, true, ops, toggles);
+            i = j;
+        }
+    }
+
+    /// One file's header and its notes (`tree`: indented, folds).
+    #[allow(clippy::too_many_arguments)]
+    fn notes_file(&self, ui: &mut Ui, c: &Colors, notes: &[&crate::review::Note], depth: usize, tree: bool, ops: &mut Vec<Op>, toggles: &mut Vec<String>) {
+        let Some(first) = notes.first() else { return };
+        let path = first.path.as_str();
+        let key = format!("review-notes-file:{path}");
+        let open = !tree || !self.collapsed.contains(&key);
+        let indent = depth as f32 * 12.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if tree { widgets::ROW_H } else { 28.0 }), Sense::click());
+        let p = ui.painter_at(rect);
+        if tree && resp.hovered() {
+            p.rect_filled(rect, 0.0, c.list_hover);
+        }
+        let mut x = rect.left() + 4.0 + indent;
+        if tree {
+            paint_icon(&p, egui::Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.fg);
+            x += 18.0;
+        } else {
+            x += 8.0;
+        }
+        let icon = crate::ui::file_icons::for_path(path, c.dark);
+        p.text(egui::pos2(x + 8.0, rect.center().y), egui::Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(18.0), icon.color.unwrap_or(c.fg));
+        let g = p.text(egui::pos2(x + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, file_name(path), FontId::proportional(13.0), c.fg);
+        let mut detail = if tree { String::new() } else { parent(path).to_string() };
+        if !self.review.files.iter().any(|f| f.path == path) {
+            detail.push_str(if detail.is_empty() { "(no longer changed)" } else { "  (no longer changed)" });
+        }
+        let open_tasks = notes.iter().filter(|n| n.kind == NoteKind::Task && !n.resolved).count();
+        if !detail.is_empty() {
+            p.text(egui::pos2(g.right() + 6.0, rect.center().y), egui::Align2::LEFT_CENTER, detail, FontId::proportional(11.5), c.fg_dim);
+        }
+        let color = if open_tasks > 0 { TASK } else { COMMENT };
+        widgets::tinted_badge(&p, egui::pos2(rect.right() - 10.0, rect.center().y), &notes.len().to_string(), color, c);
+        if tree && resp.clicked() {
+            toggles.push(key);
+        }
+        if !open {
+            return;
+        }
+        let now = crate::review::now_secs();
+        let left = (28 + indent as i32 + if tree { 18 } else { 0 }).min(120) as i8;
+        for n in notes {
+            let row = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| {
+                egui::Frame::NONE.inner_margin(Margin { left, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        let (who, color) = match n.author {
+                            Author::You => ("You", COMMENT),
+                            Author::Assistant => (self.settings.assistant.kind.label(), AI),
+                        };
+                        avatar(ui, if n.author == Author::You { "Y" } else { "A" }, color);
+                        ui.label(RichText::new(who).strong().color(c.fg));
+                        let (kind, kc) = if n.kind == NoteKind::Task { ("TASK", TASK) } else { ("COMMENT", COMMENT) };
+                        chip(ui, kind, kc, c);
+                        if n.resolved {
+                            chip(ui, "RESOLVED", c.added, c);
+                        }
+                        let side = if n.side == 0 { "before" } else { "after" };
+                        ui.label(RichText::new(format!("line {} ({side})", n.line + 1)).small().color(c.fg_dim));
+                        if n.created > 0 {
+                            ui.label(RichText::new(widgets::format_time(n.created, now)).small().color(c.fg_dim));
+                        }
+                    });
+                    let text = RichText::new(&n.text).color(if n.resolved { c.fg_dim } else { c.fg });
+                    let text = if n.resolved && n.kind == NoteKind::Task { text.strikethrough() } else { text };
+                    ui.add(egui::Label::new(text).wrap());
+                    if !n.line_text.trim().is_empty() {
+                        ui.add(egui::Label::new(RichText::new(n.line_text.trim()).family(egui::FontFamily::Monospace).size(11.5).color(c.fg_dim)).truncate());
+                    }
+                });
+            });
+            let rect = row.response.rect;
+            let resp = ui.interact(rect, Id::unique(("review-note-row", n.id)), Sense::click()).on_hover_text("Show it in the diff");
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, 0.0, c.list_hover.gamma_multiply(0.5));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bar = if n.kind == NoteKind::Task && !n.resolved { TASK } else if n.resolved { c.fg_dim } else { COMMENT };
+            let bx = rect.left() + left as f32 - 14.0;
+            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(bx, rect.top() + 6.0), Vec2::new(3.0, rect.height() - 12.0)), 1.0, bar);
+            if resp.clicked() {
+                ops.push(Op::Jump(n.id));
+            }
+        }
+        ui.add_space(4.0);
+    }
+
+    // ------------------------------------------------------------ chat
+
+    fn chat_ui(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let kind = self.settings.assistant.kind.label();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("✦ AI Review · {kind}")).strong().color(c.fg));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").on_hover_text("Close the chat").clicked() {
+                    self.review.chat_open = false;
+                }
+                if ui.add_enabled(!self.review.chat.busy(), egui::Button::new("New").small()).on_hover_text("Start the conversation over").clicked() {
+                    self.review.chat.clear();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        // the input at the bottom, the conversation above it
+        egui::Panel::bottom("review-chat-input").frame(egui::Frame::NONE).show(ui, |ui| {
+            ui.add_space(6.0);
+            let busy = self.review.chat.busy();
+            let edit = ui.add(egui::TextEdit::multiline(&mut self.review.chat.input).hint_text(format!("Ask {kind} about the changes…")).desired_rows(3).desired_width(f32::INFINITY));
+            let enter = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
+            ui.horizontal(|ui| {
+                let can = !busy && !self.review.chat.input.trim().is_empty();
+                if ui.add_enabled(can, egui::Button::new(RichText::new("Send").color(Color32::WHITE)).fill(c.focus)).clicked() || (enter && can) {
+                    ops.push(Op::Send);
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Summarize")).on_hover_text("Ask for a short summary of the branch").clicked() {
+                    self.review.chat.input = "Summarize what this branch changes, in a few bullet points.".into();
+                    ops.push(Op::Send);
+                }
+                ui.label(RichText::new("Ctrl+Enter").small().color(c.fg_dim));
+            });
+        });
+        egui::ScrollArea::vertical().id_salt("review-chat-scroll").auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            if self.review.chat.messages.is_empty() {
+                ui.label(RichText::new(format!("{kind} reads the branch's diff with git, and your comments and tasks. Ask it to review, or press AI Review to start.")).color(c.fg_dim));
+            }
+            for m in &self.review.chat.messages {
+                let (who, color) = match m.role {
+                    Role::You => ("You", COMMENT),
+                    Role::Assistant => (kind, AI),
+                    Role::Error => ("Error", c.deleted),
+                };
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    avatar(ui, if m.role == Role::You { "Y" } else { "A" }, color);
+                    ui.label(RichText::new(who).strong().color(color));
+                });
+                markdown(ui, &m.text, c);
+            }
+            if self.review.chat.busy() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("{kind} is reviewing…")).color(c.fg_dim));
+                });
+            }
+        });
+    }
+}
+
+/// x of each column of the Commits table: dot, hash, title, description, author, date.
+fn columns(r: egui::Rect) -> [f32; 6] {
+    let w = r.width();
+    let x = r.left() + 10.0;
+    [x, x + 24.0, x + 100.0, x + 100.0 + (w * 0.34).max(160.0), r.right() - 290.0, r.right() - 130.0]
+}
+
+/// A small rounded label.
+fn chip(ui: &mut Ui, text: &str, color: Color32, c: &Colors) -> egui::Response {
+    let font = FontId::proportional(11.0);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(r, 9.0, color.gamma_multiply(if c.dark { 0.18 } else { 0.14 }));
+    ui.painter().galley(egui::pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, color);
+    resp
+}
+
+fn avatar(ui: &mut Ui, letter: &str, color: Color32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 9.0, color);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letter, FontId::proportional(11.0), Color32::BLACK);
+}
+
+fn tab_button(ui: &mut Ui, label: &str, active: bool, c: &Colors) -> egui::Response {
+    let font = FontId::proportional(13.0);
+    let color = if active { c.fg } else { c.tab_inactive_fg };
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 26.0), Sense::click());
+    if resp.hovered() && !active {
+        ui.painter().rect_filled(r, 4.0, c.list_hover);
+    }
+    ui.painter().galley(egui::pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, color);
+    if active {
+        ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.left() + 4.0, r.bottom() - 2.0), egui::pos2(r.right() - 4.0, r.bottom())), 1.0, c.accent);
+    }
+    resp
+}
+
+/// Just enough Markdown for a chat answer: code blocks in monospace, the
+/// rest as wrapped text (headings bold).
+fn markdown(ui: &mut Ui, text: &str, c: &Colors) {
+    let mut in_code = false;
+    let mut code = String::new();
+    let mut para = String::new();
+    let flush = |ui: &mut Ui, para: &mut String| {
+        if !para.trim().is_empty() {
+            ui.add(egui::Label::new(RichText::new(para.trim_end()).color(c.fg)).wrap().selectable(true));
+        }
+        para.clear();
+    };
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_code {
+                egui::Frame::NONE.fill(c.input_bg).corner_radius(CornerRadius::same(4)).inner_margin(Margin::same(6)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(code.trim_end()).monospace().color(c.fg)).wrap().selectable(true));
+                });
+                code.clear();
+            } else {
+                flush(ui, &mut para);
+            }
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+        } else if let Some(h) = line.strip_prefix('#') {
+            flush(ui, &mut para);
+            ui.add(egui::Label::new(RichText::new(h.trim_start_matches('#').trim()).strong().color(c.fg)).wrap());
+        } else {
+            para.push_str(&line.replace("**", "").replace('`', ""));
+            para.push('\n');
+        }
+    }
+    if in_code {
+        para.push_str(&code);
+    }
+    flush(ui, &mut para);
+}
