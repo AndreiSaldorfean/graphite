@@ -11,6 +11,7 @@ mod graph;
 mod merge;
 mod moves;
 mod repo;
+mod repos;
 mod review;
 mod search;
 mod settings;
@@ -21,7 +22,15 @@ use anyhow::Context;
 
 fn main() -> anyhow::Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| ".".into());
-    let repo = repo::Repo::open(&path).with_context(|| format!("opening a git repository at {path}"))?;
+    // a folder that isn't a repository but holds some: browse them, starting
+    // with the first one (`graphite ~/Projects`, `graphite suite/build`)
+    let dir = std::path::Path::new(&path);
+    let found = if dir.is_dir() && !dir.join(".git").exists() { repos::scan(dir) } else { None };
+    let (open_at, browse) = match found.as_ref().and_then(repos::first_repo) {
+        Some(first) => (first.to_string_lossy().into_owned(), Some(dir.to_path_buf())),
+        None => (path.clone(), None),
+    };
+    let repo = repo::Repo::open(&open_at).with_context(|| format!("opening a git repository at {open_at}"))?;
     let title = format!("graphite — {}", repo.name());
 
     let options = eframe::NativeOptions {
@@ -34,6 +43,6 @@ fn main() -> anyhow::Result<()> {
             .with_inner_size([1400.0, 900.0]),
         ..Default::default()
     };
-    eframe::run_native(&title, options, Box::new(|_cc| Ok(Box::new(app::App::new(repo)))))
+    eframe::run_native(&title, options, Box::new(|_cc| Ok(Box::new(app::App::new(repo, browse)))))
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
