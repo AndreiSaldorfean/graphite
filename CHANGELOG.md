@@ -7,6 +7,15 @@ All notable changes to graphite are listed here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Repositories** pane (first in the activity bar): the git repositories
+  under a folder as a tree that folds by folder, with a filter. Click a
+  repository, or move onto it with `↑ ↓` / `j k`, and it becomes the working
+  repository at once: graph, changes and diff all switch to it, and its
+  latest commit opens when it has no local changes. Unsaved edits hold the
+  switch back. The folder is remembered; by default it is the one the
+  current repository is in.
+- `graphite <folder>` on a folder that isn't a repository but holds some
+  opens its first repository, with the Repositories pane in front.
 - **Branch Review** pane (activity bar): the checked-out branch against a
   target branch you pick (local or remote), from their merge base like a
   pull request. **Commits** lists what the branch adds (hash, title,

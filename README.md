@@ -71,6 +71,12 @@ staging, unstaging, discarding, editing and amending.
 - Moved code shown as moved whatever the language, within a file or across
   files, also when it changed a little on the way; **⇄ Moved Code** in the
   graph lists only the commits that move code
+- **Repositories**: every git repository under a folder, as a folder tree
+  (repositories inside repositories too). Picking one, with a click or by
+  moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
+  `graphite <folder>` on a folder that isn't a repository opens it there, e.g.
+  `graphite tree-diff-test-suite/build` to step through the
+  [tree-diff test cases](https://github.com/AndreiSaldorfean/tree-diff-test-suite)
 
 Planned: more lazygit favourites. See the
 [changelog](CHANGELOG.md) for what's in each release.
@@ -86,6 +92,7 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
+| Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
 | Anywhere | `F5` reload |
 
 ---
