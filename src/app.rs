@@ -40,6 +40,8 @@ pub enum Tab {
     Search,
     /// the checked-out branch against a target, like a pull request
     Review,
+    /// the git repositories under a folder; picking one switches to it
+    Repos,
 }
 
 /// Something risky waiting for the user's OK.
@@ -175,6 +177,10 @@ pub struct State {
     pub move_scan: Option<(crate::moves::Scanner, Option<Oid>, usize)>,
     /// Branch Review: the branch against its target, notes, AI chat
     pub review: crate::review::Review,
+    /// the Repositories pane (kept when the repository changes)
+    pub repos: crate::repos::Explorer,
+    /// make this repository the working one after this frame
+    pub switch_repo: Option<std::path::PathBuf>,
 }
 
 pub struct App {
@@ -202,8 +208,32 @@ fn tab_named(name: &str) -> Option<Tab> {
         "merge" => Tab::Merge,
         "search" => Tab::Search,
         "review" => Tab::Review,
+        "repos" => Tab::Repos,
         _ => return None,
     })
+}
+
+/// The Repositories pane for `repo`: the folder graphite was started on, or
+/// the last one browsed if it holds this repository, else the folder this
+/// repository is in.
+fn explorer_for(repo: &Repo, settings: &mut Settings, browse: Option<std::path::PathBuf>) -> crate::repos::Explorer {
+    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let current = repo.workdir().map(|w| canon(&w));
+    let saved = (!settings.repos_root.is_empty()).then(|| canon(std::path::Path::new(&settings.repos_root)));
+    let root = match browse {
+        Some(b) => {
+            let b = canon(&b);
+            settings.repos_root = b.to_string_lossy().into_owned();
+            b
+        }
+        None => match (saved, &current) {
+            (Some(r), Some(c)) if c.starts_with(&r) => r,
+            (_, Some(c)) => c.parent().map_or_else(|| c.clone(), std::path::Path::to_path_buf),
+            (Some(r), None) => r,
+            (None, None) => std::path::PathBuf::from("."),
+        },
+    };
+    crate::repos::Explorer::new(root, current)
 }
 
 fn default_layout() -> DockState<Tab> {
@@ -219,7 +249,9 @@ fn default_layout() -> DockState<Tab> {
 }
 
 impl App {
-    pub fn new(repo: Repo) -> Self {
+    /// `browse`: the folder graphite was started on, when it isn't a
+    /// repository itself (its repositories are listed in the Repositories pane).
+    pub fn new(repo: Repo, browse: Option<std::path::PathBuf>) -> Self {
         let shot = crate::devshot::Shot::from_env();
         let ephemeral = shot.is_some();
         let mut settings = if ephemeral { Settings::default() } else { Settings::load() };
@@ -258,64 +290,9 @@ impl App {
             settings.text_contrast = !t.contains("flat");
         }
         let dock = if ephemeral { None } else { crate::settings::load_json::<DockState<Tab>>("layout.json") }.unwrap_or_else(default_layout);
-        let analyses = Analyses::new(repo.git_dir());
-        let review = crate::review::Review::new(repo.git_dir());
-        let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
-        let mut state = State {
-            repo,
-            branch: String::new(),
-            commits: Vec::new(),
-            rows: Vec::new(),
-            refs: HashMap::new(),
-            stashes: Vec::new(),
-            status: LocalStatus::default(),
-            selected: None,
-            commit: None,
-            commit_order: Vec::new(),
-            compare: None,
-            compare_inputs: [String::new(), String::new()],
-            compare_open: false,
-            compare_since_base: true,
-            compare_mark: None,
-            compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
-            compare_open_commits: HashMap::new(),
-            merges: HashMap::new(),
-            merge_path: None,
-            operation: None,
-            confirm: None,
-            remove_info: None,
-            files: Vec::new(),
-            file: None,
-            analyses,
-            diff: None,
-            parked: HashMap::new(),
-            error: None,
-            settings,
-            fonts: None,
-            collapsed: HashSet::new(),
-            order: Vec::new(),
-            picked: HashSet::new(),
-            confirm_discard: None,
-            confirm_amend: None,
-            pending_row: None,
-            graph_focus: None,
-            focus_query: String::new(),
-            focus_notice: None,
-            open_picker: false,
-            show: env("GRAPHITE_SHOW").and_then(|t| tab_named(&t)),
-            reset_layout: false,
-            window_focused: true,
-            shot,
-            blames: crate::blame::Blames::new(repo_workdir),
-            search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
-            search: None,
-            search_folded: HashSet::new(),
-            pending_goto: None,
-            moves_filter: false,
-            moves_min_lines: 3,
-            move_scan: None,
-            review,
-        };
+        let browsing = browse.is_some();
+        let repos = explorer_for(&repo, &mut settings, browse);
+        let mut state = State::new(repo, settings, shot, repos);
         state.graph_focus = env("GRAPHITE_FOCUS");
         if let Some(q) = env("GRAPHITE_PICKER") {
             state.focus_query = if q == "1" { String::new() } else { q };
@@ -410,6 +387,16 @@ impl App {
                 dock.remove_tab(path);
             }
         }
+        // screenshots: switch to this repository after the first frame, as
+        // picking it in the Repositories pane does
+        if let Some(p) = env("GRAPHITE_SWITCH") {
+            let p = std::path::PathBuf::from(p);
+            state.switch_repo = Some(p.canonicalize().unwrap_or(p));
+        }
+        if browsing {
+            state.show = Some(Tab::Repos);
+            state.repos.focus = true;
+        }
         let saved_layout = serde_json::to_string(&dock).unwrap_or_default();
         Self { dock, state, applied: None, saved_layout, layout_checked: Instant::now(), ephemeral }
     }
@@ -461,6 +448,40 @@ impl App {
         }
     }
 
+    /// Makes the repository at `path` the working one: everything shown is
+    /// read again from it; settings, fonts and the Repositories pane stay.
+    /// Refused while there are unsaved edits.
+    fn switch_repo(&mut self, path: std::path::PathBuf, ctx: &egui::Context) {
+        let s = &mut self.state;
+        if s.repos.is_current(&path) {
+            return;
+        }
+        if s.has_unsaved() {
+            s.error = Some(format!("Save or undo your edits in {} before switching repositories", s.repo.name()));
+            return;
+        }
+        let repo = match Repo::open(&path.to_string_lossy()) {
+            Ok(r) => r,
+            Err(e) => {
+                s.error = Some(format!("{}: {e}", path.display()));
+                return;
+            }
+        };
+        let mut repos = std::mem::take(&mut s.repos);
+        repos.cursor = Some(path.clone());
+        repos.current = Some(path);
+        repos.reveal = true;
+        let mut next = State::new(repo, s.settings.clone(), None, repos);
+        next.fonts = s.fonts.take();
+        next.window_focused = s.window_focused;
+        next.shot = s.shot.take();
+        next.show = s.show.take().or(next.show);
+        next.reload();
+        next.select_from_env();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("graphite — {}", next.repo.name())));
+        self.state = next;
+    }
+
     /// Brings `tab` to the front, opening it again if it was closed: next to
     /// its kind of pane if one is open, else where the default layout has it.
     fn show_tab(&mut self, tab: Tab) {
@@ -474,7 +495,7 @@ impl App {
         let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
             // editors: stack with the other editor, else below the graph
             Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review => (&[Tab::Diff, Tab::Merge, Tab::Review, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
-            Tab::Changes | Tab::Stashes | Tab::Search => (&[Tab::Changes, Tab::Search, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
+            Tab::Changes | Tab::Stashes | Tab::Search | Tab::Repos => (&[Tab::Repos, Tab::Changes, Tab::Search, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
             // never stacked over local changes: below them, so both show
             Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
             Tab::Graph => (&[], &[Tab::Diff, Tab::Settings], |t, n, tabs| t.split_above(n, 0.32, tabs)),
@@ -493,7 +514,7 @@ impl App {
         let [_, new] = match node {
             Some(n) => split(surface, n, vec![tab]),
             // nothing to sit next to: a column on the right (editors, graph) or left
-            None if matches!(tab, Tab::Changes | Tab::Stashes | Tab::Commit | Tab::Search) => surface.split_left(NodeIndex::root(), 0.24, vec![tab]),
+            None if matches!(tab, Tab::Changes | Tab::Stashes | Tab::Commit | Tab::Search | Tab::Repos) => surface.split_left(NodeIndex::root(), 0.24, vec![tab]),
             None => surface.split_right(NodeIndex::root(), 0.3, vec![tab]),
         };
         self.dock.set_focused_node_and_surface(NodePath { surface: main, node: new });
@@ -506,6 +527,76 @@ impl App {
 }
 
 impl State {
+    /// A fresh state for `repo`; nothing is read yet (`reload` does that).
+    fn new(repo: Repo, settings: Settings, shot: Option<crate::devshot::Shot>, repos: crate::repos::Explorer) -> Self {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let analyses = Analyses::new(repo.git_dir());
+        let review = crate::review::Review::new(repo.git_dir());
+        let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
+        State {
+            repo,
+            branch: String::new(),
+            commits: Vec::new(),
+            rows: Vec::new(),
+            refs: HashMap::new(),
+            stashes: Vec::new(),
+            status: LocalStatus::default(),
+            selected: None,
+            commit: None,
+            commit_order: Vec::new(),
+            compare: None,
+            compare_inputs: [String::new(), String::new()],
+            compare_open: false,
+            compare_since_base: true,
+            compare_mark: None,
+            compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
+            compare_open_commits: HashMap::new(),
+            merges: HashMap::new(),
+            merge_path: None,
+            operation: None,
+            confirm: None,
+            remove_info: None,
+            files: Vec::new(),
+            file: None,
+            analyses,
+            diff: None,
+            parked: HashMap::new(),
+            error: None,
+            settings,
+            fonts: None,
+            collapsed: HashSet::new(),
+            order: Vec::new(),
+            picked: HashSet::new(),
+            confirm_discard: None,
+            confirm_amend: None,
+            pending_row: None,
+            graph_focus: None,
+            focus_query: String::new(),
+            focus_notice: None,
+            open_picker: false,
+            show: env("GRAPHITE_SHOW").and_then(|t| tab_named(&t)),
+            reset_layout: false,
+            window_focused: true,
+            shot,
+            blames: crate::blame::Blames::new(repo_workdir),
+            search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
+            search: None,
+            search_folded: HashSet::new(),
+            pending_goto: None,
+            moves_filter: false,
+            moves_min_lines: 3,
+            move_scan: None,
+            review,
+            repos,
+            switch_repo: None,
+        }
+    }
+
+    /// Edits not yet written to disk: switching repositories would lose them.
+    pub fn has_unsaved(&self) -> bool {
+        self.parked.values().any(Buffer::dirty) || self.diff.as_ref().is_some_and(|(_, d)| d.dirty()) || self.merges.values().any(|m| m.dirty())
+    }
+
     pub fn reload(&mut self) {
         // a focused branch is looked up again, so it follows new commits
         let from = match self.graph_focus.clone() {
@@ -1173,6 +1264,10 @@ impl TabViewer for State {
             },
             Tab::Settings => "Settings".into(),
             Tab::Search => "Search History".into(),
+            Tab::Repos => match self.repos.tree.as_ref().map(crate::repos::Node::repo_count) {
+                Some(n) => format!("Repositories · {n}").into(),
+                None => "Repositories".into(),
+            },
             Tab::Review => match self.review.open_tasks() {
                 0 => "Branch Review".into(),
                 n => format!("Branch Review · {n} task{}", if n == 1 { "" } else { "s" }).into(),
@@ -1198,6 +1293,7 @@ impl TabViewer for State {
             Tab::Merge => self.merge_ui(ui),
             Tab::Search => self.search_ui(ui),
             Tab::Review => self.review_ui(ui),
+            Tab::Repos => self.repos_ui(ui),
         }
     }
 
@@ -1256,6 +1352,9 @@ impl eframe::App for App {
         self.state.confirm_amend_ui(&ctx);
         self.state.confirm_ui(&ctx);
         self.state.compare_dialog(&ctx);
+        if let Some(path) = self.state.switch_repo.take() {
+            self.switch_repo(path, &ctx);
+        }
         if let Some(tab) = clicked.or(self.state.show.take()) {
             self.show_tab(tab);
         }

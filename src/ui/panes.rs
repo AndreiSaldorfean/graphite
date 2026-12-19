@@ -1925,6 +1925,7 @@ pub fn activity_bar(ui: &mut Ui, visible: &[Tab]) -> Option<Tab> {
     ui.painter().rect_filled(rect, 0.0, c.activity_bg);
     ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, c.border));
     let items = [
+        (Icon::Folder, Tab::Repos, "Repositories"),
         (Icon::SourceControl, Tab::Changes, "Source Control"),
         (Icon::Search, Tab::Search, "Search History"),
         (Icon::Graph, Tab::Graph, "Graph"),

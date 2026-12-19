@@ -27,6 +27,10 @@ pub enum Icon {
     Search,
     /// a pull request: Branch Review
     Review,
+    /// a folder: the Repositories pane
+    Folder,
+    /// a git repository (a branch mark in a box)
+    Repo,
 }
 
 /// Paints `icon` into `rect` (drawn on a 24×24 grid).
@@ -141,6 +145,18 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::ChevronDown => {
             line((6.0, 9.0), (12.0, 15.0));
             line((12.0, 15.0), (18.0, 9.0));
+        }
+        Icon::Folder => {
+            let pts = [(3.0, 6.0), (9.5, 6.0), (11.5, 8.5), (21.0, 8.5), (21.0, 19.0), (3.0, 19.0), (3.0, 6.0)];
+            p.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
+        }
+        Icon::Repo => {
+            p.rect_stroke(Rect::from_min_max(at(4.0, 3.5), at(20.0, 20.5)), CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            ring(9.5, 8.0, 1.8);
+            ring(9.5, 16.0, 1.8);
+            ring(15.0, 10.0, 1.8);
+            line((9.5, 9.8), (9.5, 14.2));
+            curve((15.0, 11.8), (15.0, 14.0), (10.5, 12.5), (9.8, 14.4));
         }
     }
 }

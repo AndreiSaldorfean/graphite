@@ -54,6 +54,9 @@ pub struct Settings {
     pub blame: bool,
     /// the code assistant for AI review
     pub assistant: crate::review::assistant::Config,
+    /// the folder the Repositories pane lists (empty: the current
+    /// repository's parent folder)
+    pub repos_root: String,
 }
 
 impl Default for Settings {
@@ -71,6 +74,7 @@ impl Default for Settings {
             text_contrast: false,
             blame: false,
             assistant: Default::default(),
+            repos_root: String::new(),
         }
     }
 }
