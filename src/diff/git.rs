@@ -125,7 +125,7 @@ pub fn views(git: &Git, args: &[&str], index: Option<&Path>, new_side: &NewSide)
             f.lines = lines_of(&text).into_iter().enumerate().map(|(i, t)| Line { tag: b' ', moved: None, old: Some(i), new: Some(i), text: t }).collect();
         }
     }
-    let moves = pair(&files);
+    let moves = grow(&files, pair(&files));
     Ok(build(&files, &moves))
 }
 
@@ -140,7 +140,7 @@ pub fn count_moves(git: &Git, old: &str, new: &str, max_files: usize) -> Result<
     if files.len() > max_files {
         return Ok(None);
     }
-    let moves = pair(&files);
+    let moves = grow(&files, pair(&files));
     let lines = moves.iter().map(|m| (m.old[1] - m.old[0]) as u32).sum();
     Ok(Some((moves.len() as u32, lines, moves.iter().any(|m| m.old_file != m.new_file))))
 }
@@ -381,6 +381,19 @@ struct Move {
     new_file: usize,
     old: [usize; 2],
     new: [usize; 2],
+    /// line by line: (old line, new line); None where a line was added or
+    /// removed on the way
+    rows: Vec<[Option<usize>; 2]>,
+}
+
+impl Move {
+    fn exact(old_file: usize, new_file: usize, o: usize, n: usize, len: usize) -> Self {
+        Move { old_file, new_file, old: [o, o + len], new: [n, n + len], rows: (0..len).map(|j| [Some(o + j), Some(n + j)]).collect() }
+    }
+
+    fn modified(&self) -> bool {
+        self.rows.iter().any(|r| r[0].is_none() || r[1].is_none())
+    }
 }
 
 /// A run of moved lines on one side, in one colour.
@@ -456,7 +469,7 @@ fn pair(files: &[Patch]) -> Vec<Move> {
                 continue;
             }
             let (o, n) = (olds[r].start + off, nr.start + i);
-            moves.push(Move { old_file: olds[r].file, new_file: nr.file, old: [o, o + len], new: [n, n + len] });
+            moves.push(Move::exact(olds[r].file, nr.file, o, n, len));
             i += len;
         }
     }
@@ -477,6 +490,151 @@ fn pieces(lines: &[usize], move_of: &HashMap<usize, usize>) -> Vec<(Option<usize
     out
 }
 
+/// The most lines a move takes in on each side to join up with the next
+/// move, or at its ends, in one go.
+const GAP: usize = 6;
+
+/// Grows git's moves over the changes next to them. git only colours
+/// blocks of 20 letters and digits or more as moved, and a line added or
+/// changed on the way splits a block: so a function that moved and gained a
+/// line comes out as a moved head and a tail of plain changes. Two moves of
+/// the same files a few changed lines apart are joined into one, and a move
+/// takes in the plain changes around it while they line up with the other
+/// end; what's added or removed on the way stays marked in its rows.
+fn grow(files: &[Patch], mut moves: Vec<Move>) -> Vec<Move> {
+    // plain (not moved) deleted / added lines: file -> line -> key
+    let plain = |old: bool| -> Vec<HashMap<usize, &str>> {
+        files
+            .iter()
+            .map(|f| f.lines.iter().filter(|l| l.tag == if old { b'-' } else { b'+' }).filter_map(|l| Some((if old { l.old } else { l.new }?, key(&l.text)))).collect())
+            .collect()
+    };
+    let (mut dels, mut adds) = (plain(true), plain(false));
+    for m in &moves {
+        for l in m.old[0]..m.old[1] {
+            dels[m.old_file].remove(&l);
+        }
+        for l in m.new[0]..m.new[1] {
+            adds[m.new_file].remove(&l);
+        }
+    }
+    // the plain lines from `from` on, going up or down, at most GAP
+    let stretch = |side: &HashMap<usize, &str>, from: usize, up: bool| -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut l = from;
+        while out.len() < GAP && side.contains_key(&l) {
+            out.push(l);
+            if up {
+                let Some(p) = l.checked_sub(1) else { break };
+                l = p;
+            } else {
+                l += 1;
+            }
+        }
+        out
+    };
+
+    // join neighbours: same files, in order on both sides, only plain
+    // changes between them
+    moves.sort_by_key(|m| (m.old_file, m.new_file, m.old[0]));
+    let mut joined: Vec<Move> = Vec::new();
+    for m in moves {
+        if let Some(a) = joined.last_mut()
+            && a.old_file == m.old_file
+            && a.new_file == m.new_file
+            && m.old[0] >= a.old[1]
+            && m.new[0] >= a.new[1]
+            && m.old[0] - a.old[1] <= GAP
+            && m.new[0] - a.new[1] <= GAP
+            && (a.old[1]..m.old[0]).all(|l| dels[a.old_file].contains_key(&l))
+            && (a.new[1]..m.new[0]).all(|l| adds[a.new_file].contains_key(&l))
+        {
+            let o: Vec<usize> = (a.old[1]..m.old[0]).collect();
+            let n: Vec<usize> = (a.new[1]..m.new[0]).collect();
+            a.rows.extend(align(&o, &n, &dels[a.old_file], &adds[a.new_file], true));
+            a.rows.extend(m.rows);
+            for l in &o {
+                dels[a.old_file].remove(l);
+            }
+            for l in &n {
+                adds[a.new_file].remove(l);
+            }
+            a.old[1] = m.old[1];
+            a.new[1] = m.new[1];
+            continue;
+        }
+        joined.push(m);
+    }
+
+    // take in the plain changes at each end while they line up
+    for m in &mut joined {
+        for up in [false, true] {
+            let (o_from, n_from) = if up { (m.old[0].checked_sub(1), m.new[0].checked_sub(1)) } else { (Some(m.old[1]), Some(m.new[1])) };
+            let (Some(o_from), Some(n_from)) = (o_from, n_from) else { continue };
+            let o = stretch(&dels[m.old_file], o_from, up);
+            let n = stretch(&adds[m.new_file], n_from, up);
+            if o.is_empty() && n.is_empty() {
+                continue;
+            }
+            // nearest the move first: align outwards, keep up to the last
+            // line that's the same at both ends
+            let rows = align(&o, &n, &dels[m.old_file], &adds[m.new_file], false);
+            let Some(last) = rows.iter().rposition(|r| r[0].is_some() && r[1].is_some()) else { continue };
+            let mut rows: Vec<[Option<usize>; 2]> = rows[..=last].to_vec();
+            for r in &rows {
+                if let Some(l) = r[0] {
+                    dels[m.old_file].remove(&l);
+                }
+                if let Some(l) = r[1] {
+                    adds[m.new_file].remove(&l);
+                }
+            }
+            let (no, nn) = (rows.iter().filter(|r| r[0].is_some()).count(), rows.iter().filter(|r| r[1].is_some()).count());
+            if up {
+                rows.reverse();
+                m.old[0] -= no;
+                m.new[0] -= nn;
+                rows.append(&mut m.rows);
+                m.rows = rows;
+            } else {
+                m.old[1] += no;
+                m.new[1] += nn;
+                m.rows.extend(rows);
+            }
+        }
+    }
+    joined
+}
+
+/// Rows pairing old lines `o` with new lines `n` (each in order, nearest
+/// the move first): equal lines side by side, and with `pair_changed`
+/// changed lines too (lines that differ but sit between two that match);
+/// otherwise a line one side has alone.
+fn align(o: &[usize], n: &[usize], dels: &HashMap<usize, &str>, adds: &HashMap<usize, &str>, pair_changed: bool) -> Vec<[Option<usize>; 2]> {
+    use similar::{Algorithm, DiffOp, capture_diff_slices};
+    let ko: Vec<&str> = o.iter().map(|l| dels[l]).collect();
+    let kn: Vec<&str> = n.iter().map(|l| adds[l]).collect();
+    let mut rows = Vec::new();
+    for op in capture_diff_slices(Algorithm::Myers, &ko, &kn) {
+        match op {
+            DiffOp::Equal { old_index, new_index, len } => rows.extend((0..len).map(|j| [Some(o[old_index + j]), Some(n[new_index + j])])),
+            DiffOp::Delete { old_index, old_len, .. } => rows.extend((0..old_len).map(|j| [Some(o[old_index + j]), None])),
+            DiffOp::Insert { new_index, new_len, .. } => rows.extend((0..new_len).map(|j| [None, Some(n[new_index + j])])),
+            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                for j in 0..old_len.max(new_len) {
+                    let (a, b) = ((j < old_len).then(|| o[old_index + j]), (j < new_len).then(|| n[new_index + j]));
+                    if pair_changed && a.is_some() && b.is_some() {
+                        rows.push([a, b]);
+                    } else {
+                        rows.extend([[a, None], [None, b]].into_iter().filter(|r| r[0].is_some() || r[1].is_some()));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
 fn build(files: &[Patch], moves: &[Move]) -> Vec<FileView> {
     // line -> move, per file and side
     let mut old_move: Vec<HashMap<usize, usize>> = vec![HashMap::new(); files.len()];
@@ -487,6 +645,29 @@ fn build(files: &[Patch], moves: &[Move]) -> Vec<FileView> {
     }
     let mut views: Vec<FileView> = files.iter().enumerate().map(|(fi, f)| view(f, &old_move[fi], &new_move[fi])).collect();
 
+    // what changed on the way: lines one end has alone in full, changed
+    // lines word by word
+    let text = |segs: &[Seg]| segs.iter().map(|s| s.0.as_str()).collect::<String>();
+    for m in moves {
+        for r in &m.rows {
+            match *r {
+                [Some(o), None] => mark_line(&mut views[m.old_file].old_lines[o], "del"),
+                [None, Some(n)] => mark_line(&mut views[m.new_file].new_lines[n], "ins"),
+                [Some(o), Some(n)] => {
+                    let (a, b) = (text(&views[m.old_file].old_lines[o]), text(&views[m.new_file].new_lines[n]));
+                    if key(&a) != key(&b) {
+                        let (da, db) = word_diff(&a, &b);
+                        let ol = &mut views[m.old_file].old_lines[o];
+                        *ol = tag(ol, &da, "del");
+                        let nl = &mut views[m.new_file].new_lines[n];
+                        *nl = tag(nl, &db, "ins");
+                    }
+                }
+                [None, None] => {}
+            }
+        }
+    }
+
     // each end of a move gets the other end as its peer
     for (mi, m) in moves.iter().enumerate() {
         for moved_out in [true, false] {
@@ -495,9 +676,8 @@ fn build(files: &[Patch], moves: &[Move]) -> Vec<FileView> {
             let far_lines = if moved_out { &views[there].new_lines } else { &views[there].old_lines };
             let lines: Vec<Vec<Seg>> = far_lines[far[0]..far[1].min(far_lines.len())].to_vec();
             let file = if moved_out { views[there].new_path.clone() } else { views[there].old_path.clone() }.unwrap_or_default();
-            let local_lines = if moved_out { &views[here].old_lines } else { &views[here].new_lines };
-            let text = |segs: &[Seg]| segs.iter().map(|s| s.0.as_str()).collect::<String>();
-            let modified = (0..local[1] - local[0]).any(|j| local_lines.get(local[0] + j).map(|l| text(l)) != lines.get(j).map(|l| text(l)));
+            let same = m.rows.iter().filter(|r| r[0].is_some() && r[1].is_some()).count();
+            let similarity = Some(same as f64 / (m.old[1] - m.old[0]).max(m.new[1] - m.new[0]).max(1) as f64);
             let v = &mut views[here];
             let pi = v.peers.len();
             let peer = Peer {
@@ -507,10 +687,10 @@ fn build(files: &[Patch], moves: &[Move]) -> Vec<FileView> {
                 start: far[0],
                 end: far[1],
                 lines,
-                rows: (0..local[1] - local[0]).map(|j| [Some(local[0] + j), Some(far[0] + j)]).collect(),
+                rows: m.rows.iter().map(|r| if moved_out { *r } else { [r[1], r[0]] }).collect(),
                 local,
-                similarity: None,
-                modified,
+                similarity,
+                modified: m.modified(),
             };
             let path = if moved_out { v.old_path.clone() } else { v.new_path.clone() }.unwrap_or_default();
             v.annotations.push(Annotation { side: if moved_out { "old" } else { "new" }, line: local[0], text: super::view::move_label(&peer, &path) });
@@ -588,6 +768,13 @@ fn view(f: &Patch, old_move: &HashMap<usize, usize>, new_move: &HashMap<usize, u
         }
     }
     FileView { old_path: f.old_path.clone(), new_path: f.new_path.clone(), old_lines, new_lines, blocks, annotations: Vec::new(), peers: Vec::new() }
+}
+
+/// A whole line (from its first non-blank) as `class`.
+fn mark_line(segs: &mut Vec<Seg>, class: &'static str) {
+    let t: String = segs.iter().map(|s| s.0.as_str()).collect();
+    let from = t.chars().take_while(|c| c.is_whitespace()).count();
+    *segs = tag(segs, &[(from, t.chars().count())], class);
 }
 
 /// Marks what changed in a block of changed lines, word by word where a
@@ -690,9 +877,50 @@ mod algorithm {
         assert_eq!(eq, [([0, 4], [0, 4]), ([4, 22], [33, 51])], "{:?}", v[0].blocks);
         // link_init, link_recv and link_reset each moved up (no blank-line moves)
         let moved = |old: bool| -> Vec<[usize; 2]> { v[0].blocks.iter().filter(|b| b.k == "mov").filter_map(|b| if old { b.o } else { b.n }).collect() };
-        assert_eq!(moved(false), [[4, 13], [13, 25], [26, 32]], "{:?}", v[0].blocks);
-        assert_eq!(moved(true), [[23, 32], [32, 38], [39, 51]], "{:?}", v[0].blocks);
+        // (link_reset takes the blank line after it along)
+        assert_eq!(moved(false), [[4, 13], [13, 25], [26, 33]], "{:?}", v[0].blocks);
+        assert_eq!(moved(true), [[23, 32], [32, 39], [39, 51]], "{:?}", v[0].blocks);
         assert_eq!(v[0].peers.len(), 6, "each end of the three moves");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A function moves to another file and gains a line on the way. git
+    /// colours only its head as moved (the tail is too short to count): the
+    /// move takes the tail in, and the added line is the only change.
+    #[test]
+    fn moved_and_gained_a_line() {
+        let dir = std::env::temp_dir().join(format!("graphite-gained-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        let head = "#include <stdint.h>\n#include <string.h>\n#include \"proto.h\"\n\n";
+        let gained = RECV.replace("(uint8_t)c;\n", "(uint8_t)c;\n            l->received_bytes++;\n");
+        let commit = |link: String, rx: String| {
+            std::fs::write(dir.join("link.c"), link).unwrap();
+            std::fs::write(dir.join("rx.c"), rx).unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", "c"]);
+            git(&dir, &["rev-parse", "HEAD"])
+        };
+        let old = commit(format!("{head}{INIT}\n{RECV}\n{SEND}"), format!("{head}{RESET}"));
+        let new = commit(format!("{head}{INIT}\n{SEND}"), format!("{head}{RESET}\n{gained}"));
+        let v = views(&Git::new(&dir), &[&old, &new], None, &NewSide::Rev(new.clone())).unwrap();
+        let rx = v.iter().find(|f| f.new_path.as_deref() == Some("rx.c")).unwrap();
+        let link = v.iter().find(|f| f.new_path.as_deref() == Some("link.c")).unwrap();
+        let moved = |f: &FileView, old: bool| -> Vec<[usize; 2]> { f.blocks.iter().filter(|b| b.k == "mov").filter_map(|b| if old { b.o } else { b.n }).collect() };
+        // all of link_recv (13 lines, 12 before) is one move at both ends
+        assert_eq!(moved(rx, false), [[11, 24]], "{:?}", rx.blocks);
+        assert_eq!(moved(link, true), [[13, 25]], "{:?}", link.blocks);
+        assert_eq!((rx.peers.len(), link.peers.len()), (1, 1));
+        let p = &rx.peers[0];
+        assert!(p.modified);
+        // the added line is the only one link.c's end hasn't
+        let alone: Vec<usize> = p.rows.iter().filter(|r| r[1].is_none()).filter_map(|r| r[0]).collect();
+        assert_eq!(alone, [19]);
+        assert!(rx.new_lines[19].iter().any(|s| s.1 == "ins"), "{:?}", rx.new_lines[19]);
+        let rows = super::super::rows::build(rx);
+        let kinds: Vec<_> = rows.iter().filter(|r| r.peer.is_some()).map(|r| (r.n, r.k)).filter(|r| r.1 != super::super::rows::Kind::Mov).collect();
+        assert_eq!(kinds, [(Some(19), super::super::rows::Kind::Chg)], "only the added line is a change");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

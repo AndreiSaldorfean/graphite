@@ -1,6 +1,8 @@
 //! Display rows for a `FileView`: aligned blocks expanded into one
 //! row per screen line, the shorter side padded with filler.
 
+use std::collections::HashSet;
+
 use super::model::FileView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +50,13 @@ pub fn build(view: &FileView) -> Vec<Row> {
         let peer = b.peer.filter(|&p| k == Kind::Mov && p < view.peers.len());
         let len = |r: Option<[usize; 2]>| r.map_or(0, |r| r[1] - r[0]);
         let line = |r: Option<[usize; 2]>, j: usize| r.filter(|r| j < r[1] - r[0]).map(|r| r[0] + j);
+        // lines of a move that its other end hasn't (added or removed on
+        // the way) show as changes, still part of the move
+        let alone: HashSet<usize> = peer.map(|p| view.peers[p].rows.iter().filter(|r| r[1].is_none()).filter_map(|r| r[0]).collect()).unwrap_or_default();
         for j in 0..len(b.o).max(len(b.n)) {
-            rows.push(Row { o: line(b.o, j), n: line(b.n, j), k, block: i, change: b.change, peer });
+            let (o, n) = (line(b.o, j), line(b.n, j));
+            let k = if o.or(n).is_some_and(|l| alone.contains(&l)) { Kind::Chg } else { k };
+            rows.push(Row { o, n, k, block: i, change: b.change, peer });
         }
     }
     rows
