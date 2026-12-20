@@ -282,7 +282,7 @@ pub struct FileRow<'a> {
     pub moved: bool,
 }
 
-/// Moved code's colour (tree-diff's purple).
+/// Moved code's colour (git --color-moved, in purple).
 pub const MOVED: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
 
 /// A file row. Returns the row's response and the clicked action, if any.

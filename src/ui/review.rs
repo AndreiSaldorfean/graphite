@@ -41,7 +41,7 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-fn line_of(segs: &[tree_diff::model::Seg]) -> String {
+fn line_of(segs: &[crate::diff::model::Seg]) -> String {
     segs.iter().map(|s| s.0.as_str()).collect()
 }
 
@@ -434,14 +434,14 @@ impl State {
                     return;
                 }
                 Analysis::Failed(e) => {
-                    let e = format!("tree-diff failed: {e}");
+                    let e = format!("git diff failed: {e}");
                     placeholder(ui, &e);
                     return;
                 }
                 Analysis::Ready(v) => v.clone(),
             };
             let Some(idx) = views.find(&path) else {
-                placeholder(ui, &format!("No tree-diff view for {path} (or a binary file)"));
+                placeholder(ui, &format!("No diff of {path} (or a binary file)"));
                 return;
             };
             let mut view = DiffView::new(views, idx, DiffKind::Commit, None);

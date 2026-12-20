@@ -1,7 +1,9 @@
-//! Display rows for a tree-diff `FileView`: aligned blocks expanded into one
+//! Display rows for a `FileView`: aligned blocks expanded into one
 //! row per screen line, the shorter side padded with filler.
 
-use tree_diff::view::FileView;
+use std::collections::HashSet;
+
+use super::model::FileView;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -48,8 +50,13 @@ pub fn build(view: &FileView) -> Vec<Row> {
         let peer = b.peer.filter(|&p| k == Kind::Mov && p < view.peers.len());
         let len = |r: Option<[usize; 2]>| r.map_or(0, |r| r[1] - r[0]);
         let line = |r: Option<[usize; 2]>, j: usize| r.filter(|r| j < r[1] - r[0]).map(|r| r[0] + j);
+        // lines of a move that its other end hasn't (added or removed on
+        // the way) show as changes, still part of the move
+        let alone: HashSet<usize> = peer.map(|p| view.peers[p].rows.iter().filter(|r| r[1].is_none()).filter_map(|r| r[0]).collect()).unwrap_or_default();
         for j in 0..len(b.o).max(len(b.n)) {
-            rows.push(Row { o: line(b.o, j), n: line(b.n, j), k, block: i, change: b.change, peer });
+            let (o, n) = (line(b.o, j), line(b.n, j));
+            let k = if o.or(n).is_some_and(|l| alone.contains(&l)) { Kind::Chg } else { k };
+            rows.push(Row { o, n, k, block: i, change: b.change, peer });
         }
     }
     rows
@@ -76,23 +83,35 @@ pub fn change_starts(rows: &[Row]) -> Vec<usize> {
 mod tests {
     use super::*;
     use std::fs;
-    use tree_diff::engine::{Options, analyze};
-    use tree_diff::source::load_paths;
-    use tree_diff::view::build_views;
 
-    /// Views of `old` -> `new` (file name, content) via tree-diff.
+    /// Commits `files` (path, text) as the whole tree; returns the commit.
+    fn commit(dir: &std::path::Path, files: &[(&str, &str)]) -> String {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["rm", "-rq", "--cached", "--ignore-unmatch", "."]);
+        for e in fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name() != ".git") {
+            fs::remove_file(e.path()).unwrap();
+        }
+        for (f, text) in files {
+            fs::write(dir.join(f), text).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "c", "--allow-empty"]);
+        git(&["rev-parse", "HEAD"])
+    }
+
+    /// Views of `old` -> `new` (file name, content), from git.
     fn views(name: &str, old: &[(&str, &str)], new: &[(&str, &str)]) -> Vec<FileView> {
         let dir = std::env::temp_dir().join(format!("graphite-rows-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        for (side, files) in [("old", old), ("new", new)] {
-            fs::create_dir_all(dir.join(side)).unwrap();
-            for (f, text) in files {
-                fs::write(dir.join(side).join(f), text).unwrap();
-            }
-        }
-        let input = load_paths(&dir.join("old"), &dir.join("new")).unwrap();
-        let a = analyze(input, &Options::default());
-        let v = build_views(&a, &[]);
+        fs::create_dir_all(&dir).unwrap();
+        std::process::Command::new("git").arg("init").arg("-q").arg(&dir).status().unwrap();
+        let (a, b) = (commit(&dir, old), commit(&dir, new));
+        let git = super::super::git::Git::new(&dir);
+        let v = super::super::git::views(&git, &[&a, &b], None, &super::super::git::NewSide::Rev(b.clone())).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         v
     }
@@ -160,9 +179,10 @@ mod tests {
 
     #[test]
     fn two_moved_to_new_file() {
-        let a_old = "fn one() {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n\nfn keep() {\n    println!(\"keep\");\n}\n\nfn two() {\n    let c = 3;\n    let d = 4;\n    c * d\n}\n";
+        // (git counts a block as moved from 20 letters and digits on)
+        let a_old = "fn one() {\n    let alpha = first_value(1);\n    let beta = second_value(2);\n    alpha + beta\n}\n\nfn keep() {\n    println!(\"keep\");\n}\n\nfn two() {\n    let gamma = third_value(3);\n    let delta = fourth_value(4);\n    gamma * delta\n}\n";
         let a_new = "fn keep() {\n    println!(\"keep\");\n}\n";
-        let c_new = "fn two() {\n    let c = 3;\n    let d = 4;\n    c * d\n}\n\nfn one() {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+        let c_new = "fn two() {\n    let gamma = third_value(3);\n    let delta = fourth_value(4);\n    gamma * delta\n}\n\nfn one() {\n    let alpha = first_value(1);\n    let beta = second_value(2);\n    alpha + beta\n}\n";
         let vs = views("two", &[("a.rs", a_old)], &[("a.rs", a_new), ("c.rs", c_new)]);
         assert!(vs.iter().any(|v| !v.peers.is_empty()), "no cross-file move found");
         for v in vs {
@@ -254,17 +274,22 @@ mod history {
         let mut bad = 0;
         for id in walk.take(300) {
             let id = id.unwrap();
-            let Ok(input) = tree_diff::source::load_commit(&repo, &id.to_string(), &[]) else { continue };
-            let a = tree_diff::engine::analyze(input, &tree_diff::engine::Options::default());
-            for v in tree_diff::view::build_views(&a, &[]) {
+            let Ok(c) = repo.find_commit(id) else { continue };
+            let Ok(parent) = c.parent_id(0) else { continue };
+            let git = crate::diff::git::Git::new(&path);
+            let Ok(views) = crate::diff::git::views(&git, &[&parent.to_string(), &id.to_string()], None, &crate::diff::git::NewSide::Rev(id.to_string())) else { continue };
+            for v in views {
                 let rows = super::build(&v);
                 let mut problems = Vec::new();
                 for (side, len) in [(0, v.old_lines.len()), (1, v.new_lines.len())] {
-                    for l in 0..len {
-                        let n = rows.iter().filter(|r| (if side == 0 { r.o } else { r.n }) == Some(l)).count();
-                        if n != 1 {
-                            problems.push(format!("side {side} line {l} x{n}"));
+                    let mut shown = vec![0; len];
+                    for l in rows.iter().filter_map(|r| if side == 0 { r.o } else { r.n }) {
+                        if let Some(n) = shown.get_mut(l) {
+                            *n += 1;
                         }
+                    }
+                    for (l, n) in shown.into_iter().enumerate().filter(|&(_, n)| n != 1) {
+                        problems.push(format!("side {side} line {l} x{n}"));
                     }
                 }
                 for (pi, p) in v.peers.iter().enumerate() {
