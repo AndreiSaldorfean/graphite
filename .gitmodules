@@ -1,3 +1,0 @@
-[submodule "deps/tree-diff"]
-	path = deps/tree-diff
-	url = git@github.com:AndreiSaldorfean/tree-diff.git
