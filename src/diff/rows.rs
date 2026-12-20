@@ -275,11 +275,14 @@ mod history {
                 let rows = super::build(&v);
                 let mut problems = Vec::new();
                 for (side, len) in [(0, v.old_lines.len()), (1, v.new_lines.len())] {
-                    for l in 0..len {
-                        let n = rows.iter().filter(|r| (if side == 0 { r.o } else { r.n }) == Some(l)).count();
-                        if n != 1 {
-                            problems.push(format!("side {side} line {l} x{n}"));
+                    let mut shown = vec![0; len];
+                    for l in rows.iter().filter_map(|r| if side == 0 { r.o } else { r.n }) {
+                        if let Some(n) = shown.get_mut(l) {
+                            *n += 1;
                         }
+                    }
+                    for (l, n) in shown.into_iter().enumerate().filter(|&(_, n)| n != 1) {
+                        problems.push(format!("side {side} line {l} x{n}"));
                     }
                 }
                 for (pi, p) in v.peers.iter().enumerate() {

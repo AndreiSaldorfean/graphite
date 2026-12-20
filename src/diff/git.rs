@@ -635,3 +635,26 @@ mod tests {
         assert_eq!(side_path("/dev/null"), None);
     }
 }
+
+#[cfg(test)]
+mod timing {
+    /// GRAPHITE_TIME=<repo> cargo test --release timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn views_per_commit() {
+        let Ok(path) = std::env::var("GRAPHITE_TIME") else { return };
+        let repo = git2::Repository::open(&path).unwrap();
+        let mut walk = repo.revwalk().unwrap();
+        walk.push_head().unwrap();
+        let git = super::Git::new(&path);
+        for id in walk.take(300).flatten() {
+            let Ok(p) = repo.find_commit(id).and_then(|c| c.parent_id(0)) else { continue };
+            let t = std::time::Instant::now();
+            let v = super::views(&git, &[&p.to_string(), &id.to_string()], None, &super::NewSide::Rev(id.to_string())).unwrap();
+            let lines: usize = v.iter().map(|f| f.old_lines.len() + f.new_lines.len()).sum();
+            if t.elapsed().as_millis() > 300 {
+                println!("{} {:?} files {} lines {lines}", &id.to_string()[..8], t.elapsed(), v.len());
+            }
+        }
+    }
+}
