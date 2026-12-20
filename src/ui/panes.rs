@@ -96,6 +96,8 @@ enum Op {
     Unstage(Vec<FileSel>),
     Discard(Vec<FileSel>),
     Toggle(String),
+    /// open the File map tab
+    OpenFileMap,
 }
 
 fn paths(files: &[FileSel], source: Source) -> Vec<String> {
@@ -233,6 +235,7 @@ impl State {
                         }
                     }
                 }
+                Op::OpenFileMap => self.open_file_map(),
                 Op::Toggle(key) => {
                     if !self.collapsed.remove(&key) {
                         self.collapsed.insert(key);
@@ -499,7 +502,7 @@ impl State {
                     let selected = self.merge_path.as_deref() == Some(f.path.as_str());
                     let dirty = self.merges.get(&f.path).is_some_and(|m| m.dirty());
                     let name = format!("{}{}", file_name(&f.path), if dirty { " ●" } else { "" });
-                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: Some(c.deleted), moved: false });
+                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: Some(c.deleted) });
                     if resp.clicked() {
                         ops.push(Op::OpenMerge(f.path.clone()));
                     }
@@ -925,6 +928,13 @@ impl State {
             ops.push(Op::Toggle(key.into()));
         }
         if open {
+            // Code movement, for a commit that moves code (no row while
+            // it's being looked at)
+            if let Some(n) = self.analyses.ready(Source::Commit(id)).map(|v| v.move_count()).filter(|&n| n > 0)
+                && widgets::file_map_row(ui, n, self.focused_tab == Some(Tab::FileMap), true).on_hover_text("The code this commit moves: where each block was, and where it went").clicked()
+            {
+                ops.push(Op::OpenFileMap);
+            }
             self.file_rows(ui, &self.files, Source::Commit(id), key, &[], focused, &[], None, ops, order);
         }
     }
@@ -932,9 +942,6 @@ impl State {
     /// Files as a list (name, then the folder dimmed) or as a folder tree.
     #[allow(clippy::too_many_arguments)]
     fn file_rows(&self, ui: &mut Ui, files: &[ChangedFile], source: Source, key: &str, actions: &[(Icon, &str)], focused: bool, unsaved: &[String], accent: Option<Color32>, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        // files with moved code, once git diff has looked at them
-        let views = self.analyses.ready(source).cloned();
-        let moved = views.as_ref().map(|v| v.moved_files()).unwrap_or_default();
         let mut row = |ui: &mut Ui, f: &ChangedFile, depth: usize, detail: &str, order: &mut Vec<FileSel>, ops: &mut Vec<Op>| {
             let sel = FileSel { source, path: f.path.clone() };
             let selected = self.file.as_ref() == Some(&sel) || self.picked.contains(&sel);
@@ -942,12 +949,7 @@ impl State {
             if source == Source::Unstaged && unsaved.contains(&f.path) {
                 name.push_str(" ●");
             }
-            let moves = moved.get(f.path.as_str()).copied();
-            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent, moved: moves.is_some() });
-            let resp = match moves {
-                Some(n) => resp.on_hover_text(format!("⇄ code moved {} this file ({n} {})", if f.status == 'D' { "out of" } else { "into or out of" }, if n == 1 { "block" } else { "blocks" })),
-                None => resp,
-            };
+            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
             // buttons and the menu act on the selection when this row is in it
             let targets = || self.targets(Some(&sel));
             match (source, action) {
@@ -1798,7 +1800,10 @@ impl State {
                 item(None, Some(color), &format!("{n} {word}"), c.fg);
             }
         }
-        let status = self.diff.as_ref().map(|(_, d)| d.status());
+        let status = match (&self.file_map, self.focused_tab) {
+            (Some((_, m)), Some(Tab::FileMap)) => Some(m.status()),
+            _ => self.diff.as_ref().map(|(_, d)| d.status()),
+        };
         if let Some(s) = &status {
             if !s.mode.is_empty() {
                 item(None, None, &format!("-- {} --", s.mode), c.fg);

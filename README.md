@@ -15,10 +15,12 @@
 
 ## 📌 Description
 
-**graphite** is a fast, native git viewer written in **Rust**. Its diffs come
-from plain `git diff`, and moved code from git's own `--color-moved`: code
-moved within a file or to another one shows up as a move, next to where it
-went, instead of an unrelated deletion and insertion.
+**graphite** is a fast, native git viewer written in **Rust**: diffs are plain
+line diffs that read like VS Code's, and moved code has its own place, the
+**Code movement** tab: the same diff with each moved block outlined and
+joined by a ribbon to where it went, instead of an unrelated deletion and
+insertion. Moves are found on lines, so they work for any language or text
+file; tree-sitter only colours the hunks (and never parses whole files).
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -30,9 +32,8 @@ staging, unstaging, discarding, editing and amending.
 ## 🚀 Features
 
 - Commit graph of all branches; click a commit or a stash to see its changes
-- Side-by-side diffs from `git diff`: moves across and within files (git's
-  `--color-moved`, re-indented code included), changed words highlighted,
-  whitespace-only changes marked as such, syntax colours from tree-sitter
+- Side-by-side line diffs (patience, like VS Code): changed lines that are
+  alike sit side by side with the words that differ marked
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
   single changes
 - **Vim keys** in the diff view: motions, counts, operators (`d c y`), insert
@@ -68,10 +69,17 @@ staging, unstaging, discarding, editing and amending.
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
   leave its own inline notes.
-- Moved code shown as moved whatever the language, within a file or across
-  files, wherever git's `--color-moved` sees it (blocks of 20 letters and
-  digits or more, indentation may change); **⇄ Moved Code** in the graph
+- Moved code found whatever the language, within a file or across files,
+  also when it changed a little on the way; **⇄ Moved Code** in the graph
   lists only the commits that move code
+- **Code movement** (first row of the files of a commit that moves code;
+  the Diff tab itself shows moved code as plain deletions and additions):
+  the file's diff with the moved code outlined in purple and joined by
+  ribbons across the gap; removed code that came back as one hunk gets one
+  ribbon that splits towards where it was. Click a ribbon and the old pane
+  slides so the code sits side by side with where it went; Esc puts the
+  panes level. **Colour each move** (or `t`) gives every move its own
+  colour, to follow reordered code
 - **Repositories**: every git repository under a folder, as a folder tree
   (repositories inside repositories too). Picking one, with a click or by
   moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
@@ -93,6 +101,7 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
+| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move, side by side; click a ribbon: side by side, again: level; `Esc` level; `t` colour each move; `Enter` open the move's new place in the Diff tab; the diff's own keys scroll |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
 | Anywhere | `F5` reload |
 
@@ -118,12 +127,13 @@ it.
 ## 🛠️ Build
 
 ```sh
-git clone git@github.com:AndreiSaldorfean/graphite.git
+git clone --recursive git@github.com:AndreiSaldorfean/graphite.git
 cd graphite
 cargo run --release -- /path/to/a/repo
 ```
 
-graphite runs `git` for its diffs, so git needs to be on your PATH.
+tree-diff is a git submodule in `deps/tree-diff`; if you cloned without
+`--recursive`, run `git submodule update --init`.
 
 To install it with its icon and launcher entry (Linux):
 

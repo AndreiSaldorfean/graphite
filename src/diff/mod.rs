@@ -1,7 +1,11 @@
-//! Side-by-side diffs from plain `git diff`, moves from `--color-moved`.
+//! Side-by-side line diffs from plain `git diff`, and the moved code
+//! between them from `--color-moved`.
 
 pub mod analysis;
+pub mod file_map;
 pub mod git;
+pub mod highlight;
+pub mod map;
 pub mod model;
 pub mod moved;
 pub mod rows;

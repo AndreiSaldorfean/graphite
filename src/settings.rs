@@ -57,6 +57,8 @@ pub struct Settings {
     /// the folder the Repositories pane lists (empty: the current
     /// repository's parent folder)
     pub repos_root: String,
+    /// the File map gives every move its own colour
+    pub file_map_colours: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             blame: false,
             assistant: Default::default(),
             repos_root: String::new(),
+            file_map_colours: false,
         }
     }
 }

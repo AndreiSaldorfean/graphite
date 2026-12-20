@@ -2,7 +2,7 @@
 //! keys, save the window as a PPM image and quit.
 //!
 //! GRAPHITE_SHOT=out.ppm GRAPHITE_COMMIT=<rev> [GRAPHITE_FILE=<path>] [GRAPHITE_KEYS=']c<C-d>']
-//! [GRAPHITE_MOVED=1: open the popup of the file's first cross-file move]
+//! [GRAPHITE_FILEMAP=1: open the File map tab of the commit; GRAPHITE_MAP_KEYS=']m]m': keys for it]
 
 use eframe::egui::{self, ViewportCommand};
 
@@ -12,7 +12,6 @@ pub struct Shot {
     pub commit: String,
     pub file: Option<String>,
     keys: Option<String>,
-    moved: bool,
     out: String,
     frames: u32,
     started: Option<std::time::Instant>,
@@ -27,7 +26,6 @@ impl Shot {
             commit: var("GRAPHITE_COMMIT").unwrap_or_else(|| "HEAD".into()),
             file: var("GRAPHITE_FILE"),
             keys: var("GRAPHITE_KEYS"),
-            moved: var("GRAPHITE_MOVED").is_some(),
             frames: 0,
             started: None,
             requested: false,
@@ -42,12 +40,9 @@ impl Shot {
                 if let Some(keys) = self.keys.take() {
                     diff.queue_keys(&keys);
                 }
-                if self.moved && diff.open_first_move() {
-                    self.moved = false;
-                }
             }
             // keys wait for the diff view; without keys, shoot anyway
-            None if self.keys.is_some() || self.moved => return,
+            None if self.keys.is_some() => return,
             None => {}
         }
         // let focus, layout and any re-analysis settle

@@ -19,6 +19,19 @@ All notable changes to graphite are listed here. The format follows
   The tree-diff submodule is gone: a plain `git clone` builds.
 
 ### Added
+- **Code movement** tab: the file's diff, side by side, with the code that
+  moved outlined in purple and joined across the gap by ribbons. Where the
+  removed code was two hunks and came back as one, the ribbon is one band
+  at the added hunk that splits towards the two removed ones. Click a
+  ribbon (or step with `]m` / `[m`) and the old pane slides so the code
+  sits side by side with where it went; click it again or press Esc and
+  the panes are level. A move to another file ends in the gap with that
+  file's name; click it again to go there. The bar names what moved
+  (tree-sitter, from the moved lines alone: "link_send, link_stats") and
+  where. Moves are found on lines, whatever the language, also between
+  files and when the code changed a little on the way. Opens from a
+  **Code movement · N moves** row above the files of a commit that moves
+  code.
 - **Repositories** pane (first in the activity bar): the git repositories
   under a folder as a tree that folds by folder, with a filter. Click a
   repository, or move onto it with `↑ ↓` / `j k`, and it becomes the working
@@ -54,6 +67,30 @@ All notable changes to graphite are listed here. The format follows
   (prompt on stdin, answer on stdout). Its button opens a chat beside the
   diff that reviews the branch with your notes in mind, summarizes it, and
   can leave its own inline comments and tasks.
+
+### Changed
+- **Colour each move** in the Code movement tab (a toggle in its header, or `t`;
+  remembered): every move gets its own colour on its ribbon and outlines,
+  so reordered functions are easy to follow. Off, moves stay purple.
+- tree-sitter parses only the hunks, never a whole file: changed lines
+  (and the merge editor's changed chunks) are coloured, unchanged lines are
+  plain text. Opening a big file's diff no longer parses all of it.
+- Moves come from one place: the line-based finder the **⇄ Moved Code**
+  filter already used. tree-sitter no longer decides what moved (it only
+  colours the changed code), so the Code movement tab and the commit list
+  agree, and moves of code no parser understands (macros, `#ifdef`s,
+  config files) are found too. Moves are no longer named after functions,
+  and very small blocks or code identical to other code nearby are not
+  reported as moves.
+- The diff is a plain line diff (patience, like VS Code and `git diff
+  --patience`) instead of tree-diff's alignment by functions: changed lines
+  pair up by how alike they are, unlike ones stand alone, and only the
+  words that differ are marked. Whitespace-only and re-flowed lines are no
+  longer told apart.
+- Moves live in the Code movement tab only: the diff shows moved code as deleted
+  where it was and added where it went, like any diff. The peek at a move's
+  other end, the "⇄ moved to …" chips, the purple moved rows and the purple
+  ⇄ file names are gone.
 
 ## [0.5.0] - 2026-12-11
 

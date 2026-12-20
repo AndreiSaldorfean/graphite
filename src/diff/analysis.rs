@@ -1,7 +1,9 @@
-//! Runs `git diff` on background threads so the window stays responsive.
+//! Diffs changesets on background threads so the window stays responsive.
 //!
-//! A whole changeset is analysed at once (that is how moves between files
-//! are found) and the views of all its files are kept, so switching files is
+//! Each file's diff is git's (`git`); tree-sitter colours its hunks (only
+//! those lines are parsed, see `highlight`). Moved code is git's
+//! `--color-moved`, across the whole changeset at once (that is how moves
+//! between files are found), see `map`. The views of all its files are kept, so switching files is
 //! instant. Commits never change; local changes are re-analysed on request
 //! (after staging, saving, typing), and the previous result stays on screen
 //! until the new one arrives.
@@ -12,9 +14,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use git2::{Oid, Repository};
-
-use super::git::{Git, NewSide, views};
-use super::model::FileView;
+use super::git::{Changeset, Git, NewSide, changeset};
+use super::model::{Block, FileView, Seg};
 
 /// What a diff compares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,24 +33,16 @@ pub enum Source {
 pub struct Views {
     pub old_label: String,
     pub new_label: String,
+    /// each file's line diff, highlighted (changeset order)
     pub files: Vec<FileView>,
+    /// the code that moved (the File map and its move view)
+    pub map: super::map::FileMap,
 }
 
 impl Views {
-    /// The paths (either side) of files with code moved into or out of them,
-    /// with how many moved blocks each has.
-    pub fn moved_files(&self) -> std::collections::HashMap<&str, usize> {
-        let mut out = std::collections::HashMap::new();
-        for f in &self.files {
-            let n = f.blocks.iter().filter(|b| b.k == "mov").count();
-            if n == 0 {
-                continue;
-            }
-            for p in [&f.new_path, &f.old_path].into_iter().flatten() {
-                out.insert(p.as_str(), n);
-            }
-        }
-        out
+    /// How many moves the File map lists.
+    pub fn move_count(&self) -> usize {
+        self.map.moves().len()
     }
 
     pub fn find(&self, path: &str) -> Option<usize> {
@@ -149,23 +142,23 @@ fn run(git_dir: &PathBuf, source: Source, overrides: Vec<(String, String)>) -> a
     let repo = Repository::open(git_dir)?;
     let git = Git::new(repo.workdir().unwrap_or(repo.path()));
     let short = |id: Oid| id.to_string()[..10].to_string();
-    let (old_label, new_label, files) = match source {
+    let (old_label, new_label, cs) = match source {
         Source::Commit(id) => {
             let commit = repo.find_commit(id)?;
             let parent = match commit.parent_id(0) {
                 Ok(p) => p.to_string(),
                 Err(_) => EMPTY_TREE.to_string(),
             };
-            (format!("{}^", short(id)), short(id), views(&git, &[&parent, &id.to_string()], None, &NewSide::Rev(id.to_string()))?)
+            (format!("{}^", short(id)), short(id), changeset(&git, &[&parent, &id.to_string()], None, &NewSide::Rev(id.to_string()))?)
         }
-        Source::Compare(old, new) => (name_of(&repo, old), name_of(&repo, new), views(&git, &[&old.to_string(), &new.to_string()], None, &NewSide::Rev(new.to_string()))?),
+        Source::Compare(old, new) => (name_of(&repo, old), name_of(&repo, new), changeset(&git, &[&old.to_string(), &new.to_string()], None, &NewSide::Rev(new.to_string()))?),
         Source::Staged => {
             let old = if repo.head().ok().and_then(|h| h.peel_to_commit().ok()).is_some() { "HEAD" } else { "(empty)" };
-            (old.to_string(), "index".to_string(), views(&git, &["--cached"], None, &NewSide::Index)?)
+            (old.to_string(), "index".to_string(), changeset(&git, &["--cached"], None, &NewSide::Index)?)
         }
         Source::Unstaged => ("index".to_string(), "working tree".to_string(), unstaged(&git, &repo.path().join("index"), &overrides)?),
     };
-    Ok(Views { old_label, new_label, files })
+    Ok(build(old_label, new_label, cs))
 }
 
 /// git's empty tree, the old side of a root commit.
@@ -176,7 +169,7 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// tracked files only, so a copy of the index is given the rest: untracked
 /// files as intent-to-add, or, with overrides, the whole working tree as a
 /// tree to compare the index with.
-fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) -> anyhow::Result<Vec<FileView>> {
+fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) -> anyhow::Result<Changeset> {
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -196,11 +189,11 @@ fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) 
     if overrides.is_empty() {
         let untracked = git.run(&["ls-files", "-z", "--others", "--exclude-standard"], None, None)?;
         if untracked.is_empty() {
-            return views(git, &[], None, &NewSide::Worktree);
+            return changeset(git, &[], None, &NewSide::Worktree);
         }
         let t = temp()?;
         git.run(&["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&t.0), Some(&untracked))?;
-        return views(git, &[], Some(&t.0), &NewSide::Worktree);
+        return changeset(git, &[], Some(&t.0), &NewSide::Worktree);
     }
     let t = temp()?;
     git.run(&["add", "--all"], Some(&t.0), None)?;
@@ -212,7 +205,91 @@ fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) 
     }
     let tree = String::from_utf8_lossy(&git.run(&["write-tree"], Some(&t.0), None)?).trim().to_string();
     // the tree against the index, reversed: the index against the tree
-    views(git, &["-R", "--cached", &tree], None, &NewSide::Rev(tree.clone()))
+    changeset(git, &["-R", "--cached", &tree], None, &NewSide::Rev(tree.clone()))
+}
+
+/// The views of a changeset: each file's line diff (git's), its changed
+/// lines paired up and coloured, and the moves across all of them.
+pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
+    use rayon::prelude::*;
+    let map = super::map::FileMap::of(&cs.files, &cs.moves);
+    let files = cs
+        .files
+        .par_iter()
+        .map(|f| {
+            let mut diff = plain_diff(f);
+            super::highlight::hunks(&mut diff);
+            diff
+        })
+        .collect();
+    Views { old_label, new_label, files, map }
+}
+
+/// A file's line diff from git's: each of git's changes (histogram, see
+/// `git`) re-paired, so changed lines that are alike sit side by side with
+/// the words that differ marked, and lines with nothing alike on the other
+/// side stand alone (any diff marks the lines carry are dropped). No
+/// labels, no moves (the Code movement tab has those).
+pub fn plain_diff(f: &FileView) -> FileView {
+    use super::moved::{ALIKE, Word, likeness, plain, refine, squash, tag_words, word_ops};
+    let text = |l: &Vec<Seg>| l.iter().map(|s| s.0.as_str()).collect::<String>();
+    let (a, b): (Vec<String>, Vec<String>) = (f.old_lines.iter().map(text).collect(), f.new_lines.iter().map(text).collect());
+    let mut old_lines: Vec<Vec<Seg>> = f.old_lines.iter().map(|l| plain(l)).collect();
+    let mut new_lines: Vec<Vec<Seg>> = f.new_lines.iter().map(|l| plain(l)).collect();
+    let block = |k: &'static str, o: Option<[usize; 2]>, n: Option<[usize; 2]>| Block { k, o, n, change: None };
+    let mut blocks = Vec::new();
+    for g in &f.blocks {
+        if g.k == "eq" {
+            blocks.push(block("eq", g.o, g.n));
+            continue;
+        }
+        let range = |r: Option<[usize; 2]>| r.map_or(0..0, |r| r[0]..r[1]);
+        let (ra, rb) = (range(g.o), range(g.n));
+        // the changed run: line by line, then re-paired by likeness
+        let n = ra.len().max(rb.len());
+        let rows: Vec<(Option<usize>, Option<usize>)> = (0..n).map(|i| ((i < ra.len()).then_some(ra.start + i), (i < rb.len()).then_some(rb.start + i))).collect();
+        let rows = refine(rows, &|l| a[l].clone(), &|l| b[l].clone());
+        // a pair that isn't alike is a removal and an addition
+        let rows: Vec<(Option<usize>, Option<usize>)> = rows
+            .into_iter()
+            .flat_map(|r| match r {
+                (Some(x), Some(y)) if likeness(&a[x], &b[y]) < ALIKE && squash(&a[x]) != squash(&b[y]) => vec![(Some(x), None), (None, Some(y))],
+                r => vec![r],
+            })
+            .collect();
+        // runs of the same shape (both sides / old only / new only) are blocks
+        let mut i = 0;
+        while i < rows.len() {
+            let shape = (rows[i].0.is_some(), rows[i].1.is_some());
+            let mut j = i + 1;
+            while j < rows.len() && (rows[j].0.is_some(), rows[j].1.is_some()) == shape {
+                j += 1;
+            }
+            let span = |v: Vec<usize>| v.first().map(|&s| [s, v[v.len() - 1] + 1]);
+            let (o, n) = (span(rows[i..j].iter().filter_map(|r| r.0).collect()), span(rows[i..j].iter().filter_map(|r| r.1).collect()));
+            blocks.push(block("chg", o, n));
+            i = j;
+        }
+        // the words that differ in each pair
+        for r in &rows {
+            if let (Some(x), Some(y)) = *r {
+                let (wa, wb) = word_ops(&a[x], &b[y]);
+                let side = |r: Vec<super::moved::WordRange>, w: Word| r.into_iter().map(|(s, e, k)| (s, e, if k == Word::Rep { w } else { k })).collect::<Vec<_>>();
+                old_lines[x] = tag_words(&old_lines[x], &side(wa, Word::Del));
+                new_lines[y] = tag_words(&new_lines[y], &side(wb, Word::Ins));
+            }
+        }
+    }
+    FileView {
+        old_path: f.old_path.clone(),
+        new_path: f.new_path.clone(),
+        status: f.status,
+        language: f.language,
+        old_lines,
+        new_lines,
+        blocks,
+        annotations: Vec::new(),
+    }
 }
 
 /// A branch or tag at `id` (local branches first), else the short hash.
@@ -245,16 +322,133 @@ pub fn name_of(repo: &Repository, id: Oid) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::diff::map::tests::{B, KEEP};
 
-    fn git(dir: &std::path::Path, args: &[&str]) {
+    /// Runs git in `dir` (as a test user).
+    pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    fn text(lines: &[Vec<super::super::model::Seg>]) -> Vec<String> {
-        lines.iter().map(|l| l.iter().map(|s| s.0.as_str()).collect()).collect()
+    /// A repository whose first commit has `old` (path, text) and whose
+    /// second has `new`; (its folder, old commit, new commit).
+    pub(crate) fn repo_of(old: &[(&str, &str)], new: &[(&str, &str)]) -> (std::path::PathBuf, String, String) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("graphite-changeset-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        let commit = |files: &[(&str, &str)]| {
+            git(&dir, &["rm", "-rq", "--cached", "--ignore-unmatch", "."]);
+            for e in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name() != ".git") {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+            for (p, t) in files {
+                std::fs::write(dir.join(p), t).unwrap();
+            }
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", "c", "--allow-empty"]);
+            git(&dir, &["rev-parse", "HEAD"])
+        };
+        let (a, b) = (commit(old), commit(new));
+        (dir, a, b)
+    }
+
+    /// git's changeset of `old` -> `new` (path, text).
+    fn changeset_of(old: &[(&str, &str)], new: &[(&str, &str)]) -> Changeset {
+        let (dir, a, b) = repo_of(old, new);
+        let cs = changeset(&Git::new(&dir), &[&a, &b], None, &NewSide::Rev(b.clone())).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        cs
+    }
+
+    /// The views of `old` -> `new` (path, text), from git.
+    pub(crate) fn views_of(old: &[(&str, &str)], new: &[(&str, &str)]) -> Views {
+        build("1234567890^".into(), "1234567890".into(), changeset_of(old, new))
+    }
+
+    /// git's line diff of one file, these old and new lines (no colours).
+    fn view(old: &[&str], new: &[&str]) -> FileView {
+        let text = |v: &[&str]| v.iter().map(|l| format!("{l}\n")).collect::<String>();
+        changeset_of(&[("f.txt", &text(old))], &[("f.txt", &text(new))]).files.remove(0)
+    }
+
+    fn text(l: &[Seg]) -> String {
+        l.iter().map(|s| s.0.as_str()).collect()
+    }
+
+    /// Every line of both sides in exactly one block, in order; equal blocks
+    /// really equal.
+    fn check(p: &FileView) {
+        for (side, len) in [(0, p.old_lines.len()), (1, p.new_lines.len())] {
+            let mut next = 0;
+            for b in &p.blocks {
+                assert!(b.k == "eq" || b.k == "chg", "{:?}", b.k);
+                if let Some([s, e]) = if side == 0 { b.o } else { b.n } {
+                    assert_eq!(s, next, "{:?}", p.blocks);
+                    next = e;
+                }
+            }
+            assert_eq!(next, len);
+        }
+        for b in p.blocks.iter().filter(|b| b.k == "eq") {
+            let (o, n) = (b.o.unwrap(), b.n.unwrap());
+            for k in 0..o[1] - o[0] {
+                assert_eq!(text(&p.old_lines[o[0] + k]), text(&p.new_lines[n[0] + k]));
+            }
+        }
+    }
+
+    #[test]
+    fn moved_code_is_a_line_diff_in_the_diff_and_a_move_in_the_map() {
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let v = views_of(&[("a.c", &format!("{KEEP}\n{B}")), ("b.c", c)], &[("a.c", KEEP), ("b.c", &format!("{c}\n{B}"))]);
+        assert_eq!(v.map.moves().len(), 1, "the map has the move");
+        for f in &v.files {
+            assert!(f.annotations.is_empty());
+            check(f);
+        }
+        // the function left a.c: deleted lines, nothing opposite
+        let a_c = &v.files[v.find("a.c").unwrap()];
+        assert!(a_c.blocks.iter().any(|b| b.k == "chg" && b.o.is_some() && b.n.is_none()));
+        // only the hunks are coloured (parsed on their own): b()'s removed
+        // lines are, keep()'s unchanged ones aren't
+        let coloured = |l: &[Seg]| l.iter().any(|s| !s.2.is_empty());
+        assert!(coloured(&a_c.old_lines[5]), "{:?}", a_c.old_lines[5]);
+        assert!(a_c.old_lines[..4].iter().all(|l| !coloured(l)), "{:?}", &a_c.old_lines[..4]);
+        assert_eq!(a_c.language, Some("c"));
+    }
+
+    #[test]
+    fn an_edited_line_marks_only_its_changed_word() {
+        let p = plain_diff(&view(&["a", "    return -ENOSPC;", "b"], &["a", "    return -EOVERFLOW;", "b"]));
+        check(&p);
+        assert_eq!(p.blocks.iter().map(|b| (b.k, b.o, b.n)).collect::<Vec<_>>(), [("eq", Some([0, 1]), Some([0, 1])), ("chg", Some([1, 2]), Some([1, 2])), ("eq", Some([2, 3]), Some([2, 3]))]);
+        let marked = |l: &[Seg], c: &str| l.iter().filter(|s| s.1 == c).map(|s| s.0.clone()).collect::<Vec<_>>();
+        assert_eq!(marked(&p.old_lines[1], "del"), ["ENOSPC"]);
+        assert_eq!(marked(&p.new_lines[1], "ins"), ["EOVERFLOW"]);
+    }
+
+    #[test]
+    fn unlike_lines_are_a_removal_and_an_addition() {
+        let p = plain_diff(&view(&["{", "    alpha = compute(beta, 7);", "}"], &["{", "    log_everything();", "    alpha = compute(beta, 8);", "}"]));
+        check(&p);
+        // the two `alpha` lines side by side, log_everything() alone
+        let side_by_side: Vec<_> = p.blocks.iter().filter(|b| b.k == "chg" && b.o.is_some() && b.n.is_some()).collect();
+        assert_eq!(side_by_side.len(), 1);
+        assert_eq!((side_by_side[0].o, side_by_side[0].n), (Some([1, 2]), Some([2, 3])));
+        assert!(p.blocks.iter().any(|b| b.k == "chg" && b.o.is_none() && b.n == Some([1, 2])));
+        let p = plain_diff(&view(&["x", "alpha = 1;", "y"], &["x", "zzz();", "y"]));
+        check(&p);
+        assert!(p.blocks.iter().all(|b| b.k == "eq" || b.o.is_none() || b.n.is_none()), "{:?}", p.blocks);
+    }
+
+    fn lines(l: &[Vec<Seg>]) -> Vec<String> {
+        l.iter().map(|l| text(l)).collect()
     }
 
     #[test]
@@ -272,20 +466,20 @@ mod tests {
 
         let v = run(&git_dir, Source::Unstaged, Vec::new()).unwrap();
         let a = &v.files[v.find("a.rs").unwrap()];
-        assert_eq!((text(&a.old_lines), text(&a.new_lines)), (vec!["fn a() {}".to_string()], vec!["fn a() { b(); }".to_string()]));
+        assert_eq!((lines(&a.old_lines), lines(&a.new_lines)), (vec!["fn a() {}".to_string()], vec!["fn a() { b(); }".to_string()]));
         let n = &v.files[v.find("new.txt").expect("untracked files show")];
-        assert_eq!((n.old_path.as_deref(), text(&n.new_lines)), (None, vec!["hello".to_string()]));
+        assert_eq!((n.old_path.as_deref(), lines(&n.new_lines)), (None, vec!["hello".to_string()]));
 
         // unsaved text in place of the file on disk
         let v = run(&git_dir, Source::Unstaged, vec![("a.rs".into(), "fn a() { c(); }\n".into())]).unwrap();
         let a = &v.files[v.find("a.rs").unwrap()];
-        assert_eq!((text(&a.old_lines), text(&a.new_lines)), (vec!["fn a() {}".to_string()], vec!["fn a() { c(); }".to_string()]));
+        assert_eq!((lines(&a.old_lines), lines(&a.new_lines)), (vec!["fn a() {}".to_string()], vec!["fn a() { c(); }".to_string()]));
         assert!(v.find("new.txt").is_some());
 
         git(&dir, &["add", "a.rs"]);
         let v = run(&git_dir, Source::Staged, Vec::new()).unwrap();
         assert_eq!(v.files.len(), 1);
-        assert_eq!(text(&v.files[0].new_lines), ["fn a() { b(); }"]);
+        assert_eq!(lines(&v.files[0].new_lines), ["fn a() { b(); }"]);
         let status = std::process::Command::new("git").arg("-C").arg(&dir).args(["status", "--porcelain"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&status.stdout), "M  a.rs\n?? new.txt\n", "the real index is left alone");
         std::fs::remove_dir_all(&dir).unwrap();
