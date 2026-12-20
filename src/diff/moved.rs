@@ -4,8 +4,7 @@
 //! a purple trail from the block to it.
 
 use eframe::egui::{self, Align2, FontId, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use tree_diff::model::Seg;
-use tree_diff::view::{FileView, Peer};
+use super::model::{FileView, Peer, Seg, tag, word_diff};
 
 use super::analysis::Views;
 use super::view::{Palette, seg_job};
@@ -314,72 +313,6 @@ fn plain(segs: &[Seg]) -> Vec<Seg> {
 /// Text without whitespace (moved code is often re-indented).
 fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-/// Code tokens: identifier / number runs, whitespace runs, single other chars.
-fn tokens(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
-    let mut prev: Option<u8> = None;
-    for (i, c) in s.char_indices() {
-        let k = class(c);
-        if prev.is_some_and(|p| p != k || k == 2) {
-            out.push(&s[start..i]);
-            start = i;
-        }
-        prev = Some(k);
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
-}
-
-/// Char ranges `[from, to)` of a line.
-type Spans = Vec<(usize, usize)>;
-
-/// Char ranges of `a` and `b` that differ, token by token.
-fn word_diff(a: &str, b: &str) -> (Spans, Spans) {
-    use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
-    let (ta, tb) = (tokens(a), tokens(b));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
-    let chars = |t: &[&str]| t.iter().map(|x| x.chars().count()).sum::<usize>();
-    let (mut ra, mut rb) = (Vec::new(), Vec::new());
-    for op in capture_diff_slices_deadline(Algorithm::Myers, &ta, &tb, Some(deadline)) {
-        let (tag, oa, ob) = op.as_tag_tuple();
-        if tag != DiffTag::Equal {
-            let blank = |t: &[&str]| t.iter().all(|x| x.trim().is_empty());
-            let (sa, sb) = (&ta[oa.clone()], &tb[ob.clone()]);
-            if !blank(sa) {
-                let from = chars(&ta[..oa.start]);
-                ra.push((from, from + chars(sa)));
-            }
-            if !blank(sb) {
-                let from = chars(&tb[..ob.start]);
-                rb.push((from, from + chars(sb)));
-            }
-        }
-    }
-    (ra, rb)
-}
-
-/// Splits segments so the chars in `ranges` get `class` (the rest "eq").
-fn tag(segs: &[Seg], ranges: &[(usize, usize)], class: &'static str) -> Vec<Seg> {
-    let inside = |i: usize| ranges.iter().any(|&(a, b)| i >= a && i < b);
-    let mut out: Vec<Seg> = Vec::new();
-    let mut i = 0;
-    for (text, _, syn) in segs {
-        for ch in text.chars() {
-            let c = if inside(i) { class } else { "eq" };
-            match out.last_mut() {
-                Some(last) if last.1 == c && last.2 == *syn => last.0.push(ch),
-                _ => out.push((ch.to_string(), c, syn)),
-            }
-            i += 1;
-        }
-    }
-    out
 }
 
 #[cfg(test)]

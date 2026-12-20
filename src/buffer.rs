@@ -1,6 +1,6 @@
 //! An editable text buffer: lines, Vim-style undo groups, and a log of
 //! changed line ranges so the diff view can patch its alignment immediately
-//! (tree-diff re-runs a moment later).
+//! (git diff re-runs a moment later).
 
 use crate::vim::Text;
 

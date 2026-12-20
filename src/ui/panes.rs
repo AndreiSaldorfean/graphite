@@ -932,7 +932,7 @@ impl State {
     /// Files as a list (name, then the folder dimmed) or as a folder tree.
     #[allow(clippy::too_many_arguments)]
     fn file_rows(&self, ui: &mut Ui, files: &[ChangedFile], source: Source, key: &str, actions: &[(Icon, &str)], focused: bool, unsaved: &[String], accent: Option<Color32>, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        // files with moved code, once tree-diff has looked at them
+        // files with moved code, once git diff has looked at them
         let views = self.analyses.ready(source).cloned();
         let moved = views.as_ref().map(|v| v.moved_files()).unwrap_or_default();
         let mut row = |ui: &mut Ui, f: &ChangedFile, depth: usize, detail: &str, order: &mut Vec<FileSel>, ops: &mut Vec<Op>| {

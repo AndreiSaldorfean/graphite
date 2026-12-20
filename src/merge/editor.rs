@@ -9,7 +9,7 @@
 //! conflicts to the ones in the result.
 
 use eframe::egui::{self, Align2, Color32, EventFilter, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
-use tree_diff::model::Seg;
+use crate::diff::model::Seg;
 
 use super::{Chunk, ChunkKind, Region, Take, diff3, regions, resolve};
 use crate::buffer::{Buffer, Lines};
@@ -63,24 +63,13 @@ pub struct MergeEditor {
     queued: Vec<Key>,
 }
 
-/// Syntax-highlighted lines of a file (tree-diff's highlighter).
+/// Syntax-highlighted lines of a file.
 fn highlight(path: &str, text: &str, count: usize) -> Vec<Vec<Seg>> {
-    use tree_diff::engine::{Options, analyze};
-    use tree_diff::source::{Input, Pair, Side};
-    use tree_diff::view::build_views;
-    let plain = |l: &str| vec![(l.to_string(), "eq", "")];
-    let input = Input { old_label: String::new(), new_label: String::new(), pairs: vec![Pair { old: None, new: Some(Side { path: path.to_string(), content: text.to_string() }) }] };
-    let mut out: Vec<Vec<Seg>> = build_views(&analyze(input, &Options::default()), &[]).into_iter().next().map(|v| v.new_lines).unwrap_or_default();
-    for line in &mut out {
-        for s in line.iter_mut() {
-            s.1 = "eq";
-            s.0 = s.0.trim_end_matches(['\n', '\r']).to_string();
-        }
-    }
+    let mut out: Vec<Vec<Seg>> = crate::syntax::highlight(path, text).into_iter().map(|l| l.into_iter().map(|(t, syn)| (t, "eq", syn)).collect()).collect();
     let lines = Lines::split(text).lines;
     out.truncate(count);
     while out.len() < count {
-        out.push(plain(lines.get(out.len()).map_or("", |s| s.as_str())));
+        out.push(vec![(lines.get(out.len()).cloned().unwrap_or_default(), "eq", "")]);
     }
     out
 }

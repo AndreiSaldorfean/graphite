@@ -1,5 +1,5 @@
 //! graphite: a git viewer — commit graph, stashes, local changes with
-//! staging, tree-diff powered side-by-side diffs editable with Vim keys,
+//! staging, side-by-side diffs from git (moves from --color-moved) editable with Vim keys,
 //! and (later) a merge resolver.
 
 mod app;
@@ -15,6 +15,7 @@ mod repos;
 mod review;
 mod search;
 mod settings;
+mod syntax;
 mod ui;
 mod vim;
 

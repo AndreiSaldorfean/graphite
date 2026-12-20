@@ -1,7 +1,7 @@
-//! Which commits move code: each commit's files against its first parent's,
-//! through tree-diff's line-level move finder (no parsing, whatever the
-//! language), on background threads. Commits never change, so what's found
-//! is kept in `.git/graphite/moves` and only new commits are ever scanned.
+//! Which commits move code: each commit against its first parent, through
+//! `git diff --color-moved` (whatever the language), on background threads.
+//! Commits never change, so what's found is kept in
+//! `.git/graphite/moved-git` and only new commits are ever scanned.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use git2::{Delta, DiffFindOptions, Oid, Repository};
-use tree_diff::linemove::{Lines, changed_lines, find};
+use git2::{Oid, Repository};
+
+use crate::diff::git::{Git, count_moves};
 
 /// The code a commit moves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,8 +25,6 @@ pub struct MoveInfo {
     pub across: bool,
 }
 
-/// Files bigger than this aren't looked at (generated tables, minified code).
-const MAX_FILE: usize = 2 << 20;
 /// Commits touching more files than this are skipped (vendor drops, imports).
 const MAX_FILES: usize = 400;
 
@@ -40,46 +39,9 @@ fn scan(repo: &Repository, id: Oid) -> Option<MoveInfo> {
     if commit.parent_count() != 1 {
         return None;
     }
-    let (new_tree, old_tree) = (commit.tree().ok()?, commit.parent(0).ok()?.tree().ok()?);
-    let mut diff = repo.diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None).ok()?;
-    diff.find_similar(Some(DiffFindOptions::new().renames(true))).ok()?;
-    if diff.deltas().len() > MAX_FILES {
-        return None;
-    }
-    let text = |oid: Oid| -> Option<String> {
-        let blob = repo.find_blob(oid).ok()?;
-        (!blob.is_binary() && blob.size() <= MAX_FILE).then(|| String::from_utf8_lossy(blob.content()).into_owned())
-    };
-    let (mut old, mut new, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
-    for d in diff.deltas() {
-        let o = match d.status() {
-            Delta::Added | Delta::Untracked => None,
-            _ => text(d.old_file().id()),
-        };
-        let n = match d.status() {
-            Delta::Deleted => None,
-            _ => text(d.new_file().id()),
-        };
-        let oi = o.map(|t| {
-            old.push(Lines::of_text(&t));
-            old.len() - 1
-        });
-        let ni = n.map(|t| {
-            new.push(Lines::of_text(&t));
-            new.len() - 1
-        });
-        if oi.is_some() || ni.is_some() {
-            pairs.push((oi, ni));
-        }
-    }
-    let changed = changed_lines(&old, &new, &pairs);
-    let none = |ls: &[Lines]| ls.iter().map(|l| vec![false; l.keys.len()]).collect::<Vec<_>>();
-    let found = find(&old, &new, changed, &none(&old), &none(&new));
-    Some(MoveInfo {
-        moves: found.len() as u32,
-        lines: found.iter().map(|m| m.rows.iter().filter(|r| r[0].is_some()).count() as u32).sum(),
-        across: found.iter().any(|m| pairs.iter().all(|&(o, n)| o != Some(m.old_file) || n != Some(m.new_file))),
-    })
+    let git = Git::new(repo.workdir().unwrap_or(repo.path()));
+    let (moves, lines, across) = count_moves(&git, &commit.parent_id(0).ok()?.to_string(), &id.to_string(), MAX_FILES).ok()??;
+    Some(MoveInfo { moves, lines, across })
 }
 
 /// The scan of the commits in the graph, as it goes.
@@ -102,7 +64,7 @@ impl Drop for Scanner {
 impl Scanner {
     /// Starts scanning `commits` (those not in the cache yet).
     pub fn start(git_dir: &Path, commits: &[Oid], repaint: impl Fn() + Send + Sync + 'static) -> Self {
-        let cache_file = Some(git_dir.join("graphite").join("moves"));
+        let cache_file = Some(git_dir.join("graphite").join("moved-git"));
         let found = cache_file.as_deref().map(load).unwrap_or_default();
         let todo: Vec<Oid> = commits.iter().copied().filter(|c| !found.contains_key(c)).collect();
         let (tx, rx) = channel();

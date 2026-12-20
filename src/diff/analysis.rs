@@ -1,4 +1,4 @@
-//! Runs tree-diff on background threads so the window stays responsive.
+//! Runs `git diff` on background threads so the window stays responsive.
 //!
 //! A whole changeset is analysed at once (that is how moves between files
 //! are found) and the views of all its files are kept, so switching files is
@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use git2::{Oid, Repository};
-use tree_diff::engine::{Options, analyze};
-use tree_diff::source::{Input, RevSpec, load_commit, load_revs};
-use tree_diff::view::{FileView, build_views};
+
+use super::git::{Git, NewSide, views};
+use super::model::FileView;
 
 /// What a diff compares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -147,20 +147,72 @@ impl Analyses {
 
 fn run(git_dir: &PathBuf, source: Source, overrides: Vec<(String, String)>) -> anyhow::Result<Views> {
     let repo = Repository::open(git_dir)?;
-    let input: Input = match source {
-        Source::Commit(id) => load_commit(&repo, &id.to_string(), &[])?,
-        Source::Staged => load_revs(&repo, &RevSpec { staged: true, ..Default::default() }, &[])?,
-        Source::Unstaged => load_revs(&repo, &RevSpec { unstaged: true, overrides, ..Default::default() }, &[])?,
-        Source::Compare(old, new) => {
-            let mut input = load_revs(&repo, &RevSpec { old: Some(old.to_string()), new: Some(new.to_string()), ..Default::default() }, &[])?;
-            input.old_label = name_of(&repo, old);
-            input.new_label = name_of(&repo, new);
-            input
+    let git = Git::new(repo.workdir().unwrap_or(repo.path()));
+    let short = |id: Oid| id.to_string()[..10].to_string();
+    let (old_label, new_label, files) = match source {
+        Source::Commit(id) => {
+            let commit = repo.find_commit(id)?;
+            let parent = match commit.parent_id(0) {
+                Ok(p) => p.to_string(),
+                Err(_) => EMPTY_TREE.to_string(),
+            };
+            (format!("{}^", short(id)), short(id), views(&git, &[&parent, &id.to_string()], None, &NewSide::Rev(id.to_string()))?)
         }
+        Source::Compare(old, new) => (name_of(&repo, old), name_of(&repo, new), views(&git, &[&old.to_string(), &new.to_string()], None, &NewSide::Rev(new.to_string()))?),
+        Source::Staged => {
+            let old = if repo.head().ok().and_then(|h| h.peel_to_commit().ok()).is_some() { "HEAD" } else { "(empty)" };
+            (old.to_string(), "index".to_string(), views(&git, &["--cached"], None, &NewSide::Index)?)
+        }
+        Source::Unstaged => ("index".to_string(), "working tree".to_string(), unstaged(&git, &repo.path().join("index"), &overrides)?),
     };
-    let (old_label, new_label) = (input.old_label.clone(), input.new_label.clone());
-    let analysis = analyze(input, &Options::default());
-    Ok(Views { old_label, new_label, files: build_views(&analysis, &[]) })
+    Ok(Views { old_label, new_label, files })
+}
+
+/// git's empty tree, the old side of a root commit.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The index against the working tree, untracked files included, and with
+/// `overrides` (unsaved buffers) in place of the files on disk. git diffs
+/// tracked files only, so a copy of the index is given the rest: untracked
+/// files as intent-to-add, or, with overrides, the whole working tree as a
+/// tree to compare the index with.
+fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) -> anyhow::Result<Vec<FileView>> {
+    struct Temp(PathBuf);
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("lock"));
+        }
+    }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = || -> anyhow::Result<Temp> {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t = Temp(std::env::temp_dir().join(format!("graphite-index-{}-{n}", std::process::id())));
+        if index.exists() {
+            std::fs::copy(index, &t.0)?;
+        }
+        Ok(t)
+    };
+    if overrides.is_empty() {
+        let untracked = git.run(&["ls-files", "-z", "--others", "--exclude-standard"], None, None)?;
+        if untracked.is_empty() {
+            return views(git, &[], None, &NewSide::Worktree);
+        }
+        let t = temp()?;
+        git.run(&["add", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"], Some(&t.0), Some(&untracked))?;
+        return views(git, &[], Some(&t.0), &NewSide::Worktree);
+    }
+    let t = temp()?;
+    git.run(&["add", "--all"], Some(&t.0), None)?;
+    for (path, content) in overrides {
+        let blob = String::from_utf8_lossy(&git.run(&["hash-object", "-w", "--stdin", &format!("--path={path}")], None, Some(content.as_bytes()))?).trim().to_string();
+        let staged = String::from_utf8_lossy(&git.run(&["ls-files", "-s", "--", path], Some(&t.0), None)?).into_owned();
+        let mode = staged.split(' ').next().filter(|m| m.len() == 6).unwrap_or("100644").to_string();
+        git.run(&["update-index", "--add", "--cacheinfo", &format!("{mode},{blob},{path}")], Some(&t.0), None)?;
+    }
+    let tree = String::from_utf8_lossy(&git.run(&["write-tree"], Some(&t.0), None)?).trim().to_string();
+    // the tree against the index, reversed: the index against the tree
+    views(git, &["-R", "--cached", &tree], None, &NewSide::Rev(tree.clone()))
 }
 
 /// A branch or tag at `id` (local branches first), else the short hash.
@@ -190,4 +242,52 @@ pub fn name_of(repo: &Repository, id: Oid) -> String {
         }
     }
     best.map_or_else(|| id.to_string()[..8].to_string(), |(_, n)| n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn text(lines: &[Vec<super::super::model::Seg>]) -> Vec<String> {
+        lines.iter().map(|l| l.iter().map(|s| s.0.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn local_changes() {
+        let dir = std::env::temp_dir().join(format!("graphite-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+        git(&dir, &["add", "a.rs"]);
+        git(&dir, &["commit", "-qm", "one"]);
+        std::fs::write(dir.join("a.rs"), "fn a() { b(); }\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "hello\n").unwrap();
+        let git_dir = dir.join(".git");
+
+        let v = run(&git_dir, Source::Unstaged, Vec::new()).unwrap();
+        let a = &v.files[v.find("a.rs").unwrap()];
+        assert_eq!((text(&a.old_lines), text(&a.new_lines)), (vec!["fn a() {}".to_string()], vec!["fn a() { b(); }".to_string()]));
+        let n = &v.files[v.find("new.txt").expect("untracked files show")];
+        assert_eq!((n.old_path.as_deref(), text(&n.new_lines)), (None, vec!["hello".to_string()]));
+
+        // unsaved text in place of the file on disk
+        let v = run(&git_dir, Source::Unstaged, vec![("a.rs".into(), "fn a() { c(); }\n".into())]).unwrap();
+        let a = &v.files[v.find("a.rs").unwrap()];
+        assert_eq!((text(&a.old_lines), text(&a.new_lines)), (vec!["fn a() {}".to_string()], vec!["fn a() { c(); }".to_string()]));
+        assert!(v.find("new.txt").is_some());
+
+        git(&dir, &["add", "a.rs"]);
+        let v = run(&git_dir, Source::Staged, Vec::new()).unwrap();
+        assert_eq!(v.files.len(), 1);
+        assert_eq!(text(&v.files[0].new_lines), ["fn a() { b(); }"]);
+        let status = std::process::Command::new("git").arg("-C").arg(&dir).args(["status", "--porcelain"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "M  a.rs\n?? new.txt\n", "the real index is left alone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
