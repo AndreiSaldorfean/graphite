@@ -30,7 +30,6 @@ use crate::vim::{Action, Cursor, Key, Mode, Selection, Vim};
 const OLD: usize = 0;
 const NEW: usize = 1;
 const TAB: usize = 4;
-/// the default room between the panes (for the change buttons)
 const GAP: f32 = 26.0;
 const RULER: f32 = 14.0;
 const SCROLLOFF: f32 = 3.0;
@@ -160,14 +159,6 @@ pub struct DiffView {
     /// the line a right-click menu is open for
     menu_line: Option<(usize, usize)>,
     geometry: Option<Geometry>,
-    /// room between the panes (wider where something is drawn there)
-    pub gap: f32,
-    /// the old pane is drawn this much further down the file than the new
-    /// one (pixels), to set two places side by side; 0: the panes are level
-    pub old_shift: f32,
-    /// scroll rows into view on the next frame, without taking focus:
-    /// (first, last) if they fit, else the third (see `reveal_rows`)
-    scroll_row: Option<(usize, usize, usize)>,
 }
 
 /// What the window's status bar shows for the diff view.
@@ -202,12 +193,11 @@ struct Metrics {
     body: Rect,
     pane_w: f32,
     gutter: f32,
-    gap: f32,
 }
 
 impl Metrics {
     fn pane_x(&self, side: usize) -> f32 {
-        self.body.left() + side as f32 * (self.pane_w + self.gap)
+        self.body.left() + side as f32 * (self.pane_w + GAP)
     }
     fn text_x(&self, side: usize, hscroll: &[f32; 2]) -> f32 {
         self.pane_x(side) + self.gutter - hscroll[side]
@@ -272,9 +262,6 @@ impl DiffView {
             hovered_add: None,
             menu_line: None,
             geometry: None,
-            gap: GAP,
-            old_shift: 0.0,
-            scroll_row: None,
         };
         v.adopt(views, idx, true);
         if v.buf[NEW].lines.is_empty() {
@@ -562,8 +549,7 @@ impl DiffView {
             Pos2::new(rect.right() - RULER, rect.bottom() - status_h),
         );
         let m = Metrics {
-            pane_w: ((body.width() - self.gap) / 2.0).max(50.0),
-            gap: self.gap,
+            pane_w: ((body.width() - GAP) / 2.0).max(50.0),
             gutter: (self.digits() as f32 + 1.0) * cw + 24.0 + if self.commentable { NOTE_W } else { 0.0 },
             font,
             cw,
@@ -573,22 +559,6 @@ impl DiffView {
 
         if self.top.is_nan() {
             self.top = self.starts.first().map_or(0.0, |&f| (f as f32 - SCROLLOFF) * rh);
-        }
-        if let Some((first, last, or)) = self.scroll_row.take() {
-            let (top, bottom) = (first as f32 * rh, (last + 1) as f32 * rh);
-            let h = body.height();
-            if bottom - top <= h - 2.0 * rh {
-                // all of it, in the middle, unless it's in view already
-                if top < self.top || bottom > self.top + h {
-                    self.top = (top - (h - (bottom - top)) / 2.0).max(0.0);
-                }
-            } else {
-                let y = or as f32 * rh;
-                if y < self.top || y + rh > self.top + h {
-                    self.top = (y - h / 3.0).max(0.0);
-                }
-            }
-            self.follow_cursor = false;
         }
         if let Some(row) = self.center_row.take() {
             self.top = (row as f32 * rh - body.height() / 2.0).max(0.0);
@@ -726,12 +696,12 @@ impl DiffView {
         if p.y < m.body.top() || p.y > m.body.bottom() {
             return None;
         }
-        let side = if p.x < m.pane_x(NEW) - m.gap / 2.0 { OLD } else { NEW };
+        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
         let x = p.x - m.pane_x(side);
         if !(0.0..m.gutter).contains(&x) {
             return None;
         }
-        let row = ((p.y - m.body.top() + self.top_of(side)) / m.rh).floor();
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
         let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
         Some((side, if side == OLD { r.o } else { r.n }?))
     }
@@ -742,8 +712,8 @@ impl DiffView {
         if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
             return None;
         }
-        let side = if p.x < m.pane_x(NEW) - m.gap / 2.0 { OLD } else { NEW };
-        let row = ((p.y - m.body.top() + self.top_of(side)) / m.rh).floor();
+        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
         let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
         Some((side, if side == OLD { r.o } else { r.n }?))
     }
@@ -761,7 +731,8 @@ impl DiffView {
     /// The screen rect of a line on one side (pane wide), if it's in view.
     pub fn line_rect(&self, side: usize, line: usize) -> Option<Rect> {
         let g = self.geometry?;
-        let y = self.line_y(side, line)?;
+        let row = *self.line_row[side].get(line)?;
+        let y = g.body.top() + row as f32 * g.rh - self.top;
         if y + g.rh < g.body.top() || y > g.body.bottom() {
             return None;
         }
@@ -770,30 +741,6 @@ impl DiffView {
 
     pub fn geometry(&self) -> Option<Geometry> {
         self.geometry
-    }
-
-    /// How far down the file a pane is scrolled (the old one shifted).
-    fn top_of(&self, side: usize) -> f32 {
-        self.top + if side == OLD { self.old_shift } else { 0.0 }
-    }
-
-    /// Where a line of a side starts on screen, in view or not (as drawn
-    /// last frame).
-    pub fn line_y(&self, side: usize, line: usize) -> Option<f32> {
-        let g = self.geometry?;
-        let row = *self.line_row[side].get(line)?;
-        Some(g.body.top() + row as f32 * g.rh - self.top_of(side))
-    }
-
-    /// The row a line of a side is on.
-    pub fn row_of(&self, side: usize, line: usize) -> Option<usize> {
-        self.line_row[side].get(line).copied()
-    }
-
-    /// Scrolls rows `first..=last` into view, in the middle, if they fit;
-    /// else row `or` (a third down). Cursor and focus are left alone.
-    pub fn reveal_rows(&mut self, first: usize, last: usize, or: usize) {
-        self.scroll_row = Some((first.min(last), last.max(first), or));
     }
 
     /// The text of a line on a side.
@@ -1156,7 +1103,7 @@ impl DiffView {
         if p.y < m.body.top() || p.y > m.body.bottom() {
             return false;
         }
-        let side = if p.x < m.pane_x(NEW) - m.gap / 2.0 { OLD } else { NEW };
+        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
         let Some((line, col)) = self.point(side, p, m) else { return false };
         let (old_side, mut c) = (self.side, self.cur[self.side]);
         // a click ends a selection; insert mode only ends when leaving the pane
@@ -1171,7 +1118,7 @@ impl DiffView {
 
     /// The text position under `p` in pane `side`.
     fn point(&self, side: usize, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
-        let row = ((p.y - m.body.top() + self.top_of(side)) / m.rh).floor().max(0.0) as usize;
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor().max(0.0) as usize;
         let r = self.rows.get(row.min(self.rows.len().saturating_sub(1)))?;
         let line = (if side == OLD { r.o } else { r.n })?;
         let text = self.buf[side].lines.get(line)?;
@@ -1185,7 +1132,7 @@ impl DiffView {
     fn drag_to(&mut self, p: Pos2, m: &Metrics) {
         // nearest line of this pane above / below a filler row
         let side = self.side;
-        let row = ((p.y - m.body.top() + self.top_of(side)) / m.rh).floor().max(0.0) as usize;
+        let row = ((p.y - m.body.top() + self.top) / m.rh).floor().max(0.0) as usize;
         let row = row.min(self.rows.len().saturating_sub(1));
         let line_of = |r: &Row| if side == OLD { r.o } else { r.n };
         let line = self.rows[row..].iter().find_map(line_of).or_else(|| self.rows[..row].iter().rev().find_map(line_of));
@@ -1215,8 +1162,8 @@ impl DiffView {
 
     fn button_rect(&self, m: &Metrics, h: &Hunk, b: usize) -> Rect {
         let y = m.row_y(h.rows.start, self.top) + b as f32 * m.rh;
-        let x = m.pane_x(OLD) + m.pane_w + m.gap / 2.0;
-        Rect::from_center_size(Pos2::new(x, y + m.rh / 2.0), Vec2::new(m.gap - 6.0, m.rh - 2.0))
+        let x = m.pane_x(OLD) + m.pane_w + GAP / 2.0;
+        Rect::from_center_size(Pos2::new(x, y + m.rh / 2.0), Vec2::new(GAP - 6.0, m.rh - 2.0))
     }
 
     fn button_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
@@ -1360,12 +1307,11 @@ impl DiffView {
     fn draw_rows(&self, painter: &egui::Painter, m: &Metrics, pal: &Palette, focused: bool) -> [Option<(Rect, usize)>; 2] {
         let mut blame_rects: [Option<(Rect, usize)>; 2] = [None, None];
         let view = self.view();
+        let first = (self.top / m.rh).floor().max(0.0) as usize;
         let count = (m.body.height() / m.rh).ceil() as usize + 1;
+        let end = (first + count).min(self.rows.len());
 
         for side in [OLD, NEW] {
-            let top = self.top_of(side);
-            let first = (top / m.rh).floor().max(0.0) as usize;
-            let end = ((top / m.rh).floor().max(0.0) as usize + count + 1).min(self.rows.len());
             let x0 = m.pane_x(side);
             let pane = Rect::from_min_size(Pos2::new(x0, m.body.top()), Vec2::new(m.pane_w, m.body.height()));
             let pp = painter.with_clip_rect(pane);
@@ -1379,7 +1325,7 @@ impl DiffView {
 
             for i in first..end {
                 let r = &self.rows[i];
-                let y = m.row_y(i, top);
+                let y = m.row_y(i, self.top);
                 let row_rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(m.pane_w, m.rh));
                 let line = if side == OLD { r.o } else { r.n };
                 let is_filler = line.is_none();
@@ -1474,7 +1420,7 @@ impl DiffView {
                 }
             }
             if let Some(from) = filler_from {
-                let bottom = m.row_y(end, top);
+                let bottom = m.row_y(end, self.top);
                 hatch(&pp, Rect::from_min_max(Pos2::new(x0, from), Pos2::new(x0 + m.pane_w, bottom)), pal.filler);
             }
         }
@@ -1731,9 +1677,23 @@ fn job(segs: &[Seg], m: &Metrics, pal: &Palette, italic: bool) -> LayoutJob {
     seg_job(segs, &m.font, m.rh, pal, italic)
 }
 
-/// A line's segments as a layout job: syntax colours, and the words a
-/// change touched on their own background (tabs expanded).
 pub(crate) fn seg_job(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool) -> LayoutJob {
+    seg_job_with(segs, font, rh, pal, italic, Words::Diff)
+}
+
+/// How a line's word classes are painted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Words {
+    /// the diff view: del / ins / mov backgrounds
+    Diff,
+    /// the File map's move view: stronger del / ins, to read on the red and
+    /// green line backgrounds
+    Move,
+}
+
+/// [`seg_job`], painting "del" / "ins" for `words`; "rep" (a word replaced
+/// inside a move) is blue either way.
+pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words) -> LayoutJob {
     let mut job = LayoutJob::default();
     let mut col = 0;
     for (text, diff, syn) in segs {
@@ -1752,11 +1712,13 @@ pub(crate) fn seg_job(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, itali
                 }
             }
         }
-        let background = match *diff {
-            "del" => pal.del_text,
-            "ins" => pal.ins_text,
-            "rep" => pal.rep_word,
-            "mov" => pal.mov_text,
+        let background = match (*diff, words) {
+            ("del", Words::Move) => pal.del_word,
+            ("ins", Words::Move) => pal.ins_word,
+            ("del", _) => pal.del_text,
+            ("ins", _) => pal.ins_text,
+            ("rep", _) => pal.rep_word,
+            ("mov", _) => pal.mov_text,
             _ => Color32::TRANSPARENT,
         };
         let format = TextFormat { font_id: font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(rh), ..Default::default() };
@@ -1910,8 +1872,15 @@ pub(crate) struct Palette {
     /// inline review notes: open tasks, comments
     pub(crate) note_task: Color32,
     pub(crate) note_comment: Color32,
-    // a word replaced inside a changed line
+    // the File map: a word removed / added / replaced in a move, a
+    // replacement's colour, a map curve of an entity that only shifted,
+    // gutter signs per side
+    pub(crate) del_word: Color32,
+    pub(crate) ins_word: Color32,
     pub(crate) rep_word: Color32,
+    pub(crate) rep_strand: Color32,
+    pub(crate) sign_del: Color32,
+    pub(crate) sign_ins: Color32,
     pub(crate) dark: bool,
 }
 
@@ -1951,7 +1920,12 @@ impl Palette {
                 unstaged: Color32::from_rgb(0xe2, 0xc0, 0x8d),
                 note_task: Color32::from_rgb(0xe5, 0xa5, 0x4b),
                 note_comment: Color32::from_rgb(0x4d, 0xaa, 0xfc),
+                del_word: rgba(255, 40, 40, 107),
+                ins_word: rgba(120, 190, 60, 107),
                 rep_word: rgba(56, 139, 253, 128),
+                rep_strand: Color32::from_rgb(0x38, 0x8b, 0xfd),
+                sign_del: Color32::from_rgb(0xf1, 0x4c, 0x4c),
+                sign_ins: Color32::from_rgb(0x81, 0xb8, 0x8b),
                 dark,
             }
         } else {
@@ -1983,7 +1957,12 @@ impl Palette {
                 unstaged: Color32::from_rgb(0x89, 0x55, 0x03),
                 note_task: Color32::from_rgb(0xb2, 0x6b, 0x00),
                 note_comment: Color32::from_rgb(0x00, 0x5f, 0xb8),
+                del_word: rgba(255, 0, 0, 80),
+                ins_word: rgba(120, 190, 60, 120),
                 rep_word: rgba(9, 105, 218, 70),
+                rep_strand: Color32::from_rgb(0x09, 0x69, 0xda),
+                sign_del: Color32::from_rgb(0xcf, 0x22, 0x2e),
+                sign_ins: Color32::from_rgb(0x58, 0x7c, 0x0c),
                 dark,
             }
         }

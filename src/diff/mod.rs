@@ -7,6 +7,7 @@ pub mod git;
 pub mod highlight;
 pub mod map;
 pub mod model;
+pub mod move_view;
 pub mod moved;
 pub mod rows;
 pub mod view;

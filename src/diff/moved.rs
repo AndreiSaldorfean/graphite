@@ -126,6 +126,30 @@ pub fn tag_words(segs: &[Seg], ranges: &[WordRange]) -> Vec<Seg> {
     out
 }
 
+/// Pairs the lines of two blocks by their text without whitespace: equal
+/// runs pair up, a replaced run pairs line by line (the longer side's
+/// leftovers alone).
+pub fn pair_lines(old: &[String], new: &[String]) -> Vec<(Option<usize>, Option<usize>)> {
+    use similar::{Algorithm, DiffTag, capture_diff_slices};
+    let (a, b): (Vec<String>, Vec<String>) = (old.iter().map(|s| squash(s)).collect(), new.iter().map(|s| squash(s)).collect());
+    let mut out = Vec::new();
+    for op in capture_diff_slices(Algorithm::Myers, &a, &b) {
+        let (tag, ra, rb) = op.as_tag_tuple();
+        match tag {
+            DiffTag::Equal | DiffTag::Replace => {
+                let n = ra.len().max(rb.len());
+                for i in 0..n {
+                    let (x, y) = (ra.start + i, rb.start + i);
+                    out.push(((x < ra.end).then_some(x), (y < rb.end).then_some(y)));
+                }
+            }
+            DiffTag::Delete => out.extend(ra.map(|x| (Some(x), None))),
+            DiffTag::Insert => out.extend(rb.map(|y| (None, Some(y)))),
+        }
+    }
+    out
+}
+
 /// How alike two lines are, 0 to 1, ignoring whitespace: by characters
 /// or by code tokens, whichever is higher (one replaced name in a short
 /// line leaves few characters but most tokens alike).

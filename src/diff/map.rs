@@ -6,6 +6,31 @@
 use super::git::Moved;
 use super::model::FileView;
 
+#[derive(Clone, Debug)]
+pub struct MapFile {
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    /// added | deleted | renamed | modified
+    pub status: &'static str,
+    /// the moves that leave this file (old side) / reach it (new side), in
+    /// line order
+    pub old_rows: Vec<MapRow>,
+    pub new_rows: Vec<MapRow>,
+}
+
+/// One end of a move, as a card of the map lists it.
+#[derive(Clone, Debug)]
+pub struct MapRow {
+    /// the move's id (`MapChange::id`)
+    pub change: usize,
+    /// the block's first telling line, trimmed
+    pub name: String,
+    /// 1-based
+    pub line: usize,
+    /// how many lines the block has at this end
+    pub lines: usize,
+}
+
 /// A moved block.
 #[derive(Clone, Debug)]
 pub struct MapChange {
@@ -32,6 +57,8 @@ pub struct Span {
 
 #[derive(Clone, Debug, Default)]
 pub struct FileMap {
+    /// the changeset's files, in its order, with the moves at each end
+    pub files: Vec<MapFile>,
     pub changes: Vec<MapChange>,
 }
 
@@ -91,7 +118,7 @@ impl FileMap {
         // in file order (the changeset's), then line
         found.sort_by_key(|m| (m.old_file, m.old[0], m.new_file, m.new[0]));
         let path = |f: &FileView, old: bool| if old { f.old_path.clone() } else { f.new_path.clone() }.unwrap_or_default();
-        let changes = found
+        let changes: Vec<MapChange> = found
             .iter()
             .enumerate()
             .map(|(id, m)| {
@@ -107,7 +134,20 @@ impl FileMap {
                 }
             })
             .collect();
-        Self { changes }
+        // a card names a block by the functions in it, else its first telling line
+        let row = |c: &MapChange, s: &Span| MapRow { change: c.id, name: c.what.clone().unwrap_or_else(|| s.name.clone()), line: s.start + 1, lines: s.end - s.start };
+        let files = files
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                let mut old_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.old_file == fi).map(|(c, _)| row(c, &c.old)).collect();
+                let mut new_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.new_file == fi).map(|(c, _)| row(c, &c.new)).collect();
+                old_rows.sort_by_key(|r| r.line);
+                new_rows.sort_by_key(|r| r.line);
+                MapFile { old_path: f.old_path.clone(), new_path: f.new_path.clone(), status: f.status, old_rows, new_rows }
+            })
+            .collect();
+        Self { files, changes }
     }
 
     /// The move with this id.
