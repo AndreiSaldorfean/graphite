@@ -6,6 +6,13 @@ All notable changes to graphite are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Diffs come from plain `git diff`, and moved code from git's
+  `--color-moved` (zebra, indentation changes allowed), within a file and
+  across files, instead of tree-diff. Local changes include untracked files
+  and unsaved edits as before; **⇄ Moved Code** rescans the history once.
+  The tree-diff submodule is gone: a plain `git clone` builds.
+
 ### Added
 - **Repositories** pane (first in the activity bar): the git repositories
   under a folder as a tree that folds by folder, with a filter. Click a

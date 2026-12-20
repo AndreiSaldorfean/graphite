@@ -15,11 +15,10 @@
 
 ## 📌 Description
 
-**graphite** is a fast, native git viewer written in **Rust**, built around
-[tree-diff](https://github.com/AndreiSaldorfean/tree-diff): diffs are aligned by
-the code's structure, so moved functions show up as moves instead of an
-unrelated deletion and insertion, and re-indented or re-flowed code is told
-apart from real changes.
+**graphite** is a fast, native git viewer written in **Rust**. Its diffs come
+from plain `git diff`, and moved code from git's own `--color-moved`: code
+moved within a file or to another one shows up as a move, next to where it
+went, instead of an unrelated deletion and insertion.
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -31,8 +30,9 @@ staging, unstaging, discarding, editing and amending.
 ## 🚀 Features
 
 - Commit graph of all branches; click a commit or a stash to see its changes
-- Side-by-side diffs from tree-diff: moves across and within files, token-level
-  highlights, whitespace-only and re-flowed lines marked as such
+- Side-by-side diffs from `git diff`: moves across and within files (git's
+  `--color-moved`, re-indented code included), changed words highlighted,
+  whitespace-only changes marked as such, syntax colours from tree-sitter
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
   single changes
 - **Vim keys** in the diff view: motions, counts, operators (`d c y`), insert
@@ -69,8 +69,9 @@ staging, unstaging, discarding, editing and amending.
   takes your comments and tasks into account, sums the branch up, and can
   leave its own inline notes.
 - Moved code shown as moved whatever the language, within a file or across
-  files, also when it changed a little on the way; **⇄ Moved Code** in the
-  graph lists only the commits that move code
+  files, wherever git's `--color-moved` sees it (blocks of 20 letters and
+  digits or more, indentation may change); **⇄ Moved Code** in the graph
+  lists only the commits that move code
 - **Repositories**: every git repository under a folder, as a folder tree
   (repositories inside repositories too). Picking one, with a click or by
   moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
@@ -117,13 +118,12 @@ it.
 ## 🛠️ Build
 
 ```sh
-git clone --recursive git@github.com:AndreiSaldorfean/graphite.git
+git clone git@github.com:AndreiSaldorfean/graphite.git
 cd graphite
 cargo run --release -- /path/to/a/repo
 ```
 
-tree-diff is a git submodule in `deps/tree-diff`; if you cloned without
-`--recursive`, run `git submodule update --init`.
+graphite runs `git` for its diffs, so git needs to be on your PATH.
 
 To install it with its icon and launcher entry (Linux):
 
