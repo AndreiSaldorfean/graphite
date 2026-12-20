@@ -19,8 +19,9 @@
 line diffs that read like VS Code's, and moved code has its own place, the
 **Code movement** tab: the same diff with each moved block outlined and
 joined by a ribbon to where it went, instead of an unrelated deletion and
-insertion. Moves are found on lines, so they work for any language or text
-file; tree-sitter only colours the hunks (and never parses whole files).
+insertion. Diffs are plain `git diff` (histogram) and moves are git's own
+`--color-moved`, so they work for any language or text file; tree-sitter
+only colours the hunks (and never parses whole files).
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -32,7 +33,7 @@ staging, unstaging, discarding, editing and amending.
 ## 🚀 Features
 
 - Commit graph of all branches; click a commit or a stash to see its changes
-- Side-by-side line diffs (patience, like VS Code): changed lines that are
+- Side-by-side line diffs from `git diff` (histogram, like VS Code): changed lines that are
   alike sit side by side with the words that differ marked
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
   single changes
@@ -70,7 +71,9 @@ staging, unstaging, discarding, editing and amending.
   takes your comments and tasks into account, sums the branch up, and can
   leave its own inline notes.
 - Moved code found whatever the language, within a file or across files,
-  also when it changed a little on the way; **⇄ Moved Code** in the graph
+  wherever git's `--color-moved` sees it (blocks of 20 letters and digits
+  or more, indentation may change), also when it changed a little on the
+  way; **⇄ Moved Code** in the graph
   lists only the commits that move code
 - **Code movement** (first row of the files of a commit that moves code;
   the Diff tab itself shows moved code as plain deletions and additions):
@@ -127,13 +130,12 @@ it.
 ## 🛠️ Build
 
 ```sh
-git clone --recursive git@github.com:AndreiSaldorfean/graphite.git
+git clone git@github.com:AndreiSaldorfean/graphite.git
 cd graphite
 cargo run --release -- /path/to/a/repo
 ```
 
-tree-diff is a git submodule in `deps/tree-diff`; if you cloned without
-`--recursive`, run `git submodule update --init`.
+graphite runs `git` for its diffs, so git needs to be on your PATH.
 
 To install it with its icon and launcher entry (Linux):
 

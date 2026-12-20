@@ -12,11 +12,11 @@ All notable changes to graphite are listed here. The format follows
   across files, instead of tree-diff. The diff algorithm is pinned to
   histogram, whatever `diff.algorithm` says, so diffs come out the same
   everywhere (reordered code is laid out like editors do). A move that
-  changed a little on the way stays one move: lines added, removed or
-  edited inside it show as changes within it ("modified, 92% similar"),
-  even where git's 20-character rule left part of it uncoloured. Local changes include untracked files
-  and unsaved edits as before; **⇄ Moved Code** rescans the history once.
-  The tree-diff submodule is gone: a plain `git clone` builds.
+  changed a little on the way stays one move (**edited** in the Code
+  movement tab), even where git's 20-character rule left part of it
+  uncoloured. Local changes include untracked files and unsaved edits as
+  before; **⇄ Moved Code** rescans the history once. The tree-diff
+  submodule is gone: a plain `git clone` builds.
 
 ### Added
 - **Code movement** tab: the file's diff, side by side, with the code that
@@ -75,15 +75,15 @@ All notable changes to graphite are listed here. The format follows
 - tree-sitter parses only the hunks, never a whole file: changed lines
   (and the merge editor's changed chunks) are coloured, unchanged lines are
   plain text. Opening a big file's diff no longer parses all of it.
-- Moves come from one place: the line-based finder the **⇄ Moved Code**
-  filter already used. tree-sitter no longer decides what moved (it only
+- Moves come from one place: git's `--color-moved`, which the **⇄ Moved
+  Code** filter uses too. tree-sitter no longer decides what moved (it only
   colours the changed code), so the Code movement tab and the commit list
   agree, and moves of code no parser understands (macros, `#ifdef`s,
   config files) are found too. Moves are no longer named after functions,
   and very small blocks or code identical to other code nearby are not
   reported as moves.
-- The diff is a plain line diff (patience, like VS Code and `git diff
-  --patience`) instead of tree-diff's alignment by functions: changed lines
+- The diff is git's line diff (histogram, like VS Code) instead of
+  tree-diff's alignment by functions: changed lines
   pair up by how alike they are, unlike ones stand alone, and only the
   words that differ are marked. Whitespace-only and re-flowed lines are no
   longer told apart.
