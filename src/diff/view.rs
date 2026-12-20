@@ -4,7 +4,7 @@
 //! scrolling, and only the visible rows are laid out. Each pane is a
 //! [`Buffer`] driven by the Vim engine; the working-tree side of an unstaged
 //! diff is writable. Edits patch the row alignment right away (edited lines
-//! show uncoloured), and the app re-runs tree-diff on the unsaved text a
+//! show uncoloured), and the app re-runs git diff on the unsaved text a
 //! moment later; [`DiffView::refresh`] then swaps in the real alignment.
 //!
 //! Changes are staged / discarded / unstaged with Vim's diff commands
@@ -358,7 +358,7 @@ impl DiffView {
         self.marks = marks(&self.rows);
     }
 
-    /// Patches the rows for an edit of the new side, until tree-diff runs:
+    /// Patches the rows for an edit of the new side, until git diff runs again:
     /// lines `start..start + removed` became `inserted` lines.
     fn apply_change(&mut self, ch: Change) {
         let Change { start, removed, inserted } = ch;
@@ -1423,7 +1423,7 @@ impl DiffView {
                 }
                 gutter(&pp, m, row_rect, &(line + 1).to_string(), sign, if is_cursor_line { pal.fg } else { pal.line_no }, pal);
 
-                // tree-diff's highlighting while the line is as analysed, plain text once edited
+                // the analysed highlighting while the line is as analysed, plain text once edited
                 let analysed = self.seg_line[side].get(line).copied().flatten();
                 let segs = analysed.and_then(|v| view_lines.get(v)).filter(|s| seg_text_eq(s, text));
                 let galley = match segs {
@@ -1989,7 +1989,7 @@ impl Palette {
         }
     }
 
-    /// tree-diff's syntax classes, coloured like VS Code's Dark+ / Light+.
+    /// The syntax classes of `crate::syntax`, coloured like VS Code's Dark+ / Light+.
     pub(crate) fn syntax(&self, class: &str) -> Color32 {
         let hex = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let c = if self.dark {

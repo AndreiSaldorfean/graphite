@@ -169,7 +169,7 @@ pub fn refine(rows: Vec<(Option<usize>, Option<usize>)>, old: &dyn Fn(usize) -> 
         let run = &rows[start..i];
         let a: Vec<usize> = run.iter().filter_map(|r| r.0).collect();
         let b: Vec<usize> = run.iter().filter_map(|r| r.1).collect();
-        // one line each, or too big to compare every pair: keep tree-diff's
+        // one line each, or too big to compare every pair: keep git's pairing
         if a.is_empty() || b.is_empty() || (a.len() == 1 && b.len() == 1) || a.len() * b.len() > 2500 {
             out.extend_from_slice(run);
             continue;

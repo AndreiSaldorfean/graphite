@@ -22,7 +22,7 @@ use crate::ui::theme;
 const HISTORY_LIMIT: usize = 5000;
 /// commits listed per side of a comparison
 const COMPARE_LOG: usize = 1000;
-/// re-run tree-diff this long after the last keystroke
+/// re-run git diff this long after the last keystroke
 const REANALYSE_AFTER: Duration = Duration::from_millis(200);
 
 /// The dockable panes.
@@ -1118,7 +1118,7 @@ impl State {
                 let what = match sel.source {
                     Source::Staged => "No staged changes in",
                     Source::Unstaged => "No unstaged changes in",
-                    Source::Commit(_) | Source::Compare(..) => "No tree-diff view for",
+                    Source::Commit(_) | Source::Compare(..) => "No diff for",
                 };
                 crate::ui::panes::placeholder(ui, &format!("{what} {} (or a binary file)", sel.path));
                 return;
@@ -1156,7 +1156,7 @@ impl State {
             self.handle(requests);
         }
 
-        // re-run tree-diff on the unsaved text once typing pauses
+        // re-run git diff on the unsaved text once typing pauses
         if let Some((_, d)) = &mut self.diff
             && d.kind == DiffKind::Unstaged
             && !d.analysed()
