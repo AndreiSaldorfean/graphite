@@ -19,16 +19,16 @@ All notable changes to graphite are listed here. The format follows
   submodule is gone: a plain `git clone` builds.
 
 ### Added
-- **Code movement** tab: the file's diff, side by side, with the code that
-  moved outlined in purple and joined across the gap by ribbons. Where the
-  removed code was two hunks and came back as one, the ribbon is one band
-  at the added hunk that splits towards the two removed ones. Click a
-  ribbon (or step with `]m` / `[m`) and the old pane slides so the code
-  sits side by side with where it went; click it again or press Esc and
-  the panes are level. A move to another file ends in the gap with that
-  file's name; click it again to go there. The bar names what moved
-  (tree-sitter, from the moved lines alone: "link_send, link_stats") and
-  where. Moves are found on lines, whatever the language, also between
+- **Code movement** tab. On top, a file map: the files code moved out of
+  (before) and into (after) as cards listing the moved blocks, named by
+  the functions in them (tree-sitter, from the moved lines alone), with a
+  curve from each block's old place to its new one; an edited move has an
+  "edited" pill. Click a row or a curve (or step with `]m` / `[m`) and,
+  under the map, the file the code left (left) and the file it reached
+  (right) sit side by side, whole, the block framed in each, level, and
+  joined by a ribbon. Its lines that changed on the way are red and green
+  with the words that differ marked, and the rest of each file is dimmed
+  around it. Moves are found on lines, whatever the language, also between
   files and when the code changed a little on the way. Opens from a
   **Code movement · N moves** row above the files of a commit that moves
   code.
@@ -70,7 +70,7 @@ All notable changes to graphite are listed here. The format follows
 
 ### Changed
 - **Colour each move** in the Code movement tab (a toggle in its header, or `t`;
-  remembered): every move gets its own colour on its ribbon and outlines,
+  remembered): every move gets its own colour on its curve, ribbon and frames,
   so reordered functions are easy to follow. Off, moves stay purple.
 - tree-sitter parses only the hunks, never a whole file: changed lines
   (and the merge editor's changed chunks) are coloured, unchanged lines are

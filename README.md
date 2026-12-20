@@ -17,9 +17,10 @@
 
 **graphite** is a fast, native git viewer written in **Rust**: diffs are plain
 line diffs that read like VS Code's, and moved code has its own place, the
-**Code movement** tab: the same diff with each moved block outlined and
-joined by a ribbon to where it went, instead of an unrelated deletion and
-insertion. Diffs are plain `git diff` (histogram) and moves are git's own
+**Code movement** tab: a map of which file each moved function came from
+and went to, and under it the file it left and the file it reached side by
+side, the moved block framed in each and joined by a ribbon, instead of an
+unrelated deletion and insertion. Diffs are plain `git diff` (histogram) and moves are git's own
 `--color-moved`, so they work for any language or text file; tree-sitter
 only colours the hunks (and never parses whole files).
 
@@ -77,12 +78,13 @@ staging, unstaging, discarding, editing and amending.
   lists only the commits that move code
 - **Code movement** (first row of the files of a commit that moves code;
   the Diff tab itself shows moved code as plain deletions and additions):
-  the file's diff with the moved code outlined in purple and joined by
-  ribbons across the gap; removed code that came back as one hunk gets one
-  ribbon that splits towards where it was. Click a ribbon and the old pane
-  slides so the code sits side by side with where it went; Esc puts the
-  panes level. **Colour each move** (or `t`) gives every move its own
-  colour, to follow reordered code
+  a file map, the files code left (before) and reached (after) as cards
+  listing the moved blocks by function name, a curve from each block's old
+  place to its new one. Pick a block and the old file (left) and the new
+  file (right) sit under the map, the block framed in each, level, and
+  joined by a ribbon; lines that changed on the way are red and green with
+  their words marked. **Colour each move** (or `t`) gives every move its
+  own colour, to follow reordered code
 - **Repositories**: every git repository under a folder, as a folder tree
   (repositories inside repositories too). Picking one, with a click or by
   moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
@@ -104,7 +106,7 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
-| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move, side by side; click a ribbon: side by side, again: level; `Esc` level; `t` colour each move; `Enter` open the move's new place in the Diff tab; the diff's own keys scroll |
+| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row or a curve: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
 | Anywhere | `F5` reload |
 
