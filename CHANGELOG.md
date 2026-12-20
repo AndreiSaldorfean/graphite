@@ -9,7 +9,9 @@ All notable changes to graphite are listed here. The format follows
 ### Changed
 - Diffs come from plain `git diff`, and moved code from git's
   `--color-moved` (zebra, indentation changes allowed), within a file and
-  across files, instead of tree-diff. Local changes include untracked files
+  across files, instead of tree-diff. The diff algorithm is pinned to
+  histogram, whatever `diff.algorithm` says, so diffs come out the same
+  everywhere (reordered code is laid out like editors do). Local changes include untracked files
   and unsaved edits as before; **⇄ Moved Code** rescans the history once.
   The tree-diff submodule is gone: a plain `git clone` builds.
 
