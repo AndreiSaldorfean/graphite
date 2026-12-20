@@ -80,9 +80,10 @@ staging, unstaging, discarding, editing and amending.
   the Diff tab itself shows moved code as plain deletions and additions):
   a file map, the files code left (before) and reached (after) as cards
   listing the moved blocks by function name, a curve from each block's old
-  place to its new one. Pick a block and the old file (left) and the new
-  file (right) sit under the map, the block framed in each, level, and
-  joined by a ribbon; lines that changed on the way are red and green with
+  place to its new one. Under the map, the whole old file (left) and new
+  file (right): every block that moved between them framed on both sides
+  and joined by its own ribbon, the picked one level; click a block or a
+  ribbon to pick it. Lines that changed on the way are red and green with
   their words marked. **Colour each move** (or `t`) gives every move its
   own colour, to follow reordered code
 - **Repositories**: every git repository under a folder, as a folder tree
@@ -106,7 +107,7 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
-| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row or a curve: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place |
+| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
 | Anywhere | `F5` reload |
 

@@ -634,12 +634,24 @@ impl FileMapView {
         if self.selected.is_none() {
             self.move_view = None;
         } else if self.move_view.as_ref().map(|m| m.change) != self.selected {
-            self.move_view = self.selected.and_then(|c| super::move_view::MoveView::new(&self.views, c));
+            let mut next = self.selected.and_then(|c| super::move_view::MoveView::new(&self.views, c));
+            // another move between the same files: keep the place
+            if let (Some(n), Some(prev)) = (&mut next, &self.move_view) {
+                n.follow(prev);
+            }
+            self.move_view = next;
         }
         let nav = self.nav();
-        let frame = self.move_view.as_ref().map_or(pal.mov_border, |m| self.move_colour(m.change, pal));
+        let (trace, colour_of, dark, plain) = (self.trace, self.colour_of.clone(), pal.dark, pal.mov_border);
+        let colour = move |c: usize| match (trace, colour_of.get(&c)) {
+            (true, Some(&i)) => trace_colour(i, dark),
+            _ => plain,
+        };
         if let Some(m) = &mut self.move_view {
-            m.ui(ui, rect, self.font_size, nav, frame);
+            if let Some(c) = m.ui(ui, rect, self.font_size, nav, &colour) {
+                self.select(c);
+                ui.ctx().request_repaint();
+            }
             return;
         }
         let p = ui.painter_at(rect);

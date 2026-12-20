@@ -25,10 +25,11 @@ All notable changes to graphite are listed here. The format follows
   curve from each block's old place to its new one; an edited move has an
   "edited" pill. Click a row or a curve (or step with `]m` / `[m`) and,
   under the map, the file the code left (left) and the file it reached
-  (right) sit side by side, whole, the block framed in each, level, and
-  joined by a ribbon. Its lines that changed on the way are red and green
-  with the words that differ marked, and the rest of each file is dimmed
-  around it. Moves are found on lines, whatever the language, also between
+  (right) sit side by side, whole. Every block that moved between the two
+  is framed on both sides and joined by its own ribbon; the picked one
+  sits level, and clicking another block or ribbon slides the left file to
+  it. Lines that changed on the way are red and green with the words that
+  differ marked. Moves are found on lines, whatever the language, also between
   files and when the code changed a little on the way. Opens from a
   **Code movement · N moves** row above the files of a commit that moves
   code.
