@@ -2,7 +2,8 @@
 //!
 //! git is asked for the whole of every changed file (context as long as the
 //! file), coloured with `--color-moved=zebra`: moved lines get their own
-//! colours, alternating between neighbouring blocks, and
+//! colours, alternating between neighbouring blocks (with the histogram
+//! algorithm, whatever `diff.algorithm` says), and
 //! `--color-moved-ws=allow-indentation-change` lets re-indented code count
 //! as moved. The colours are pinned with `-c`, so whatever the user's config
 //! says, each line's first escape code tells what it is. git only marks
@@ -47,6 +48,9 @@ const DIFF: &[&str] = &[
     "--no-ext-diff",
     "--no-textconv",
     "--find-renames",
+    // pinned, whatever diff.algorithm says, so every diff comes out the same;
+    // histogram keeps reordered code in place the way editors do
+    "--diff-algorithm=histogram",
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "--submodule=short",
@@ -445,6 +449,12 @@ fn pair(files: &[Patch]) -> Vec<Move> {
                 continue;
             };
             used[r][off..off + len].iter_mut().for_each(|u| *u = true);
+            // blank lines alone aren't a move (git colours them as part of
+            // the blocks around them): they stay plain changes
+            if nr.keys[i..i + len].iter().all(|k| k.is_empty()) {
+                i += len;
+                continue;
+            }
             let (o, n) = (olds[r].start + off, nr.start + i);
             moves.push(Move { old_file: olds[r].file, new_file: nr.file, old: [o, o + len], new: [n, n + len] });
             i += len;
@@ -633,6 +643,57 @@ mod tests {
         assert_eq!(header_paths("\"a/t\\303\\244b\" \"b/t\\303\\244b\""), ("täb".into(), "täb".into()));
         assert_eq!(side_path("b/x y.rs\t"), Some("x y.rs".into()));
         assert_eq!(side_path("/dev/null"), None);
+    }
+}
+
+#[cfg(test)]
+mod algorithm {
+    use super::*;
+
+    const SEND: &str = "int link_send(struct link *l, const uint8_t *buf, size_t len)\n{\n    if (l->state != LINK_IDLE) {\n        return -EBUSY;\n    }\n    l->state = LINK_SENDING;\n    int written = uart_write(l->port, buf, len);\n    l->state = LINK_IDLE;\n    return written == (int)len ? 0 : -EIO;\n}\n";
+    const STATS: &str = "void link_stats(const struct link *l, struct link_stats *out)\n{\n    out->errors = l->errors;\n    out->sent = l->sent_frames;\n    out->received = l->received_frames;\n    out->state = l->state;\n}\n";
+    const INIT: &str = "void link_init(struct link *l, const struct link_config *cfg)\n{\n    memset(l, 0, sizeof(*l));\n    l->baud = cfg->baud;\n    l->timeout_ms = cfg->timeout_ms;\n    l->retries = cfg->retries ? cfg->retries : 3;\n    l->state = LINK_IDLE;\n}\n";
+    const RESET: &str = "void link_reset(struct link *l)\n{\n    uart_flush(l->port);\n    l->state = LINK_IDLE;\n    l->errors = 0;\n}\n";
+    const RECV: &str = "int link_recv(struct link *l, uint8_t *buf, size_t cap)\n{\n    size_t got = 0;\n    uint32_t start = clock_ms();\n    while (got < cap && clock_ms() - start < l->timeout_ms) {\n        int c = uart_getc(l->port);\n        if (c >= 0) {\n            buf[got++] = (uint8_t)c;\n        }\n    }\n    return (int)got;\n}\n";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn file(fns: &[&str]) -> String {
+        format!("#include <stdint.h>\n#include <string.h>\n#include \"proto.h\"\n\n{}", fns.join("\n"))
+    }
+
+    /// Functions sorted by name: whatever diff.algorithm says, histogram
+    /// keeps link_send and link_stats in place and moves the other three up
+    /// (Myers would keep link_init and link_recv, moving the rest down).
+    #[test]
+    fn histogram_whatever_the_config() {
+        let dir = std::env::temp_dir().join(format!("graphite-algorithm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "diff.algorithm", "myers"]);
+        let commit = |text: String| {
+            std::fs::write(dir.join("link.c"), text).unwrap();
+            git(&dir, &["add", "link.c"]);
+            git(&dir, &["commit", "-qm", "c"]);
+            git(&dir, &["rev-parse", "HEAD"])
+        };
+        let old = commit(file(&[SEND, STATS, INIT, RESET, RECV]));
+        let new = commit(file(&[INIT, RECV, RESET, SEND, STATS]));
+        let v = views(&Git::new(&dir), &[&old, &new], None, &NewSide::Rev(new.clone())).unwrap();
+        let eq: Vec<_> = v[0].blocks.iter().filter(|b| b.k == "eq").map(|b| (b.o.unwrap(), b.n.unwrap())).collect();
+        // the includes, then link_send + link_stats (old 4..22 at new 33..51)
+        assert_eq!(eq, [([0, 4], [0, 4]), ([4, 22], [33, 51])], "{:?}", v[0].blocks);
+        // link_init, link_recv and link_reset each moved up (no blank-line moves)
+        let moved = |old: bool| -> Vec<[usize; 2]> { v[0].blocks.iter().filter(|b| b.k == "mov").filter_map(|b| if old { b.o } else { b.n }).collect() };
+        assert_eq!(moved(false), [[4, 13], [13, 25], [26, 32]], "{:?}", v[0].blocks);
+        assert_eq!(moved(true), [[23, 32], [32, 38], [39, 51]], "{:?}", v[0].blocks);
+        assert_eq!(v[0].peers.len(), 6, "each end of the three moves");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
