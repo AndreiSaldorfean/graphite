@@ -17,9 +17,23 @@ struct Lang {
     atomic: &'static [&'static str],
     /// highlight queries, most specific first (concatenated)
     highlights: &'static [&'static str],
+    /// node kinds that are named definitions (functions, types…)
+    entities: &'static [&'static str],
 }
 
 const JS_ATOMIC: &[&str] = &["string", "template_string", "regex"];
+const JS_ENTITIES: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "class_declaration",
+    "abstract_class_declaration",
+    "method_definition",
+    "variable_declarator",
+    "interface_declaration",
+    "type_alias_declaration",
+    "enum_declaration",
+    "internal_module",
+];
 
 static LANGS: &[Lang] = &[
     Lang {
@@ -27,44 +41,125 @@ static LANGS: &[Lang] = &[
         exts: &["rs"],
         language: || tree_sitter_rust::LANGUAGE.into(),
         atomic: &["string_literal", "raw_string_literal", "char_literal"],
-        highlights: &[tree_sitter_rust::HIGHLIGHTS_QUERY],
-    },
-    Lang { name: "python", exts: &["py", "pyi"], language: || tree_sitter_python::LANGUAGE.into(), atomic: &["string"], highlights: &[tree_sitter_python::HIGHLIGHTS_QUERY] },
+        highlights: &[tree_sitter_rust::HIGHLIGHTS_QUERY], entities: &["function_item", "function_signature_item", "struct_item", "enum_item", "union_item", "trait_item", "impl_item", "mod_item", "macro_definition", "const_item", "static_item", "type_item"] },
+    Lang { name: "python", exts: &["py", "pyi"], language: || tree_sitter_python::LANGUAGE.into(), atomic: &["string"], highlights: &[tree_sitter_python::HIGHLIGHTS_QUERY], entities: &["function_definition", "class_definition"] },
     Lang {
         name: "javascript",
         exts: &["js", "mjs", "cjs", "jsx"],
         language: || tree_sitter_javascript::LANGUAGE.into(),
         atomic: JS_ATOMIC,
-        highlights: &[tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY],
-    },
+        highlights: &[tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY], entities: JS_ENTITIES },
     Lang {
         name: "typescript",
         exts: &["ts", "mts", "cts"],
         language: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         atomic: JS_ATOMIC,
-        highlights: &[tree_sitter_typescript::HIGHLIGHTS_QUERY, tree_sitter_javascript::HIGHLIGHT_QUERY],
-    },
+        highlights: &[tree_sitter_typescript::HIGHLIGHTS_QUERY, tree_sitter_javascript::HIGHLIGHT_QUERY], entities: JS_ENTITIES },
     Lang {
         name: "tsx",
         exts: &["tsx"],
         language: || tree_sitter_typescript::LANGUAGE_TSX.into(),
         atomic: JS_ATOMIC,
-        highlights: &[tree_sitter_typescript::HIGHLIGHTS_QUERY, tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY],
-    },
+        highlights: &[tree_sitter_typescript::HIGHLIGHTS_QUERY, tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_javascript::JSX_HIGHLIGHT_QUERY], entities: JS_ENTITIES },
     Lang {
         name: "go",
         exts: &["go"],
         language: || tree_sitter_go::LANGUAGE.into(),
         atomic: &["interpreted_string_literal", "raw_string_literal", "rune_literal"],
-        highlights: &[tree_sitter_go::HIGHLIGHTS_QUERY],
-    },
-    Lang { name: "c", exts: &["c", "h"], language: || tree_sitter_c::LANGUAGE.into(), atomic: &["string_literal", "char_literal", "system_lib_string"], highlights: &[tree_sitter_c::HIGHLIGHT_QUERY] },
-    Lang { name: "java", exts: &["java"], language: || tree_sitter_java::LANGUAGE.into(), atomic: &["string_literal", "character_literal"], highlights: &[tree_sitter_java::HIGHLIGHTS_QUERY] },
+        highlights: &[tree_sitter_go::HIGHLIGHTS_QUERY], entities: &["function_declaration", "method_declaration", "type_spec"] },
+    Lang { name: "c", exts: &["c", "h"], language: || tree_sitter_c::LANGUAGE.into(), atomic: &["string_literal", "char_literal", "system_lib_string"], highlights: &[tree_sitter_c::HIGHLIGHT_QUERY], entities: &["function_definition", "struct_specifier", "enum_specifier", "union_specifier", "type_definition"] },
+    Lang { name: "java", exts: &["java"], language: || tree_sitter_java::LANGUAGE.into(), atomic: &["string_literal", "character_literal"], highlights: &[tree_sitter_java::HIGHLIGHTS_QUERY], entities: &["class_declaration", "interface_declaration", "enum_declaration", "record_declaration", "method_declaration", "constructor_declaration"] },
 ];
 
 fn lang_for(path: &str) -> Option<&'static Lang> {
     let ext = Path::new(path).extension()?.to_str()?;
     LANGS.iter().find(|l| l.exts.contains(&ext))
+}
+
+/// The name of the language highlighted for `path`, if there's one.
+pub fn language(path: &str) -> Option<&'static str> {
+    lang_for(path).map(|l| l.name)
+}
+
+/// The names of the outermost definitions (functions, types…) in `text`,
+/// parsed on its own (a fragment of a file will do), in order.
+pub fn entities(path: &str, text: &str) -> Vec<String> {
+    let Some(l) = lang_for(path) else { return Vec::new() };
+    let mut parser = Parser::new();
+    if parser.set_language(&(l.language)()).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else { return Vec::new() };
+    let src = text.as_bytes();
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if l.entities.contains(&node.kind())
+            && let Some(name) = entity_name(l.name, node, src)
+        {
+            out.push((node.start_byte(), name));
+            continue;
+        }
+        let mut c = node.walk();
+        let children: Vec<_> = node.named_children(&mut c).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    out.sort_by_key(|e| e.0);
+    out.into_iter().map(|e| e.1).collect()
+}
+
+/// A definition's name, or None if it isn't one worth naming (an anonymous
+/// struct, a variable that holds no function).
+fn entity_name(lang: &str, node: tree_sitter::Node, src: &[u8]) -> Option<String> {
+    let text = |n: tree_sitter::Node| n.utf8_text(src).ok().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
+    fn find<'a>(node: tree_sitter::Node<'a>, kind: &str) -> Option<tree_sitter::Node<'a>> {
+        if node.kind() == kind {
+            return Some(node);
+        }
+        let mut c = node.walk();
+        let children: Vec<_> = node.named_children(&mut c).collect();
+        children.into_iter().find_map(|ch| find(ch, kind))
+    }
+    match (lang, node.kind()) {
+        ("rust", "impl_item") => {
+            let ty = text(node.child_by_field_name("type")?)?;
+            Some(match node.child_by_field_name("trait").and_then(text) {
+                Some(tr) => format!("{tr} for {ty}"),
+                None => ty,
+            })
+        }
+        ("c", kind) => {
+            if matches!(kind, "struct_specifier" | "enum_specifier" | "union_specifier") && node.child_by_field_name("body").is_none() {
+                return None;
+            }
+            let mut n = match node.child_by_field_name("name") {
+                Some(n) => n,
+                None => node.child_by_field_name("declarator")?,
+            };
+            for _ in 0..16 {
+                if matches!(n.kind(), "identifier" | "field_identifier" | "type_identifier") {
+                    return text(n);
+                }
+                n = n.child_by_field_name("declarator").or_else(|| find(n, "identifier"))?;
+            }
+            None
+        }
+        ("go", "method_declaration") => {
+            let name = text(node.child_by_field_name("name")?)?;
+            Some(match node.child_by_field_name("receiver").and_then(|r| find(r, "type_identifier")).and_then(text) {
+                Some(recv) => format!("{recv}.{name}"),
+                None => name,
+            })
+        }
+        (_, "variable_declarator") => {
+            let value = node.child_by_field_name("value")?;
+            if !matches!(value.kind(), "arrow_function" | "function_expression" | "function" | "generator_function") {
+                return None;
+            }
+            text(node.child_by_field_name("name")?)
+        }
+        _ => text(node.child_by_field_name("name")?),
+    }
 }
 
 /// One line: (text, syntax class) spans, without the line break.
@@ -288,6 +383,17 @@ mod tests {
         assert!(lines[0].iter().any(|s| s.0 == "fn" && s.1 == "kw"), "{:?}", lines[0]);
         assert!(lines[2].iter().any(|s| s.1 == "com"), "the comment's second line: {:?}", lines[2]);
         assert!(lines[2].iter().any(|s| s.0 == "\"x\"" && s.1 == "str"), "{:?}", lines[2]);
+    }
+
+    #[test]
+    fn outermost_definitions_by_name() {
+        let c = "static int crc(int x)\n{\n    return x;\n}\n\nstruct link {\n    int port;\n};\nstruct fwd;\n";
+        assert_eq!(entities("a.c", c), ["crc", "link"]);
+        let rs = "impl Display for Foo {\n    fn fmt(&self) {}\n}\nfn main() {}\n";
+        assert_eq!(entities("a.rs", rs), ["Display for Foo", "main"]);
+        // a fragment: what's whole is named
+        assert_eq!(entities("a.c", "    }\n}\n\nint b(int x)\n{\n    return x;\n}\n"), ["b"]);
+        assert!(entities("notes.txt", "fn x() {}").is_empty());
     }
 
     #[test]

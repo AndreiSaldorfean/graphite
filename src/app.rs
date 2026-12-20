@@ -3,6 +3,7 @@
 //! This file holds the state and the git side; `ui::panes` draws the panes.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Id, WidgetText};
@@ -42,6 +43,8 @@ pub enum Tab {
     Review,
     /// the git repositories under a folder; picking one switches to it
     Repos,
+    /// the commit's entities before and after, and its moves
+    FileMap,
 }
 
 /// Something risky waiting for the user's OK.
@@ -181,6 +184,12 @@ pub struct State {
     pub repos: crate::repos::Explorer,
     /// make this repository the working one after this frame
     pub switch_repo: Option<std::path::PathBuf>,
+    /// the Code movement tab and the changeset it shows
+    pub file_map: Option<(Source, crate::diff::file_map::FileMapView)>,
+    /// the pane with keyboard focus (last frame's)
+    pub focused_tab: Option<Tab>,
+    /// screenshots: keys for the Code movement tab, once it's built
+    pub map_keys: Option<String>,
 }
 
 pub struct App {
@@ -209,6 +218,7 @@ fn tab_named(name: &str) -> Option<Tab> {
         "search" => Tab::Search,
         "review" => Tab::Review,
         "repos" => Tab::Repos,
+        "filemap" => Tab::FileMap,
         _ => return None,
     })
 }
@@ -387,6 +397,11 @@ impl App {
                 dock.remove_tab(path);
             }
         }
+        // screenshots: open the Code movement tab of the shown commit
+        if env("GRAPHITE_FILEMAP").is_some() {
+            state.show = Some(Tab::FileMap);
+            state.map_keys = env("GRAPHITE_MAP_KEYS");
+        }
         // screenshots: switch to this repository after the first frame, as
         // picking it in the Repositories pane does
         if let Some(p) = env("GRAPHITE_SWITCH") {
@@ -494,7 +509,7 @@ impl App {
         let find = |dock: &DockState<Tab>, tabs: &[Tab]| tabs.iter().find_map(|t| dock.find_tab(t).filter(|p| p.surface == main));
         let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
             // editors: stack with the other editor, else below the graph
-            Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review => (&[Tab::Diff, Tab::Merge, Tab::Review, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
+            Tab::Diff | Tab::FileMap | Tab::Settings | Tab::Merge | Tab::Review => (&[Tab::Diff, Tab::FileMap, Tab::Merge, Tab::Review, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
             Tab::Changes | Tab::Stashes | Tab::Search | Tab::Repos => (&[Tab::Repos, Tab::Changes, Tab::Search, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
             // never stacked over local changes: below them, so both show
             Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
@@ -589,6 +604,9 @@ impl State {
             review,
             repos,
             switch_repo: None,
+            file_map: None,
+            focused_tab: None,
+            map_keys: None,
         }
     }
 
@@ -1090,7 +1108,7 @@ impl State {
                     return;
                 }
                 Analysis::Failed(e) => {
-                    let e = format!("git diff failed: {e}");
+                    let e = format!("Could not diff this: {e}");
                     crate::ui::panes::placeholder(ui, &e);
                     return;
                 }
@@ -1152,6 +1170,66 @@ impl State {
                 self.analyses.request(Source::Unstaged, overrides, move || ctx.request_repaint());
             } else {
                 ui.ctx().request_repaint_after(REANALYSE_AFTER - waited);
+            }
+        }
+    }
+
+    /// The changeset the Code movement tab shows: the Commit pane's commit, or its
+    /// comparison.
+    pub fn file_map_source(&self) -> Option<Source> {
+        match (&self.compare, self.commit) {
+            (Some(c), _) => Some(Source::Compare(c.old, c.new)),
+            (None, Some(id)) => Some(Source::Commit(id)),
+            _ => None,
+        }
+    }
+
+    /// Opens the Code movement tab (or brings it to the front).
+    pub fn open_file_map(&mut self) {
+        self.show = Some(Tab::FileMap);
+    }
+
+    /// The Code movement tab: follows the Commit pane's commit.
+    pub fn file_map_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(source) = self.file_map_source() else {
+            crate::ui::panes::placeholder(ui, "Click a commit in the graph to see the code it moves.");
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let views = match self.analyses.get(source, move || ctx.request_repaint()) {
+            Analysis::Running => {
+                ui.centered_and_justified(|ui| ui.spinner());
+                return;
+            }
+            Analysis::Failed(e) => {
+                let e = format!("Could not diff this: {e}");
+                crate::ui::panes::placeholder(ui, &e);
+                return;
+            }
+            Analysis::Ready(v) => v.clone(),
+        };
+        // another changeset (or new views of it): build the view again
+        if !self.file_map.as_ref().is_some_and(|(s, m)| *s == source && Arc::ptr_eq(&m.views, &views)) {
+            self.file_map = Some((source, crate::diff::file_map::FileMapView::new(views)));
+        }
+        let (_, m) = self.file_map.as_mut().unwrap();
+        m.font_size = self.settings.editor_font_size;
+        m.vim = self.settings.vim;
+        m.trace = self.settings.file_map_colours;
+        if let Some(k) = self.map_keys.take() {
+            m.press(&k);
+        }
+        m.ui(ui, self.focused_tab == Some(Tab::FileMap));
+        // (saved with the other settings when it changes)
+        self.settings.file_map_colours = m.trace;
+        for r in m.take_requests() {
+            match r {
+                crate::diff::file_map::MapRequest::Open { path, side, line } => {
+                    // the diff of that file, in this changeset
+                    self.file = Some(FileSel { source, path: path.clone() });
+                    self.pending_goto = Some((path, side, line));
+                    self.show = Some(Tab::Diff);
+                }
             }
         }
     }
@@ -1264,6 +1342,11 @@ impl TabViewer for State {
             },
             Tab::Settings => "Settings".into(),
             Tab::Search => "Search History".into(),
+            Tab::FileMap => match (&self.file_map, self.file_map_source()) {
+                (Some((_, m)), Some(Source::Compare(..))) => format!("Code movement · {} → {}", m.views.old_label, m.views.new_label).into(),
+                (_, Some(Source::Commit(id))) => format!("Code movement · {}", &id.to_string()[..7]).into(),
+                _ => "Code movement".into(),
+            },
             Tab::Repos => match self.repos.tree.as_ref().map(crate::repos::Node::repo_count) {
                 Some(n) => format!("Repositories · {n}").into(),
                 None => "Repositories".into(),
@@ -1281,7 +1364,7 @@ impl TabViewer for State {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let c = theme::Colors::of(ui);
-        let bg = if matches!(tab, Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review) { c.editor_bg } else { c.sidebar_bg };
+        let bg = if matches!(tab, Tab::Diff | Tab::FileMap | Tab::Settings | Tab::Merge | Tab::Review) { c.editor_bg } else { c.sidebar_bg };
         ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
         match tab {
             Tab::Changes => self.changes_ui(ui),
@@ -1294,6 +1377,7 @@ impl TabViewer for State {
             Tab::Search => self.search_ui(ui),
             Tab::Review => self.review_ui(ui),
             Tab::Repos => self.repos_ui(ui),
+            Tab::FileMap => self.file_map_ui(ui),
         }
     }
 
@@ -1333,6 +1417,7 @@ impl eframe::App for App {
             s.reload_all();
         }
 
+        self.state.focused_tab = self.dock.find_active_focused().map(|(_, t)| *t);
         let visible = self.visible_tabs();
         let mut clicked = None;
         egui::Panel::bottom("status").exact_size(22.0).resizable(false).frame(egui::Frame::NONE).show(ui, |ui| self.state.status_bar(ui));

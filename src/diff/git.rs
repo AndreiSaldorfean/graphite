@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use super::model::{Annotation, Block, FileView, Peer, Seg, tag, word_diff};
+use super::model::{Block, FileView, Seg};
 
 /// Config that pins what git prints, whatever the user's config says.
 const CONFIG: &[&str] = &[
@@ -109,8 +109,29 @@ pub enum NewSide {
     Worktree,
 }
 
-/// The views of the files `git diff <args>` changes.
-pub fn views(git: &Git, args: &[&str], index: Option<&Path>, new_side: &NewSide) -> Result<Vec<FileView>> {
+/// What a changeset changed: each file's line diff, and the code that
+/// moved (within files and across them).
+pub struct Changeset {
+    /// git's line diff of each file (moved lines are plain changes here),
+    /// lines without colours
+    pub files: Vec<FileView>,
+    pub moves: Vec<Moved>,
+}
+
+/// A block of code that moved, with indices into `Changeset::files`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    pub old_file: usize,
+    pub new_file: usize,
+    /// lines it left and lines it came back as (0-based, end exclusive)
+    pub old: [usize; 2],
+    pub new: [usize; 2],
+    /// share of its lines that are the same at both ends
+    pub similarity: f64,
+}
+
+/// The files `git diff <args>` changes and the code it moved.
+pub fn changeset(git: &Git, args: &[&str], index: Option<&Path>, new_side: &NewSide) -> Result<Changeset> {
     let mut full: Vec<&str> = vec!["diff"];
     full.extend(DIFF);
     full.push(WHOLE);
@@ -125,8 +146,68 @@ pub fn views(git: &Git, args: &[&str], index: Option<&Path>, new_side: &NewSide)
             f.lines = lines_of(&text).into_iter().enumerate().map(|(i, t)| Line { tag: b' ', moved: None, old: Some(i), new: Some(i), text: t }).collect();
         }
     }
-    let moves = grow(&files, pair(&files));
-    Ok(build(&files, &moves))
+    let moves = grow(&files, pair(&files))
+        .into_iter()
+        .map(|m| {
+            let same = m.rows.iter().filter(|r| matches!(*r, [Some(o), Some(n)] if key(&text_at(&files[m.old_file], true, *o)) == key(&text_at(&files[m.new_file], false, *n)))).count();
+            let len = (m.old[1] - m.old[0]).max(m.new[1] - m.new[0]).max(1);
+            Moved { old_file: m.old_file, new_file: m.new_file, old: m.old, new: m.new, similarity: same as f64 / len as f64 }
+        })
+        .collect();
+    Ok(Changeset { files: files.iter().map(plain_view).collect(), moves })
+}
+
+/// A line of a file's old or new side.
+fn text_at(f: &Patch, old: bool, line: usize) -> String {
+    f.lines.iter().find(|l| if old { l.old == Some(line) } else { l.new == Some(line) }).map(|l| l.text.clone()).unwrap_or_default()
+}
+
+/// A file's line diff as git has it: unchanged runs (`eq`) and the changes
+/// between them (`chg`), lines plain.
+fn plain_view(f: &Patch) -> FileView {
+    let side = |old: bool| -> Vec<Vec<Seg>> {
+        let present = if old { f.old_path.is_some() } else { f.new_path.is_some() };
+        if !present {
+            return Vec::new();
+        }
+        f.lines.iter().filter(|l| if old { l.old.is_some() } else { l.new.is_some() }).map(|l| if l.text.is_empty() { Vec::new() } else { vec![(l.text.clone(), "eq", "")] }).collect()
+    };
+    let mut blocks: Vec<Block> = Vec::new();
+    for l in &f.lines {
+        let eq = l.tag == b' ';
+        let k = if eq { "eq" } else { "chg" };
+        let grow_range = |r: &mut Option<[usize; 2]>, line: Option<usize>| {
+            if let Some(line) = line {
+                match r {
+                    Some(r) => r[1] = line + 1,
+                    None => *r = Some([line, line + 1]),
+                }
+            }
+        };
+        match blocks.last_mut() {
+            Some(b) if b.k == k => {
+                grow_range(&mut b.o, l.old);
+                grow_range(&mut b.n, l.new);
+            }
+            _ => {
+                let mut b = Block { k, o: None, n: None, change: None };
+                grow_range(&mut b.o, l.old);
+                grow_range(&mut b.n, l.new);
+                blocks.push(b);
+            }
+        }
+    }
+    let path = f.new_path.as_deref().or(f.old_path.as_deref()).unwrap_or_default();
+    FileView {
+        old_path: f.old_path.clone(),
+        new_path: f.new_path.clone(),
+        status: f.status,
+        language: crate::syntax::language(path),
+        old_lines: side(true),
+        new_lines: side(false),
+        blocks,
+        annotations: Vec::new(),
+    }
 }
 
 /// The moves of `git diff <old> <new>`: (blocks, lines at the old end, some
@@ -390,10 +471,6 @@ impl Move {
     fn exact(old_file: usize, new_file: usize, o: usize, n: usize, len: usize) -> Self {
         Move { old_file, new_file, old: [o, o + len], new: [n, n + len], rows: (0..len).map(|j| [Some(o + j), Some(n + j)]).collect() }
     }
-
-    fn modified(&self) -> bool {
-        self.rows.iter().any(|r| r[0].is_none() || r[1].is_none())
-    }
 }
 
 /// A run of moved lines on one side, in one colour.
@@ -474,20 +551,6 @@ fn pair(files: &[Patch]) -> Vec<Move> {
         }
     }
     moves
-}
-
-/// A side's lines in a region of changes, grouped: the move they belong
-/// to (None: plain changes) and their range.
-fn pieces(lines: &[usize], move_of: &HashMap<usize, usize>) -> Vec<(Option<usize>, [usize; 2])> {
-    let mut out: Vec<(Option<usize>, [usize; 2])> = Vec::new();
-    for &l in lines {
-        let m = move_of.get(&l).copied();
-        match out.last_mut() {
-            Some((pm, r)) if *pm == m && r[1] == l => r[1] = l + 1,
-            _ => out.push((m, [l, l + 1])),
-        }
-    }
-    out
 }
 
 /// The most lines a move takes in on each side to join up with the next
@@ -635,188 +698,6 @@ fn align(o: &[usize], n: &[usize], dels: &HashMap<usize, &str>, adds: &HashMap<u
     rows
 }
 
-fn build(files: &[Patch], moves: &[Move]) -> Vec<FileView> {
-    // line -> move, per file and side
-    let mut old_move: Vec<HashMap<usize, usize>> = vec![HashMap::new(); files.len()];
-    let mut new_move: Vec<HashMap<usize, usize>> = vec![HashMap::new(); files.len()];
-    for (mi, m) in moves.iter().enumerate() {
-        old_move[m.old_file].extend((m.old[0]..m.old[1]).map(|l| (l, mi)));
-        new_move[m.new_file].extend((m.new[0]..m.new[1]).map(|l| (l, mi)));
-    }
-    let mut views: Vec<FileView> = files.iter().enumerate().map(|(fi, f)| view(f, &old_move[fi], &new_move[fi])).collect();
-
-    // what changed on the way: lines one end has alone in full, changed
-    // lines word by word
-    let text = |segs: &[Seg]| segs.iter().map(|s| s.0.as_str()).collect::<String>();
-    for m in moves {
-        for r in &m.rows {
-            match *r {
-                [Some(o), None] => mark_line(&mut views[m.old_file].old_lines[o], "del"),
-                [None, Some(n)] => mark_line(&mut views[m.new_file].new_lines[n], "ins"),
-                [Some(o), Some(n)] => {
-                    let (a, b) = (text(&views[m.old_file].old_lines[o]), text(&views[m.new_file].new_lines[n]));
-                    if key(&a) != key(&b) {
-                        let (da, db) = word_diff(&a, &b);
-                        let ol = &mut views[m.old_file].old_lines[o];
-                        *ol = tag(ol, &da, "del");
-                        let nl = &mut views[m.new_file].new_lines[n];
-                        *nl = tag(nl, &db, "ins");
-                    }
-                }
-                [None, None] => {}
-            }
-        }
-    }
-
-    // each end of a move gets the other end as its peer
-    for (mi, m) in moves.iter().enumerate() {
-        for moved_out in [true, false] {
-            let (here, there) = if moved_out { (m.old_file, m.new_file) } else { (m.new_file, m.old_file) };
-            let (local, far) = if moved_out { (m.old, m.new) } else { (m.new, m.old) };
-            let far_lines = if moved_out { &views[there].new_lines } else { &views[there].old_lines };
-            let lines: Vec<Vec<Seg>> = far_lines[far[0]..far[1].min(far_lines.len())].to_vec();
-            let file = if moved_out { views[there].new_path.clone() } else { views[there].old_path.clone() }.unwrap_or_default();
-            let same = m.rows.iter().filter(|r| r[0].is_some() && r[1].is_some()).count();
-            let similarity = Some(same as f64 / (m.old[1] - m.old[0]).max(m.new[1] - m.new[0]).max(1) as f64);
-            let v = &mut views[here];
-            let pi = v.peers.len();
-            let peer = Peer {
-                change: mi,
-                side: if moved_out { "new" } else { "old" },
-                file,
-                start: far[0],
-                end: far[1],
-                lines,
-                rows: m.rows.iter().map(|r| if moved_out { *r } else { [r[1], r[0]] }).collect(),
-                local,
-                similarity,
-                modified: m.modified(),
-            };
-            let path = if moved_out { v.old_path.clone() } else { v.new_path.clone() }.unwrap_or_default();
-            v.annotations.push(Annotation { side: if moved_out { "old" } else { "new" }, line: local[0], text: super::view::move_label(&peer, &path) });
-            v.peers.push(peer);
-            for b in v.blocks.iter_mut().filter(|b| b.k == "mov" && b.change == Some(mi) && if moved_out { b.o.is_some() } else { b.n.is_some() }) {
-                b.peer = Some(pi);
-            }
-        }
-    }
-    views
-}
-
-/// The view of one file (moves without their peers yet).
-fn view(f: &Patch, old_move: &HashMap<usize, usize>, new_move: &HashMap<usize, usize>) -> FileView {
-    let side_text = |old: bool| -> Vec<&str> { f.lines.iter().filter(|l| if old { l.old.is_some() } else { l.new.is_some() }).map(|l| l.text.as_str()).collect() };
-    let (old_text, new_text) = (side_text(true), side_text(false));
-    let segs = |p: Option<&str>, lines: &[&str]| -> Vec<Vec<Seg>> {
-        let Some(p) = p else { return Vec::new() };
-        let mut hl = crate::syntax::highlight(p, &lines.join("\n"));
-        hl.resize(lines.len(), Vec::new());
-        hl.into_iter().map(|l| l.into_iter().map(|(t, syn)| (t, "eq", syn)).collect()).collect()
-    };
-    let mut old_lines = if f.old_path.is_some() { segs(f.old_path.as_deref(), &old_text) } else { Vec::new() };
-    let mut new_lines = if f.new_path.is_some() { segs(f.new_path.as_deref(), &new_text) } else { Vec::new() };
-
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut i = 0;
-    while i < f.lines.len() {
-        let l = &f.lines[i];
-        if l.tag == b' ' {
-            let (o, n) = (l.old.unwrap(), l.new.unwrap());
-            match blocks.last_mut() {
-                Some(Block { k: "eq", o: Some(bo), n: Some(bn), .. }) if bo[1] == o && bn[1] == n => {
-                    bo[1] += 1;
-                    bn[1] += 1;
-                }
-                _ => blocks.push(Block { k: "eq", o: Some([o, o + 1]), n: Some([n, n + 1]), change: None, peer: None }),
-            }
-            i += 1;
-            continue;
-        }
-        // a region of changes: everything up to the next unchanged line
-        let start = i;
-        while i < f.lines.len() && f.lines[i].tag != b' ' {
-            i += 1;
-        }
-        let region = &f.lines[start..i];
-        let olds: Vec<usize> = region.iter().filter_map(|l| l.old).collect();
-        let news: Vec<usize> = region.iter().filter_map(|l| l.new).collect();
-        let (mut a, mut b) = (pieces(&olds, old_move).into_iter().peekable(), pieces(&news, new_move).into_iter().peekable());
-        loop {
-            let block = match (a.peek().copied(), b.peek().copied()) {
-                (None, None) => break,
-                (Some((Some(m), r)), _) => {
-                    a.next();
-                    Block { k: "mov", o: Some(r), n: None, change: Some(m), peer: None }
-                }
-                (_, Some((Some(m), r))) => {
-                    b.next();
-                    Block { k: "mov", o: None, n: Some(r), change: Some(m), peer: None }
-                }
-                (o, n) => {
-                    let (o, n) = (o.map(|p| p.1), n.map(|p| p.1));
-                    if o.is_some() {
-                        a.next();
-                    }
-                    if n.is_some() {
-                        b.next();
-                    }
-                    let k = changed_words(&mut old_lines, &mut new_lines, o, n);
-                    Block { k, o, n, change: None, peer: None }
-                }
-            };
-            blocks.push(block);
-        }
-    }
-    FileView { old_path: f.old_path.clone(), new_path: f.new_path.clone(), old_lines, new_lines, blocks, annotations: Vec::new(), peers: Vec::new() }
-}
-
-/// A whole line (from its first non-blank) as `class`.
-fn mark_line(segs: &mut Vec<Seg>, class: &'static str) {
-    let t: String = segs.iter().map(|s| s.0.as_str()).collect();
-    let from = t.chars().take_while(|c| c.is_whitespace()).count();
-    *segs = tag(segs, &[(from, t.chars().count())], class);
-}
-
-/// Marks what changed in a block of changed lines, word by word where a
-/// line pairs up with one on the other side (whole lines otherwise), and
-/// says what kind of block it is: `ws` if only whitespace changed.
-fn changed_words(old: &mut [Vec<Seg>], new: &mut [Vec<Seg>], o: Option<[usize; 2]>, n: Option<[usize; 2]>) -> &'static str {
-    let text = |segs: &[Seg]| segs.iter().map(|s| s.0.as_str()).collect::<String>();
-    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let (o, n) = (o.unwrap_or([0, 0]), n.unwrap_or([0, 0]));
-    let (lo, ln) = (o[1] - o[0], n[1] - n[0]);
-    if lo == ln && lo > 0 && (0..lo).all(|j| squash(&text(&old[o[0] + j])) == squash(&text(&new[n[0] + j]))) {
-        return "ws";
-    }
-    let whole = |segs: &mut Vec<Seg>, class: &'static str| {
-        let t = text(segs);
-        let from = t.chars().take_while(|c| c.is_whitespace()).count();
-        *segs = tag(segs, &[(from, t.chars().count())], class);
-    };
-    for j in 0..lo.max(ln) {
-        let (a, b) = (old.get(o[0] + j).filter(|_| j < lo).map(|s| text(s)), new.get(n[0] + j).filter(|_| j < ln).map(|s| text(s)));
-        match (a, b) {
-            (Some(a), Some(b)) => {
-                let (da, db) = word_diff(&a, &b);
-                let changed: usize = da.iter().chain(&db).map(|r| r.1 - r.0).sum();
-                let total = a.chars().filter(|c| !c.is_whitespace()).count() + b.chars().filter(|c| !c.is_whitespace()).count();
-                if changed * 10 > total.max(1) * 6 {
-                    // too different to pair up
-                    whole(&mut old[o[0] + j], "del");
-                    whole(&mut new[n[0] + j], "ins");
-                } else {
-                    old[o[0] + j] = tag(&old[o[0] + j], &da, "del");
-                    new[n[0] + j] = tag(&new[n[0] + j], &db, "ins");
-                }
-            }
-            (Some(_), None) => whole(&mut old[o[0] + j], "del"),
-            (None, Some(_)) => whole(&mut new[n[0] + j], "ins"),
-            (None, None) => {}
-        }
-    }
-    "chg"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -871,22 +752,24 @@ mod algorithm {
         };
         let old = commit(file(&[SEND, STATS, INIT, RESET, RECV]));
         let new = commit(file(&[INIT, RECV, RESET, SEND, STATS]));
-        let v = views(&Git::new(&dir), &[&old, &new], None, &NewSide::Rev(new.clone())).unwrap();
-        let eq: Vec<_> = v[0].blocks.iter().filter(|b| b.k == "eq").map(|b| (b.o.unwrap(), b.n.unwrap())).collect();
+        let cs = changeset(&Git::new(&dir), &[&old, &new], None, &NewSide::Rev(new.clone())).unwrap();
+        let f = &cs.files[0];
+        let eq: Vec<_> = f.blocks.iter().filter(|b| b.k == "eq").map(|b| (b.o.unwrap(), b.n.unwrap())).collect();
         // the includes, then link_send + link_stats (old 4..22 at new 33..51)
-        assert_eq!(eq, [([0, 4], [0, 4]), ([4, 22], [33, 51])], "{:?}", v[0].blocks);
-        // link_init, link_recv and link_reset each moved up (no blank-line moves)
-        let moved = |old: bool| -> Vec<[usize; 2]> { v[0].blocks.iter().filter(|b| b.k == "mov").filter_map(|b| if old { b.o } else { b.n }).collect() };
-        // (link_reset takes the blank line after it along)
-        assert_eq!(moved(false), [[4, 13], [13, 25], [26, 33]], "{:?}", v[0].blocks);
-        assert_eq!(moved(true), [[23, 32], [32, 39], [39, 51]], "{:?}", v[0].blocks);
-        assert_eq!(v[0].peers.len(), 6, "each end of the three moves");
+        assert_eq!(eq, [([0, 4], [0, 4]), ([4, 22], [33, 51])], "{:?}", f.blocks);
+        assert!(f.blocks.iter().all(|b| b.k == "eq" || b.k == "chg"), "no moves in the line diff");
+        // link_init, link_recv and link_reset each moved up (link_reset
+        // takes the blank line after it along)
+        let mut moved: Vec<_> = cs.moves.iter().map(|m| (m.old, m.new)).collect();
+        moved.sort_by_key(|m| m.1);
+        assert_eq!(moved, [([23, 32], [4, 13]), ([39, 51], [13, 25]), ([32, 39], [26, 33])]);
+        assert!(cs.moves.iter().all(|m| m.similarity == 1.0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A function moves to another file and gains a line on the way. git
     /// colours only its head as moved (the tail is too short to count): the
-    /// move takes the tail in, and the added line is the only change.
+    /// move takes the tail in, the added line inside it.
     #[test]
     fn moved_and_gained_a_line() {
         let dir = std::env::temp_dir().join(format!("graphite-gained-{}", std::process::id()));
@@ -904,23 +787,13 @@ mod algorithm {
         };
         let old = commit(format!("{head}{INIT}\n{RECV}\n{SEND}"), format!("{head}{RESET}"));
         let new = commit(format!("{head}{INIT}\n{SEND}"), format!("{head}{RESET}\n{gained}"));
-        let v = views(&Git::new(&dir), &[&old, &new], None, &NewSide::Rev(new.clone())).unwrap();
-        let rx = v.iter().find(|f| f.new_path.as_deref() == Some("rx.c")).unwrap();
-        let link = v.iter().find(|f| f.new_path.as_deref() == Some("link.c")).unwrap();
-        let moved = |f: &FileView, old: bool| -> Vec<[usize; 2]> { f.blocks.iter().filter(|b| b.k == "mov").filter_map(|b| if old { b.o } else { b.n }).collect() };
-        // all of link_recv (13 lines, 12 before) is one move at both ends
-        assert_eq!(moved(rx, false), [[11, 24]], "{:?}", rx.blocks);
-        assert_eq!(moved(link, true), [[13, 25]], "{:?}", link.blocks);
-        assert_eq!((rx.peers.len(), link.peers.len()), (1, 1));
-        let p = &rx.peers[0];
-        assert!(p.modified);
-        // the added line is the only one link.c's end hasn't
-        let alone: Vec<usize> = p.rows.iter().filter(|r| r[1].is_none()).filter_map(|r| r[0]).collect();
-        assert_eq!(alone, [19]);
-        assert!(rx.new_lines[19].iter().any(|s| s.1 == "ins"), "{:?}", rx.new_lines[19]);
-        let rows = super::super::rows::build(rx);
-        let kinds: Vec<_> = rows.iter().filter(|r| r.peer.is_some()).map(|r| (r.n, r.k)).filter(|r| r.1 != super::super::rows::Kind::Mov).collect();
-        assert_eq!(kinds, [(Some(19), super::super::rows::Kind::Chg)], "only the added line is a change");
+        let cs = changeset(&Git::new(&dir), &[&old, &new], None, &NewSide::Rev(new.clone())).unwrap();
+        let file = |p: &str| cs.files.iter().position(|f| f.new_path.as_deref() == Some(p)).unwrap();
+        // all of link_recv (12 lines, 13 after) is one move, from link.c to rx.c
+        assert_eq!(cs.moves.len(), 1, "{:?}", cs.moves);
+        let m = &cs.moves[0];
+        assert_eq!((m.old_file, m.old, m.new_file, m.new), (file("link.c"), [13, 25], file("rx.c"), [11, 24]));
+        assert!((m.similarity - 12.0 / 13.0).abs() < 1e-9, "{}", m.similarity);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -939,7 +812,7 @@ mod timing {
         for id in walk.take(300).flatten() {
             let Ok(p) = repo.find_commit(id).and_then(|c| c.parent_id(0)) else { continue };
             let t = std::time::Instant::now();
-            let v = super::views(&git, &[&p.to_string(), &id.to_string()], None, &super::NewSide::Rev(id.to_string())).unwrap();
+            let v = super::changeset(&git, &[&p.to_string(), &id.to_string()], None, &super::NewSide::Rev(id.to_string())).unwrap().files;
             let lines: usize = v.iter().map(|f| f.old_lines.len() + f.new_lines.len()).sum();
             if t.elapsed().as_millis() > 300 {
                 println!("{} {:?} files {} lines {lines}", &id.to_string()[..8], t.elapsed(), v.len());

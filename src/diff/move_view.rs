@@ -1,0 +1,550 @@
+//! The move view under the Code movement map: the file the code left
+//! (left) and the file it went to (right), whole. Every block that moved
+//! between the two is framed in its move's colour on both sides and joined
+//! by its own ribbon across the gap; the picked move's two ends sit level
+//! (the left file slides to it). Inside a block, lines that are the same at
+//! both ends are plain; lines that changed on the way are red and green
+//! with the words that differ marked. Click a block or a ribbon to pick it.
+
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
+use super::model::Seg;
+
+use super::analysis::Views;
+use super::moved::{ALIKE, Word, WordRange, likeness, pair_lines, plain, refine, squash, tag_words, word_ops};
+use super::view::{Palette, Words, seg_job_with};
+
+/// How a row of the move view relates its two lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RowKind {
+    /// the same at both ends (whitespace aside)
+    Same,
+    /// changed on the way: the words that differ are marked
+    Changed,
+    /// only the old end has it (removed on the way)
+    Removed,
+    /// only the new end has it (added on the way)
+    Added,
+}
+
+/// One row: the old line and the new line beside it (line number in its
+/// file and highlighted text), either may be missing.
+pub struct MoveRow {
+    pub old: Option<(usize, Vec<Seg>)>,
+    pub new: Option<(usize, Vec<Seg>)>,
+    pub kind: RowKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// lines moved (the old block)
+    pub moved: usize,
+    /// words replaced, removed and added on the way (a line only one end
+    /// has counts as one removal or addition)
+    pub replaced: usize,
+    pub removed: usize,
+    pub added: usize,
+}
+
+pub struct MoveView {
+    pub change: usize,
+    /// the block's first telling line ("int crc16_update(…)")
+    pub name: String,
+    pub edited: bool,
+    /// "link.c:14–25 → util.c:12–23"
+    pub route: String,
+    /// "link.c:14–25 · 478248b^" / "util.c:12–23 · 478248b"
+    pub old_label: String,
+    pub new_label: String,
+    /// the picked move's lines, paired (the files show them marked)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub rows: Vec<MoveRow>,
+    pub counts: Counts,
+    /// the two files (old path, new path)
+    pub paths: [String; 2],
+    /// each side's whole file, the moved lines marked, and how each line
+    /// changed on the way (None: as it was, or not moved)
+    files: [Vec<Vec<Seg>>; 2],
+    kinds: [Vec<Option<RowKind>>; 2],
+    /// every move between the two files: (id, old lines, new lines)
+    pub moves: Vec<(usize, [usize; 2], [usize; 2])>,
+    /// the picked move's lines (old, new)
+    blocks: [[usize; 2]; 2],
+    /// not drawn yet: the picked block still to put near the top
+    fresh: bool,
+    /// how far the new file is scrolled (px); the old one is shifted so the
+    /// picked move is level
+    scroll: f32,
+    /// the last frame's code height, and the ribbons and frames as drawn
+    /// (for clicks)
+    code_h: f32,
+    hits: Vec<Hit>,
+    hscroll: f32,
+    /// the last frame's half page and row height (for key scrolls)
+    page: f32,
+    rh: f32,
+}
+
+fn text(segs: &[Seg]) -> String {
+    segs.iter().map(|s| s.0.as_str()).collect::<String>().trim_end_matches(['\n', '\r']).to_string()
+}
+
+/// "14–25" (1-based), or "14" for one line.
+fn lines_label(b: [usize; 2]) -> String {
+    if b[1] - b[0] > 1 { format!("{}–{}", b[0] + 1, b[1]) } else { format!("{}", b[0] + 1) }
+}
+
+/// The whole text of a line as one range (without its leading and trailing
+/// whitespace).
+fn whole_line(s: &str, w: Word) -> Vec<WordRange> {
+    let lead = s.chars().take_while(|c| c.is_whitespace()).count();
+    let len = s.trim_end().chars().count();
+    if len > lead { vec![(lead, len, w)] } else { Vec::new() }
+}
+
+/// A move as drawn: its id, its ribbon's top and bottom edges, its two
+/// frames.
+type Hit = (usize, Vec<Pos2>, Vec<Pos2>, [Rect; 2]);
+
+/// A ribbon from a block on the left to one on the right: its top and
+/// bottom edges, from the left frame's right side to the right frame's left.
+fn ribbon(f: [Rect; 2]) -> (Vec<Pos2>, Vec<Pos2>) {
+    let (a, b) = (f[0], f[1]);
+    let (x0, x1) = (a.right(), b.left());
+    let mid = (x0 + x1) / 2.0;
+    let curve = |y0: f32, y1: f32| -> Vec<Pos2> {
+        let c = [Pos2::new(x0, y0), Pos2::new(mid, y0), Pos2::new(mid, y1), Pos2::new(x1, y1)];
+        (0..=20)
+            .map(|i| {
+                let t = i as f32 / 20.0;
+                let u = 1.0 - t;
+                (c[0].to_vec2() * (u * u * u) + c[1].to_vec2() * (3.0 * u * u * t) + c[2].to_vec2() * (3.0 * u * t * t) + c[3].to_vec2() * (t * t * t)).to_pos2()
+            })
+            .collect()
+    };
+    (curve(a.top(), b.top()), curve(a.bottom(), b.bottom()))
+}
+
+/// Whether `p` is inside the band between the edges `t` and `b`.
+fn in_band(t: &[Pos2], b: &[Pos2], p: Pos2) -> bool {
+    t.windows(2).zip(b.windows(2)).any(|(t, b)| {
+        if p.x < t[0].x || p.x > t[1].x {
+            return false;
+        }
+        let k = if t[1].x > t[0].x { (p.x - t[0].x) / (t[1].x - t[0].x) } else { 0.0 };
+        let (yt, yb) = (t[0].y + (t[1].y - t[0].y) * k, b[0].y + (b[1].y - b[0].y) * k);
+        p.y >= yt.min(yb) && p.y <= yt.max(yb)
+    })
+}
+
+impl MoveView {
+    /// The move view of `change` (a move with both ends), or None.
+    pub fn new(views: &Views, change: usize) -> Option<Self> {
+        let map = &views.map;
+        let c = map.change(change)?;
+        let (o, n) = (&c.old, &c.new);
+        let old_lines = &views.files.iter().find(|f| f.old_path.as_deref() == Some(o.file.as_str()))?.old_lines;
+        let new_lines = &views.files.iter().find(|f| f.new_path.as_deref() == Some(n.file.as_str()))?.new_lines;
+        let ob = [o.start.min(old_lines.len()), o.end.min(old_lines.len())];
+        let nb = [n.start.min(new_lines.len()), n.end.min(new_lines.len())];
+
+        let (rows, counts) = Self::pair(old_lines, new_lines, ob, nb);
+
+        // every move between these two files, marked on both
+        let mut files: [Vec<Vec<Seg>>; 2] = [old_lines.iter().map(|l| plain(l)).collect(), new_lines.iter().map(|l| plain(l)).collect()];
+        let mut kinds: [Vec<Option<RowKind>>; 2] = [vec![None; old_lines.len()], vec![None; new_lines.len()]];
+        let mut moves = Vec::new();
+        for m in &map.changes {
+            if m.old.file != o.file || m.new.file != n.file {
+                continue;
+            }
+            let mb = [m.old.start.min(old_lines.len()), m.old.end.min(old_lines.len())];
+            let nb2 = [m.new.start.min(new_lines.len()), m.new.end.min(new_lines.len())];
+            let (rs, _) = Self::pair(old_lines, new_lines, mb, nb2);
+            for r in rs {
+                let kind = (r.kind != RowKind::Same).then_some(r.kind);
+                if let Some((l, segs)) = r.old {
+                    files[0][l] = segs;
+                    kinds[0][l] = kind;
+                }
+                if let Some((l, segs)) = r.new {
+                    files[1][l] = segs;
+                    kinds[1][l] = kind;
+                }
+            }
+            moves.push((m.id, mb, nb2));
+        }
+
+        let short = super::file_map::short_label;
+        Some(Self {
+            change,
+            name: n.name.clone(),
+            edited: map.is_edited(change),
+            route: format!("{}:{} → {}:{}", o.file, lines_label(ob), n.file, lines_label(nb)),
+            old_label: format!("{}:{} · {}", o.file, lines_label(ob), short(&views.old_label)),
+            new_label: format!("{}:{} · {}", n.file, lines_label(nb), short(&views.new_label)),
+            rows,
+            counts,
+            paths: [o.file.clone(), n.file.clone()],
+            files,
+            kinds,
+            moves,
+            blocks: [ob, nb],
+            fresh: true,
+            scroll: 0.0,
+            code_h: 0.0,
+            hits: Vec::new(),
+            hscroll: 0.0,
+            page: 0.0,
+            rh: 18.0,
+        })
+    }
+
+    /// The lines of a move's two blocks paired like a diff would pair them,
+    /// and what changed on the way.
+    fn pair(old_lines: &[Vec<Seg>], new_lines: &[Vec<Seg>], ob: [usize; 2], nb: [usize; 2]) -> (Vec<MoveRow>, Counts) {
+        // pair the two blocks' lines like a diff would: same lines, then the
+        // changed ones by how alike they are; unlike ones stand alone
+        let (a, b): (Vec<String>, Vec<String>) = (old_lines[ob[0]..ob[1]].iter().map(|l| text(l)).collect(), new_lines[nb[0]..nb[1]].iter().map(|l| text(l)).collect());
+        let pairs = refine(pair_lines(&a, &b), &|l| a[l].clone(), &|l| b[l].clone());
+        let mut counts = Counts { moved: ob[1] - ob[0], ..Default::default() };
+        let count = |r: &[WordRange], w: Word| r.iter().filter(|x| x.2 == w).count();
+        let mut rows = Vec::new();
+        for (x, y) in pairs {
+            let row = match (x, y) {
+                (Some(x), Some(y)) if squash(&a[x]) == squash(&b[y]) => {
+                    MoveRow { old: Some((ob[0] + x, plain(&old_lines[ob[0] + x]))), new: Some((nb[0] + y, plain(&new_lines[nb[0] + y]))), kind: RowKind::Same }
+                }
+                (Some(x), Some(y)) if likeness(&a[x], &b[y]) >= ALIKE => {
+                    let (ra, rb) = word_ops(&a[x], &b[y]);
+                    counts.replaced += count(&ra, Word::Rep);
+                    counts.removed += count(&ra, Word::Del);
+                    counts.added += count(&rb, Word::Ins);
+                    MoveRow { old: Some((ob[0] + x, tag_words(&plain(&old_lines[ob[0] + x]), &ra))), new: Some((nb[0] + y, tag_words(&plain(&new_lines[nb[0] + y]), &rb))), kind: RowKind::Changed }
+                }
+                // not alike: a line removed and one added
+                (Some(x), Some(y)) => {
+                    rows.push(Self::alone_old(&a, old_lines, ob, x, &mut counts));
+                    Self::alone_new(&b, new_lines, nb, y, &mut counts)
+                }
+                (Some(x), None) => Self::alone_old(&a, old_lines, ob, x, &mut counts),
+                (None, Some(y)) => Self::alone_new(&b, new_lines, nb, y, &mut counts),
+                (None, None) => continue,
+            };
+            rows.push(row);
+        }
+
+        (rows, counts)
+    }
+
+    /// Takes over the scroll of the view this one replaces, when it shows
+    /// the same two files and the new end of this move was in view: picking
+    /// another move then only slides the left file.
+    pub fn follow(&mut self, prev: &MoveView) {
+        if prev.paths != self.paths || prev.code_h <= 0.0 {
+            return;
+        }
+        let (rh, [s, e]) = (prev.rh, self.blocks[1]);
+        let (y0, y1) = (s as f32 * rh - prev.scroll, e as f32 * rh - prev.scroll);
+        if y0 >= 0.0 && y1.min(y0 + prev.code_h * 0.5) <= prev.code_h {
+            self.scroll = prev.scroll;
+            self.fresh = false;
+        }
+        self.hscroll = prev.hscroll;
+    }
+
+    /// An old line only the old end has (blank lines aren't counted).
+    fn alone_old(a: &[String], lines: &[Vec<Seg>], b: [usize; 2], x: usize, counts: &mut Counts) -> MoveRow {
+        let r = whole_line(&a[x], Word::Del);
+        counts.removed += usize::from(!r.is_empty());
+        let kind = if r.is_empty() { RowKind::Same } else { RowKind::Removed };
+        MoveRow { old: Some((b[0] + x, tag_words(&plain(&lines[b[0] + x]), &r))), new: None, kind }
+    }
+
+    /// A new line only the new end has (blank lines aren't counted).
+    fn alone_new(t: &[String], lines: &[Vec<Seg>], b: [usize; 2], y: usize, counts: &mut Counts) -> MoveRow {
+        let r = whole_line(&t[y], Word::Ins);
+        counts.added += usize::from(!r.is_empty());
+        let kind = if r.is_empty() { RowKind::Same } else { RowKind::Added };
+        MoveRow { old: None, new: Some((b[0] + y, tag_words(&plain(&lines[b[0] + y]), &r))), kind }
+    }
+
+    pub fn scroll_lines(&mut self, n: f32) {
+        self.scroll += n * self.rh;
+    }
+
+    pub fn scroll_pages(&mut self, n: f32) {
+        self.scroll += n * self.page;
+    }
+
+    /// Draws the view in `rect`; `nav`: this move's place among the moves
+    /// (1-based) and their count; `colour`: a move's colour. Returns the
+    /// move clicked, if one was.
+    pub fn ui(&mut self, ui: &mut Ui, rect: Rect, font_size: f32, nav: (usize, usize), colour: &dyn Fn(usize) -> Color32) -> Option<usize> {
+        let frame = colour(self.change);
+        let pal = Palette::new(ui.visuals().dark_mode);
+        let p = ui.painter_at(rect);
+        let font = FontId::monospace(font_size);
+        let rh = (font_size * 1.45).round();
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
+        self.rh = rh;
+        let (head_h, legend_h, pane_head, gap) = (42.0, 30.0, 26.0, 72.0);
+        self.draw_header(&p, Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h)), &pal, nav, frame);
+
+        let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + head_h), Pos2::new(rect.right(), rect.bottom() - legend_h));
+        p.rect_filled(body, 0.0, pal.bg);
+        let pane_w = ((body.width() - gap) / 2.0).max(60.0);
+        let panes = [Rect::from_min_size(body.min, Vec2::new(pane_w, body.height())), Rect::from_min_size(Pos2::new(body.right() - pane_w, body.top()), Vec2::new(pane_w, body.height()))];
+        let code_h = (body.height() - pane_head).max(rh);
+        self.page = code_h / 2.0;
+
+        // one scroll: the rows are already side by side
+        let resp = ui.interact(body, ui.scope_id().with("move-view"), egui::Sense::hover());
+        if resp.hovered() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            self.scroll -= d.y;
+            self.hscroll = (self.hscroll - d.x).max(0.0);
+        }
+        // the old file is shifted so the picked move is level
+        let shift = (self.blocks[0][0] as f32 - self.blocks[1][0] as f32) * rh;
+        self.code_h = code_h;
+        if self.fresh {
+            // the picked block a fifth of the way down
+            self.scroll = self.blocks[1][0] as f32 * rh - code_h * 0.2;
+            self.fresh = false;
+        }
+        let lo = (-shift).min(0.0) - rh;
+        let hi = (self.files[1].len() as f32 * rh).max(self.files[0].len() as f32 * rh - shift) - code_h * 0.5;
+        self.scroll = self.scroll.clamp(lo, hi.max(lo));
+        let tops = [self.scroll + shift, self.scroll];
+
+        let digits = self.files.iter().map(Vec::len).max().map_or(1, |l| l.max(1).to_string().len());
+        let gutter = (digits as f32 + 1.0) * cw + 24.0;
+        let mut codes = [Rect::NOTHING; 2];
+        for (side, r) in panes.into_iter().enumerate() {
+            let hr = Rect::from_min_size(r.min, Vec2::new(r.width(), pane_head));
+            p.rect_filled(hr, 0.0, pal.header);
+            let label = if side == 0 { &self.old_label } else { &self.new_label };
+            p.with_clip_rect(hr).text(Pos2::new(hr.left() + 10.0, hr.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.0), pal.header_fg);
+            let code = Rect::from_min_max(Pos2::new(r.left(), hr.bottom()), r.max);
+            codes[side] = code;
+            let cp = p.with_clip_rect(code.intersect(p.clip_rect()));
+            self.draw_file(&cp, code, side, tops[side], &font, rh, gutter, &pal);
+        }
+
+        // each move: its two blocks framed, joined by its ribbon
+        let clip = Rect::from_min_max(Pos2::new(body.left(), body.top() + pane_head), body.max);
+        let bp = p.with_clip_rect(clip.intersect(p.clip_rect()));
+        self.hits.clear();
+        let mut order: Vec<usize> = (0..self.moves.len()).collect();
+        // the picked one last, on top
+        order.sort_by_key(|&i| self.moves[i].0 == self.change);
+        for i in order {
+            let (id, ob, nb) = self.moves[i];
+            let picked = id == self.change;
+            let c = colour(id);
+            let frame = |side: usize, b: [usize; 2]| {
+                let code = codes[side];
+                Rect::from_min_max(Pos2::new(code.left() + 1.0, code.top() + b[0] as f32 * rh - tops[side]), Pos2::new(code.right() - 1.0, code.top() + b[1] as f32 * rh - tops[side]))
+            };
+            let f = [frame(0, ob), frame(1, nb)];
+            let (t, b) = ribbon(f);
+            let fill = c.gamma_multiply(if picked { 0.35 } else { 0.16 });
+            for k in 0..t.len() - 1 {
+                bp.add(egui::Shape::convex_polygon(vec![t[k], t[k + 1], b[k + 1], b[k]], fill, Stroke::NONE));
+            }
+            let edge = Stroke::new(if picked { 1.5 } else { 1.0 }, if picked { c } else { c.gamma_multiply(0.7) });
+            bp.add(egui::Shape::line(t.clone(), edge));
+            bp.add(egui::Shape::line(b.clone(), edge));
+            for (side, r) in f.into_iter().enumerate() {
+                p.with_clip_rect(codes[side].intersect(p.clip_rect())).rect_stroke(r, CornerRadius::same(3), Stroke::new(if picked { 2.0 } else { 1.0 }, if picked { c } else { c.gamma_multiply(0.7) }), StrokeKind::Inside);
+            }
+            self.hits.push((id, t, b, f));
+        }
+
+        // a click on a block or a ribbon picks its move
+        let click = ui.interact(clip, ui.scope_id().with("move-view-click"), egui::Sense::click());
+        let mut picked = None;
+        if click.clicked()
+            && let Some(pos) = click.interact_pointer_pos()
+        {
+            picked = self.hit(pos);
+        }
+        if click.hovered() && ui.input(|i| i.pointer.hover_pos()).and_then(|p| self.hit(p)).is_some_and(|id| id != self.change) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        self.draw_legend(&p, Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - legend_h), rect.max), &pal);
+        picked
+    }
+
+    /// The move whose ribbon or block is under `p` (the picked one first).
+    fn hit(&self, p: Pos2) -> Option<usize> {
+        self.hits.iter().rev().find(|(_, t, b, f)| f.iter().any(|r| r.contains(p)) || in_band(t, b, p)).map(|h| h.0)
+    }
+
+    /// A side's whole file: the moved lines on their background (red and
+    /// green where they changed on the way), the rest plain.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_file(&self, p: &egui::Painter, code: Rect, side: usize, top: f32, font: &FontId, rh: f32, gutter: f32, pal: &Palette) {
+        let lines = &self.files[side];
+        let text_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(code.left() + gutter, code.top()), code.max).intersect(p.clip_rect()));
+        let first = (top / rh).floor().max(0.0) as usize;
+        for (l, segs) in lines.iter().enumerate().skip(first) {
+            let y = code.top() + l as f32 * rh - top;
+            if y > code.bottom() {
+                break;
+            }
+            let rr = Rect::from_min_size(Pos2::new(code.left(), y), Vec2::new(code.width(), rh));
+            let (bg, sign, sign_color) = match (self.kinds[side][l], side) {
+                (None, _) => (Color32::TRANSPARENT, "", pal.line_no),
+                (Some(_), 0) => (pal.del_line, "−", pal.sign_del),
+                _ => (pal.ins_line, "+", pal.sign_ins),
+            };
+            p.rect_filled(rr, 0.0, bg);
+            let right = rr.left() + gutter - 20.0;
+            p.text(Pos2::new(right, rr.center().y), Align2::RIGHT_CENTER, (l + 1).to_string(), font.clone(), pal.line_no);
+            p.text(Pos2::new(right + 11.0, rr.center().y), Align2::CENTER_CENTER, sign, font.clone(), sign_color);
+            let galley = p.layout_job(seg_job_with(segs, font, rh, pal, false, Words::Move));
+            text_clip.galley(Pos2::new(code.left() + gutter + 4.0 - self.hscroll, y + (rh - galley.size().y) / 2.0), galley, pal.fg);
+        }
+    }
+
+    fn draw_header(&self, p: &egui::Painter, r: Rect, pal: &Palette, nav: (usize, usize), frame: Color32) {
+        p.rect_filled(r, 0.0, pal.header);
+        p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal.border));
+        let cy = r.center().y;
+        let chip_fg = if pal.dark { Color32::from_rgb(0xd8, 0xcc, 0xff) } else { pal.mov_border };
+        let mut x = r.left() + 16.0;
+        let mut chips = vec!["⇄ Moved"];
+        if self.edited {
+            chips.push("+ edited");
+        }
+        for chip in chips {
+            let g = p.layout_no_wrap(chip.to_string(), FontId::proportional(12.0), chip_fg);
+            let cr = Rect::from_min_size(Pos2::new(x, cy - 11.0), Vec2::new(g.size().x + 14.0, 22.0));
+            p.rect_filled(cr, 4.0, frame.gamma_multiply(0.2));
+            p.rect_stroke(cr, 4.0, Stroke::new(1.0, frame.gamma_multiply(0.5)), StrokeKind::Inside);
+            p.galley(Pos2::new(cr.left() + 7.0, cy - g.size().y / 2.0), g, chip_fg);
+            x = cr.right() + 6.0;
+        }
+        // right: "Move 1 of 3 · ]m next", then what changed on the way
+        let mut rx = r.right() - 16.0;
+        let navt = if nav.1 > 1 { format!("Move {} of {} · ]m next", nav.0, nav.1) } else { format!("Move {} of {}", nav.0, nav.1) };
+        let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, navt, FontId::proportional(12.0), pal.line_no);
+        rx = t.left() - 20.0;
+        // left: the block's name and route, cut short of the navigation
+        let left = p.with_clip_rect(Rect::from_min_max(r.min, Pos2::new(rx, r.bottom())).intersect(p.clip_rect()));
+        let name = left.text(Pos2::new(x + 6.0, cy), Align2::LEFT_CENTER, &self.name, FontId::monospace(13.0), pal.fg);
+        let route = left.text(Pos2::new(name.right() + 12.0, cy), Align2::LEFT_CENTER, &self.route, FontId::proportional(12.0), pal.line_no);
+        let c = self.counts;
+        let parts = [(c.added, "added", pal.sign_ins), (c.removed, "removed", pal.sign_del), (c.replaced, "replaced", pal.rep_strand)];
+        let parts: Vec<_> = parts.into_iter().filter(|(n, _, _)| *n > 0).collect();
+        let summary = if parts.is_empty() { vec![(c.moved, "lines, unchanged", pal.line_no)] } else { parts };
+        let last = summary.len() - 1;
+        for (i, (n, word, color)) in summary.into_iter().enumerate() {
+            if rx - route.right() < 90.0 {
+                break;
+            }
+            let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, format!("{n} {word}"), FontId::proportional(12.0), color);
+            rx = t.left();
+            if i < last {
+                let d = p.text(Pos2::new(rx - 4.0, cy), Align2::RIGHT_CENTER, "·", FontId::proportional(12.0), pal.line_no);
+                rx = d.left() - 4.0;
+            }
+        }
+    }
+
+    fn draw_legend(&self, p: &egui::Painter, r: Rect, pal: &Palette) {
+        p.rect_filled(r, 0.0, pal.header);
+        p.line_segment([r.left_top(), r.right_top()], Stroke::new(1.0, pal.border));
+        let font = FontId::proportional(11.5);
+        let mut x = r.left() + 16.0;
+        let cy = r.center().y;
+        for (fill, label) in [(pal.del_line, "Removed on the way"), (pal.ins_line, "Added on the way"), (pal.rep_word, "Replaced word")] {
+            let sw = Rect::from_min_size(Pos2::new(x, cy - 6.0), Vec2::splat(12.0));
+            p.rect_filled(sw, 2.0, fill);
+            let t = p.text(Pos2::new(sw.right() + 6.0, cy), Align2::LEFT_CENTER, label, font.clone(), pal.fg);
+            x = t.right() + 18.0;
+        }
+        if r.right() - x > 220.0 {
+            p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, "Plain lines: the same at both ends", font, pal.line_no);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::analysis::tests::views_of;
+    use crate::diff::map::tests::{B, KEEP};
+
+    fn kinds(m: &MoveView) -> Vec<RowKind> {
+        m.rows.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn an_edited_cross_file_move_shows_only_its_block() {
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let v = views_of(&[("a.c", &*format!("{KEEP}\n{B}")), ("b.c", c)], &[("a.c", KEEP), ("b.c", &*format!("{c}\n{}", B.replace("0x1021", "POLY")))]);
+        let m = MoveView::new(&v, v.map.moves()[0]).expect("a move view");
+        use RowKind::*;
+        assert_eq!(kinds(&m), [Same, Same, Same, Changed, Same, Same], "the block's 6 lines, side by side");
+        assert_eq!((m.counts.moved, m.counts.replaced, m.counts.removed, m.counts.added), (6, 1, 0, 0));
+        assert!(m.edited);
+        assert_eq!(m.route, "a.c:6–11 → b.c:6–11");
+        assert_eq!(m.old_label, "a.c:6–11 · 1234567^");
+        // unchanged lines carry no diff marks; the replaced word does
+        assert!(m.rows[0].new.as_ref().unwrap().1.iter().all(|s| s.1 == "eq"));
+        let line = &m.rows[3].new.as_ref().unwrap().1;
+        assert!(line.iter().any(|s| s.1 == "rep" && s.0 == "POLY"), "{line:?}");
+        assert_eq!(m.rows[0].old.as_ref().unwrap().0, 5, "old file's line numbers");
+    }
+
+    #[test]
+    fn a_line_added_on_the_way_has_filler_opposite() {
+        let f = "int f(int a)\n{\n    return a;\n}\n";
+        let v = views_of(&[("a.c", &*format!("{B}\n{KEEP}\n{f}"))], &[("a.c", &*format!("{KEEP}\n{f}\n{}", B.replace("    return scaled", "    log(scaled);\n    return scaled")))]);
+        let m = MoveView::new(&v, v.map.moves()[0]).expect("a move view");
+        assert_eq!(m.counts.added, 1, "log(scaled) only the new end has");
+        let added: Vec<&MoveRow> = m.rows.iter().filter(|r| r.kind == RowKind::Added).collect();
+        assert_eq!(added.len(), 1);
+        assert!(added[0].old.is_none() && text(&added[0].new.as_ref().unwrap().1).contains("log(scaled)"));
+        assert!(m.rows.iter().filter(|r| r.kind != RowKind::Added).all(|r| r.kind == RowKind::Same));
+    }
+
+    #[test]
+    fn every_move_between_the_two_files_gets_its_ribbon() {
+        let c = "int c(int value)\n{\n    int doubled = value + value;\n    return doubled * checksum(value);\n}\n";
+        let v = views_of(&[("a.c", &*format!("{B}\n{KEEP}\n{c}"))], &[("a.c", &*format!("{c}\n{KEEP}\n{}", B.replace("    return scaled", "    log(scaled);\n    return scaled")))]);
+        let ids = v.map.moves();
+        assert!(ids.len() >= 2, "{:?}", v.map.changes);
+        let m = MoveView::new(&v, ids[0]).expect("a move view");
+        assert_eq!(m.moves.len(), ids.len(), "both moves, framed and joined");
+        assert_eq!(m.paths, ["a.c".to_string(), "a.c".to_string()]);
+        // the whole files, with the line added on the way marked
+        assert_eq!(m.files[1].len(), v.files[0].new_lines.len());
+        let added = (0..m.files[1].len()).filter(|&l| m.kinds[1][l] == Some(RowKind::Added)).collect::<Vec<_>>();
+        assert_eq!(added.len(), 1);
+        assert!(text(&m.files[1][added[0]]).contains("log(scaled)"));
+        // picking the other one keeps the view on the same files
+        let mut other = MoveView::new(&v, ids[1]).unwrap();
+        other.follow(&m);
+        assert_eq!(other.paths, m.paths);
+    }
+
+    #[test]
+    fn refining_pairs_the_alike_lines() {
+        let old = ["{", "    while (got < cap && clock_ms() - start < l->timeout_ms) {", "}"];
+        let new = ["{", "    uint32_t limit = l->timeout_ms + LINK_SLACK_MS;", "    while (got < cap && clock_ms() - start < limit) {", "}"];
+        let rows = vec![(Some(0), Some(0)), (Some(1), Some(1)), (None, Some(2)), (Some(2), Some(3))];
+        let r = refine(rows, &|l| old[l].to_string(), &|l| new[l].to_string());
+        assert_eq!(r, vec![(Some(0), Some(0)), (None, Some(1)), (Some(1), Some(2)), (Some(2), Some(3))]);
+        assert!(likeness("y += 0x1021;", "y += POLY;") >= ALIKE);
+    }
+
+    #[test]
+    fn pairing_by_text_handles_replaced_runs() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let p = pair_lines(&s(&["a", "b", "c", "d"]), &s(&["a", "  b", "x", "y", "d"]));
+        assert_eq!(p, vec![(Some(0), Some(0)), (Some(1), Some(1)), (Some(2), Some(2)), (None, Some(3)), (Some(3), Some(4))]);
+    }
+}

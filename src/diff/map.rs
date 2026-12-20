@@ -1,0 +1,234 @@
+//! The changeset's moved code: blocks of lines that left one place and came
+//! back in another (same file or another one), as `git diff --color-moved`
+//! finds them (see `git`), for any language and without parsing. The data
+//! behind the Code movement tab and its move view.
+
+use super::git::Moved;
+use super::model::FileView;
+
+#[derive(Clone, Debug)]
+pub struct MapFile {
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    /// added | deleted | renamed | modified
+    pub status: &'static str,
+    /// the moves that leave this file (old side) / reach it (new side), in
+    /// line order
+    pub old_rows: Vec<MapRow>,
+    pub new_rows: Vec<MapRow>,
+}
+
+/// One end of a move, as a card of the map lists it.
+#[derive(Clone, Debug)]
+pub struct MapRow {
+    /// the move's id (`MapChange::id`)
+    pub change: usize,
+    /// the block's first telling line, trimmed
+    pub name: String,
+    /// 1-based
+    pub line: usize,
+    /// how many lines the block has at this end
+    pub lines: usize,
+}
+
+/// A moved block.
+#[derive(Clone, Debug)]
+pub struct MapChange {
+    pub id: usize,
+    pub old: Span,
+    pub new: Span,
+    /// share of the moved code that's the same at both ends
+    pub similarity: f64,
+    /// the functions, types… the block holds, by tree-sitter on the
+    /// block's own lines ("link_send, link_stats"); None if it found none
+    /// (a few lines out of a function, a language it doesn't know)
+    pub what: Option<String>,
+}
+
+/// Where a block is: 0-based lines, end exclusive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub file: String,
+    /// its first telling line
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FileMap {
+    /// the changeset's files, in its order, with the moves at each end
+    pub files: Vec<MapFile>,
+    pub changes: Vec<MapChange>,
+}
+
+/// The longest name a block gets (characters).
+const NAME_MAX: usize = 60;
+
+/// The first line of `lines[from..to]` that says what the block is ("int
+/// crc16(int x)", "case CMD_PING:"): enough letters or digits, and not a
+/// comment or an attribute (`#[test]`, `@Override`) if there's better;
+/// trimmed.
+fn name_of(text: &[&str], from: usize, to: usize) -> String {
+    let telling = |l: &str| l.chars().filter(|c| c.is_alphanumeric()).count() >= 4;
+    let aside = |l: &str| {
+        let t = l.trim_start();
+        ["//", "/*", "*", "#[", "#!", "# ", "@", "--", ";", "<!--"].iter().any(|p| t.starts_with(p))
+    };
+    let block = &text[from.min(text.len())..to.min(text.len())];
+    let line = block.iter().find(|l| telling(l) && !aside(l)).or_else(|| block.iter().find(|l| telling(l))).or(block.first()).map_or("", |l| l.trim());
+    if line.chars().count() > NAME_MAX { format!("{}…", line.chars().take(NAME_MAX - 1).collect::<String>()) } else { line.to_string() }
+}
+
+/// What a block of code holds, by name: tree-sitter parses the block's
+/// lines alone (not the file around them) and lists its outermost
+/// entities.
+fn what_of(path: &str, text: &[&str], from: usize, to: usize) -> Option<String> {
+    crate::syntax::language(path)?;
+    let block = text[from.min(text.len())..to.min(text.len())].join("\n");
+    let names: Vec<String> = crate::syntax::entities(path, &block).into_iter().filter(|n| !n.is_empty()).collect();
+    match names.len() {
+        0 => None,
+        1..=3 => Some(names.join(", ")),
+        n => Some(format!("{} +{}", names[..2].join(", "), n - 2)),
+    }
+}
+
+impl FileMap {
+    /// The moves of a changeset: its files (each side's text) and the
+    /// blocks git found moved between them.
+    pub fn of(files: &[FileView], moves: &[Moved]) -> Self {
+        let text = |lines: &[Vec<super::model::Seg>]| -> Vec<String> { lines.iter().map(|l| l.iter().map(|s| s.0.as_str()).collect()).collect() };
+        let old: Vec<Vec<String>> = files.iter().map(|f| text(&f.old_lines)).collect();
+        let new: Vec<Vec<String>> = files.iter().map(|f| text(&f.new_lines)).collect();
+        let mut found: Vec<Moved> = moves.to_vec();
+        // blank lines that went along are no part of the block
+        for m in &mut found {
+            let (o, n) = (&old[m.old_file], &new[m.new_file]);
+            let blank = |t: &[String], l: usize| t.get(l).is_none_or(|l| l.trim().is_empty());
+            while m.old[1] - m.old[0] > 1 && m.new[1] - m.new[0] > 1 && blank(o, m.old[0]) && blank(n, m.new[0]) {
+                m.old[0] += 1;
+                m.new[0] += 1;
+            }
+            while m.old[1] - m.old[0] > 1 && m.new[1] - m.new[0] > 1 && blank(o, m.old[1] - 1) && blank(n, m.new[1] - 1) {
+                m.old[1] -= 1;
+                m.new[1] -= 1;
+            }
+        }
+        // in file order (the changeset's), then line
+        found.sort_by_key(|m| (m.old_file, m.old[0], m.new_file, m.new[0]));
+        let path = |f: &FileView, old: bool| if old { f.old_path.clone() } else { f.new_path.clone() }.unwrap_or_default();
+        let changes: Vec<MapChange> = found
+            .iter()
+            .enumerate()
+            .map(|(id, m)| {
+                let (of, nf) = (&files[m.old_file], &files[m.new_file]);
+                let (ot, nt): (Vec<&str>, Vec<&str>) = (old[m.old_file].iter().map(String::as_str).collect(), new[m.new_file].iter().map(String::as_str).collect());
+                let new_path = path(nf, false);
+                MapChange {
+                    id,
+                    old: Span { file: path(of, true), name: name_of(&ot, m.old[0], m.old[1]), start: m.old[0], end: m.old[1] },
+                    new: Span { file: new_path.clone(), name: name_of(&nt, m.new[0], m.new[1]), start: m.new[0], end: m.new[1] },
+                    similarity: m.similarity,
+                    what: what_of(&new_path, &nt, m.new[0], m.new[1]),
+                }
+            })
+            .collect();
+        // a card names a block by the functions in it, else its first telling line
+        let row = |c: &MapChange, s: &Span| MapRow { change: c.id, name: c.what.clone().unwrap_or_else(|| s.name.clone()), line: s.start + 1, lines: s.end - s.start };
+        let files = files
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                let mut old_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.old_file == fi).map(|(c, _)| row(c, &c.old)).collect();
+                let mut new_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.new_file == fi).map(|(c, _)| row(c, &c.new)).collect();
+                old_rows.sort_by_key(|r| r.line);
+                new_rows.sort_by_key(|r| r.line);
+                MapFile { old_path: f.old_path.clone(), new_path: f.new_path.clone(), status: f.status, old_rows, new_rows }
+            })
+            .collect();
+        Self { files, changes }
+    }
+
+    /// The move with this id.
+    pub fn change(&self, id: usize) -> Option<&MapChange> {
+        self.changes.get(id)
+    }
+
+    /// The moves' ids, in file order (old file, then line).
+    pub fn moves(&self) -> Vec<usize> {
+        (0..self.changes.len()).collect()
+    }
+
+    /// The code changed on the way (not only its place).
+    pub fn is_edited(&self, id: usize) -> bool {
+        self.change(id).is_some_and(|c| c.similarity < 0.999)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// (big enough on both sides of its fourth line for git to see it move
+    /// with that line edited: 20 letters and digits make a moved block)
+    pub(crate) const B: &str = "int b(int value)\n{\n    int scaled = value * 2;\n    scaled += 0x1021;\n    return scaled + checksum(value);\n}\n";
+    pub(crate) const KEEP: &str = "int keep(int v)\n{\n    return v - 1;\n}\n";
+
+    /// The moves of `old` -> `new` (path, text), from git.
+    pub(crate) fn map(old: &[(&str, &str)], new: &[(&str, &str)]) -> FileMap {
+        crate::diff::analysis::tests::views_of(old, new).map.clone()
+    }
+
+    #[test]
+    fn a_moved_and_edited_function_is_one_move_on_both_sides() {
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let edited = B.replace("0x1021", "POLY");
+        let m = map(&[("a.c", &format!("{KEEP}\n{B}")), ("b.c", c)], &[("a.c", KEEP), ("b.c", &format!("{c}\n{edited}"))]);
+        assert_eq!(m.moves(), vec![0]);
+        let ch = m.change(0).unwrap();
+        assert!(m.is_edited(0));
+        assert_eq!((ch.old.file.as_str(), ch.old.start, ch.old.end), ("a.c", 5, 11));
+        assert_eq!((ch.new.file.as_str(), ch.new.start, ch.new.end), ("b.c", 5, 11));
+        assert_eq!(ch.new.name, "int b(int value)");
+        assert_eq!(ch.what.as_deref(), Some("b"), "tree-sitter names it from the block alone");
+    }
+
+    #[test]
+    fn code_that_only_shifts_or_is_edited_in_place_is_no_move() {
+        let extra = "int added(void)\n{\n    return 7;\n}\n";
+        assert!(map(&[("a.c", &format!("{KEEP}\n{B}"))], &[("a.c", &format!("{extra}\n{KEEP}\n{B}"))]).moves().is_empty());
+        assert!(map(&[("a.c", B)], &[("a.c", &B.replace("0x1021", "POLY"))]).moves().is_empty());
+    }
+
+    #[test]
+    fn moves_are_found_in_any_language_and_without_functions() {
+        // a reordered list of settings: no parser would call these entities
+        let a = "alpha_timeout = 30\nalpha_retries = 5\n\nbeta_path = /var/lib/beta\nbeta_owner = service\n\ngamma = on\n";
+        let b = "gamma = on\n\nbeta_path = /var/lib/beta\nbeta_owner = service\n\nalpha_timeout = 30\nalpha_retries = 5\n";
+        let m = map(&[("conf.ini", a)], &[("conf.ini", b)]);
+        assert!(!m.moves().is_empty());
+        assert!(m.changes.iter().all(|c| c.old.file == c.new.file && !m.is_edited(c.id)));
+        assert!(m.changes.iter().all(|c| c.what.is_none()), "no language: no names");
+    }
+
+    #[test]
+    fn identical_code_elsewhere_is_no_move() {
+        // the bodies are the same lines: the diff matches them in place and
+        // only the names change (no line-based finder can tell more)
+        let f = |n: &str| format!("int {n}(int a)\n{{\n    int x = a * 3;\n    return x + 1;\n}}\n\n");
+        let old: String = ["one", "two", "three"].iter().map(|n| f(n)).collect();
+        let new: String = ["three", "two", "one"].iter().map(|n| f(n)).collect();
+        assert!(map(&[("a.c", &old)], &[("a.c", &new)]).moves().is_empty());
+    }
+
+    #[test]
+    fn long_first_lines_are_cut() {
+        let long = format!("int {}(void)", "x".repeat(100));
+        assert_eq!(name_of(&["{", &long], 0, 2).chars().count(), NAME_MAX);
+        assert_eq!(name_of(&["", "  }", "  case CMD_PING:"], 0, 3), "case CMD_PING:");
+        assert_eq!(name_of(&["/// Sums them.", "#[inline]", "fn sum(a: &[u32]) -> u32 {"], 0, 3), "fn sum(a: &[u32]) -> u32 {");
+        assert_eq!(name_of(&["#define POLY 0x1021", "#define SEED 0xffff"], 0, 2), "#define POLY 0x1021");
+        assert_eq!(name_of(&["// only a comment here"], 0, 1), "// only a comment here");
+    }
+}
