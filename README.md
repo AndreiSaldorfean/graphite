@@ -94,7 +94,11 @@ staging, unstaging, discarding, editing and amending.
   with a card on the other side that its moves reach: the two sit level,
   the rest of the map fades; click an empty spot or press `Esc` to see
   every file again. Right-click a card for **Open Diff** (that file in the
-  Diff tab) or **Compare with**
+  Diff tab) or **Compare with**. **Filters** narrows the map down: hide
+  moves within a file (only code that went to another file), only moves
+  edited on the way, hide blocks under N lines (a lone brace, a
+  declaration), or only files and blocks whose names contain some text;
+  they're kept with the settings
 - **Repositories**: every git repository under a folder, as a folder tree
   (repositories inside repositories too). Picking one, with a click or by
   moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
