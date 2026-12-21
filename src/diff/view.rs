@@ -1695,16 +1695,16 @@ pub(crate) enum Words {
 /// as VS Code's "Render Whitespace" does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum Whitespace {
+    #[default]
     Off,
     /// leading and trailing whitespace: indentation shows
-    #[default]
     Boundary,
     All,
 }
 
 /// The whitespace setting, for every code line laid out (set with the
 /// settings).
-static WHITESPACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+static WHITESPACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub fn set_whitespace(w: Whitespace) {
     WHITESPACE.store(w as u8, std::sync::atomic::Ordering::Relaxed);
@@ -1712,9 +1712,9 @@ pub fn set_whitespace(w: Whitespace) {
 
 fn whitespace() -> Whitespace {
     match WHITESPACE.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Whitespace::Off,
+        1 => Whitespace::Boundary,
         2 => Whitespace::All,
-        _ => Whitespace::Boundary,
+        _ => Whitespace::Off,
     }
 }
 

@@ -231,7 +231,7 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
 /// side stand alone (any diff marks the lines carry are dropped). No
 /// labels, no moves (the Code movement tab has those).
 pub fn plain_diff(f: &FileView) -> FileView {
-    use super::moved::{ALIKE, Word, likeness, plain, refine, squash, tag_words, word_ops};
+    use super::moved::{ALIKE, Word, likeness, plain, refine, squash, tag_words, word_ops_exact};
     let text = |l: &Vec<Seg>| l.iter().map(|s| s.0.as_str()).collect::<String>();
     let (a, b): (Vec<String>, Vec<String>) = (f.old_lines.iter().map(text).collect(), f.new_lines.iter().map(text).collect());
     let mut old_lines: Vec<Vec<Seg>> = f.old_lines.iter().map(|l| plain(l)).collect();
@@ -273,7 +273,7 @@ pub fn plain_diff(f: &FileView) -> FileView {
         // the words that differ in each pair
         for r in &rows {
             if let (Some(x), Some(y)) = *r {
-                let (wa, wb) = word_ops(&a[x], &b[y]);
+                let (wa, wb) = word_ops_exact(&a[x], &b[y]);
                 let side = |r: Vec<super::moved::WordRange>, w: Word| r.into_iter().map(|(s, e, k)| (s, e, if k == Word::Rep { w } else { k })).collect::<Vec<_>>();
                 old_lines[x] = tag_words(&old_lines[x], &side(wa, Word::Del));
                 new_lines[y] = tag_words(&new_lines[y], &side(wb, Word::Ins));

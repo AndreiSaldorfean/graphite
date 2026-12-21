@@ -1753,7 +1753,7 @@ impl State {
                 setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
                     ui.checkbox(&mut s.vim, "Enable Vim key bindings");
                 });
-                setting(ui, &c, "Editor", "Whitespace", "Show spaces as faint · and tabs as →, as VS Code's Render Whitespace does. Boundary marks only indentation and trailing whitespace, where re-indented code shows.", |ui| {
+                setting(ui, &c, "Editor", "Whitespace", "Show spaces as faint · and tabs as →, as VS Code's Render Whitespace does. Boundary marks only indentation and trailing whitespace. (Changed whitespace is highlighted in the diff either way.)", |ui| {
                     use crate::diff::view::Whitespace;
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut s.whitespace, Whitespace::Off, "Off");
