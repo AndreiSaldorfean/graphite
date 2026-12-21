@@ -90,9 +90,11 @@ staging, unstaging, discarding, editing and amending.
   their words marked. **Colour each move** (or `t`) gives every move its
   own colour, to follow reordered code. Above the files, the picked block's
   line, highlighted like the code, and where it went, with each file's
-  icon. Right-click a card for **Open Diff** (that file in the Diff tab) or
-  **Align with** a card on the other side its moves reach, to put the two
-  level
+  icon. Click a card's file name (or press `f` on a move) to **compare** it
+  with a card on the other side that its moves reach: the two sit level,
+  the rest of the map fades; click an empty spot or press `Esc` to see
+  every file again. Right-click a card for **Open Diff** (that file in the
+  Diff tab) or **Compare with**
 - **Repositories**: every git repository under a folder, as a folder tree
   (repositories inside repositories too). Picking one, with a click or by
   moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
@@ -114,7 +116,7 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
-| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place; the mouse wheel scrolls the files; right-click a card: Open Diff, Align with |
+| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a card's file name: compare it; right-click a card: Open Diff, Compare with |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
 | Anywhere | `F5` reload |
 
