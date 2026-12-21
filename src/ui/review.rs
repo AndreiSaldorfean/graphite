@@ -113,7 +113,10 @@ impl State {
                 }
                 Op::Jump(id) => self.review.jump_to(id),
                 Op::Viewed(path, on) => self.review.set_viewed(&path, on),
-                Op::Merge => self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() }),
+                Op::Merge => {
+                    self.review.merge_message = crate::review::squash_message(&self.review.branch, &self.review.commits);
+                    self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() });
+                }
                 Op::Squash => self.squash_view(),
             }
         }
@@ -221,7 +224,7 @@ impl State {
                     } else if self.review.total_commits == 0 {
                         "Nothing to merge"
                     } else {
-                        "Check out the target branch and merge this one into it"
+                        "Merge, squash or rebase this branch into the target, locally"
                     };
                     if ui.add_enabled(can_merge, egui::Button::new("Merge…")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
                         ops.push(Op::Merge);

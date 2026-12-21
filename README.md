@@ -66,7 +66,11 @@ staging, unstaging, discarding, editing and amending.
   push it. Pick the branch it would merge into (e.g. `develop`); the Commits
   and Diff tabs show what it brings in since the merge base. Leave inline
   **comments** and **tasks** on any line; open tasks hold back Merge until
-  they're resolved. Notes stay in `.git/graphite/review/`, never pushed.
+  they're resolved. **Merge…** asks how, as GitHub does: a merge commit,
+  **squash and merge** (one commit, its message editable; nothing changes
+  if it would conflict) or **rebase and merge** (the commits replayed on
+  the target, which fast-forwards; on conflicts, resolve, Continue and
+  Merge… again). Notes stay in `.git/graphite/review/`, never pushed.
   **Squash view** shows the whole branch as one commit (merge base → head)
   in the Commit pane and opens it in Code movement, so code cut in one
   commit and pasted in another shows up as a move.
@@ -85,7 +89,11 @@ staging, unstaging, discarding, editing and amending.
   listing the moved blocks by function name, a curve from each block's old
   place to its new one. Under the map, the whole old file (left) and new
   file (right): every block that moved between them framed on both sides
-  and joined by its own ribbon, the picked one level; click a block or a
+  and joined by its own ribbon. Code moved inside one file keeps the two
+  sides aligned as the diff pairs them, a hatched gap opposite what only
+  one side has; across files, the picked move sits level. Clicking a block
+  or a ribbon focuses its move: its two ends glide level and the rest fades,
+  until you click elsewhere in the code or press `Esc`. Click a block or a
   ribbon to pick it. Lines that changed on the way are red and green with
   their words marked. **Colour each move** (or `t`) gives every move its
   own colour, to follow reordered code. Above the files, the picked block's

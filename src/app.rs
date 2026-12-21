@@ -381,6 +381,18 @@ impl App {
                 state.review.file = Some(f);
             }
             state.review.start_ai = env("GRAPHITE_REVIEW_AI").is_some();
+            // and open "Merge…" with this method picked: merge, squash or rebase
+            if let Some(m) = env("GRAPHITE_REVIEW_MERGE") {
+                use crate::review::MergeMethod;
+                state.settings.review_merge_method = match m.as_str() {
+                    "squash" => MergeMethod::Squash,
+                    "rebase" => MergeMethod::Rebase,
+                    _ => MergeMethod::Merge,
+                };
+                state.review.refresh(&state.repo);
+                state.review.merge_message = crate::review::squash_message(&state.review.branch, &state.review.commits);
+                state.confirm = Some(Confirm::MergeReview { branch: state.review.branch.clone(), target: state.review.target.clone() });
+            }
             // and jump to this note in the diff, as clicking it in Notes does
             if let Some(id) = env("GRAPHITE_REVIEW_JUMP").and_then(|i| i.parse().ok()) {
                 state.review.refresh(&state.repo);
@@ -949,15 +961,7 @@ impl State {
             }
             // decided in the dialog itself (two choices)
             Confirm::RemoveFromCommit { .. } => {}
-            Confirm::MergeReview { branch, target } => {
-                if let Err(e) = self.repo.git_cli(&["checkout", &target]) {
-                    self.error = Some(format!("checking out {target}: {e:#}"));
-                    self.reload_all();
-                    return;
-                }
-                self.reload_all();
-                self.confirmed(Confirm::MergeBranch(branch));
-            }
+            Confirm::MergeReview { branch, target } => self.merge_review(&branch, &target, crate::review::MergeMethod::Merge),
             Confirm::MergeBranch(name) => {
                 let result = self.repo.merge(&name);
                 self.reload_all();
@@ -970,6 +974,52 @@ impl State {
                         }
                     }
                     Err(e) => self.error = Some(format!("merging {name}: {e:#}")),
+                }
+            }
+        }
+    }
+
+    /// Brings the reviewed `branch` into `target` the way picked: a merge
+    /// commit, one squashed commit, or its commits rebased on top.
+    pub fn merge_review(&mut self, branch: &str, target: &str, method: crate::review::MergeMethod) {
+        use crate::review::MergeMethod;
+        match method {
+            MergeMethod::Merge => {
+                if let Err(e) = self.repo.git_cli(&["checkout", target]) {
+                    self.error = Some(format!("checking out {target}: {e:#}"));
+                    self.reload_all();
+                    return;
+                }
+                self.reload_all();
+                self.confirmed(Confirm::MergeBranch(branch.to_string()));
+            }
+            MergeMethod::Squash => {
+                let message = self.review.merge_message.clone();
+                let result = self.repo.squash_merge(target, branch, &message);
+                self.reload_all();
+                self.error = match result {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(files)) => {
+                        let shown: Vec<&str> = files.iter().take(4).map(String::as_str).collect();
+                        let more = if files.len() > 4 { format!(" and {} more", files.len() - 4) } else { String::new() };
+                        Some(format!("Squashing {branch} into {target} would conflict in {}{more}; nothing changed. Rebase and merge, or a merge commit, lets you resolve them.", shown.join(", ")))
+                    }
+                    Err(e) => Some(format!("squashing {branch}: {e:#}")),
+                };
+            }
+            MergeMethod::Rebase => {
+                let result = self.repo.rebase_merge(target, branch);
+                self.reload_all();
+                match result {
+                    Ok(false) => self.error = None,
+                    Ok(true) => {
+                        self.error = Some(format!("The rebase of {branch} stopped on conflicts: resolve them and Continue, then Merge… again to fast-forward {target}."));
+                        self.show = Some(Tab::Changes);
+                        if let Some(first) = self.status.conflicted.first().map(|f| f.path.clone()) {
+                            self.open_merge(&first);
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("rebasing {branch}: {e:#}")),
                 }
             }
         }

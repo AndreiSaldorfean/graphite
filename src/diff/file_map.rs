@@ -251,6 +251,8 @@ pub struct FileMapView {
     reveal: bool,
     /// compare the selected move's two cards next frame (f)
     focus_selected: bool,
+    /// put the move view's move in focus once it's built (f)
+    focus_move: bool,
     /// "Colour each move": every move in its own colour, in the map and
     /// in the move view (the app keeps it in the settings)
     pub trace: bool,
@@ -279,7 +281,7 @@ impl FileMapView {
         let selected = map.moves().first().copied();
         let colour_of = map.moves().into_iter().enumerate().map(|(i, c)| (c, i)).collect();
         let map = views.map.clone();
-        Self { trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false }
+        Self { trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false, focus_move: false }
     }
 
     pub fn take_requests(&mut self) -> Vec<MapRequest> {
@@ -384,6 +386,9 @@ impl FileMapView {
                     }
                     egui::Key::Escape => {
                         self.pending = None;
+                        if let Some(m) = &mut self.move_view {
+                            m.focused = false;
+                        }
                         self.chooser = None;
                         self.clear_focus();
                     }
@@ -402,7 +407,10 @@ impl FileMapView {
                 (Some('['), 'm') => self.next_move(true),
                 (_, ']' | '[') if self.vim => self.pending = Some(ch),
                 (_, 't') => self.trace = !self.trace,
-                (_, 'f') => self.focus_selected = true,
+                (_, 'f') => {
+                    self.focus_selected = true;
+                    self.focus_move = true;
+                }
                 (_, 'j') if self.vim => self.scroll_code(1.0),
                 (_, 'k') if self.vim => self.scroll_code(-1.0),
                 (_, 'o') => {
@@ -988,6 +996,9 @@ impl FileMapView {
             _ => plain,
         };
         if let Some(m) = &mut self.move_view {
+            if std::mem::take(&mut self.focus_move) {
+                m.focused = true;
+            }
             if let Some(c) = m.ui(ui, rect, self.font_size, nav, &colour) {
                 self.select(c);
                 ui.ctx().request_repaint();
