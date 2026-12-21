@@ -312,7 +312,7 @@ impl MoveView {
         let rh = (font_size * 1.45).round();
         let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
         self.rh = rh;
-        let (head_h, legend_h, pane_head, gap) = (48.0, 30.0, 28.0, 72.0);
+        let (head_h, legend_h, pane_head, gap) = (48.0, 30.0, 40.0, 72.0);
         self.draw_header(&p, Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h)), &pal, nav, frame, font_size);
 
         let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + head_h), Pos2::new(rect.right(), rect.bottom() - legend_h));
@@ -351,10 +351,19 @@ impl MoveView {
             let hr = Rect::from_min_size(r.min, Vec2::new(r.width(), pane_head));
             p.rect_filled(hr, 0.0, pal.header);
             let label = if side == 0 { &self.old_label } else { &self.new_label };
+            // the file, large and bold, to tell the two apart at a glance;
+            // then its lines and revision, quieter
             let hp = p.with_clip_rect(hr.intersect(p.clip_rect()));
-            let icon = crate::ui::file_icons::for_path(&self.paths[side], pal.dark);
-            hp.text(Pos2::new(hr.left() + 18.0, hr.center().y), Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(15.0), icon.color.unwrap_or(pal.fg));
-            hp.text(Pos2::new(hr.left() + 30.0, hr.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), pal.header_fg);
+            let cy = hr.center().y;
+            let path = &self.paths[side];
+            let icon = crate::ui::file_icons::for_path(path, pal.dark);
+            hp.text(Pos2::new(hr.left() + 21.0, cy), Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(21.0), icon.color.unwrap_or(pal.fg));
+            let big = FontId::proportional(18.0);
+            let name = hp.text(Pos2::new(hr.left() + 38.0, cy), Align2::LEFT_CENTER, path, big.clone(), pal.fg);
+            // no bold face: draw it twice, a little apart
+            hp.text(Pos2::new(hr.left() + 38.7, cy), Align2::LEFT_CENTER, path, big, pal.fg);
+            let rest = label.strip_prefix(path.as_str()).unwrap_or(label);
+            hp.text(Pos2::new(name.right() + 1.0, cy), Align2::LEFT_CENTER, rest, FontId::proportional(14.0), pal.header_fg);
             let code = Rect::from_min_max(Pos2::new(r.left(), hr.bottom()), r.max);
             codes[side] = code;
             let cp = p.with_clip_rect(code.intersect(p.clip_rect()));
