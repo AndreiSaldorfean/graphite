@@ -67,6 +67,10 @@ staging, unstaging, discarding, editing and amending.
   swapped for spaces shows both. Optionally, whitespace drawn as faint `·`
   (spaces) and `→` (tabs), like VS Code's Render Whitespace (Settings:
   Off, the default, Boundary or All)
+- **Special characters** (the ¶ button over a diff, or Settings), like
+  Bitbucket: every space `·` and tab `→`, CRLF line endings `↵`, and the
+  characters you can't otherwise see, no-break spaces `°` and zero-width,
+  direction and control characters `▯`, on amber
 - **Branch Review**: review a local branch like a pull request before you
   push it. Pick the branch it would merge into (e.g. `develop`); the Commits
   and Diff tabs show what it brings in since the merge base. Leave inline
