@@ -114,8 +114,9 @@ impl Card {
 /// Where everything goes, in map coordinates (0, 0 at the top left).
 /// `expanded`: cards (side, file) showing all their rows. `align`: two
 /// cards, one per column, to put level: the higher one and the cards
-/// under it move down.
-pub fn layout(map: &FileMap, width: f32, expanded: &HashSet<(Side, usize)>, align: Option<[CardKey; 2]>) -> MapLayout {
+/// under it move down. With `row`, a move both cards list, its two rows
+/// are put level instead of the cards' tops.
+pub fn layout(map: &FileMap, width: f32, expanded: &HashSet<(Side, usize)>, align: Option<[CardKey; 2]>, row: Option<usize>) -> MapLayout {
     let col_w = column_width(width);
     let mut out = MapLayout { col_w, ..Default::default() };
     for side in [Side::Old, Side::New] {
@@ -160,7 +161,12 @@ pub fn layout(map: &FileMap, width: f32, expanded: &HashSet<(Side, usize)>, alig
         && let (Some(ia), Some(ib)) = (out.cards.iter().position(|c| c.key() == a), out.cards.iter().position(|c| c.key() == b))
         && a.0 != b.0
     {
-        let d = out.cards[ia].rect.top() - out.cards[ib].rect.top();
+        let top = |i: usize| -> f32 {
+            let card = &out.cards[i];
+            row.and_then(|c| card.rows.iter().find(|r| r.change == c)).map_or(card.rect.top(), |r| r.rect.top())
+        };
+        let row_in_both = row.is_some_and(|c| [ia, ib].iter().all(|&i| out.cards[i].rows.iter().any(|r| r.change == c)));
+        let d = if row_in_both { top(ia) - top(ib) } else { out.cards[ia].rect.top() - out.cards[ib].rect.top() };
         // the higher card, and those under it in its column, go down
         let (low, d) = if d > 0.0 { (ib, d) } else { (ia, -d) };
         let (side, top) = (out.cards[low].side, out.cards[low].rect.top());
@@ -226,6 +232,10 @@ pub struct FileMapView {
     /// two cards compared: put level, the rest of the map faded (a card's
     /// header clicked, or right-click → Compare with)
     focus: Option<[CardKey; 2]>,
+    /// the move whose two rows the focus puts level (else the cards' tops)
+    focus_row: Option<usize>,
+    /// the map's height on screen, last frame
+    map_h: f32,
     /// the card whose header was clicked, and where: picks the card to
     /// compare it with
     chooser: Option<(CardKey, Pos2)>,
@@ -269,7 +279,7 @@ impl FileMapView {
         let selected = map.moves().first().copied();
         let colour_of = map.moves().into_iter().enumerate().map(|(i, c)| (c, i)).collect();
         let map = views.map.clone();
-        Self { trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false }
+        Self { trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false }
     }
 
     pub fn take_requests(&mut self) -> Vec<MapRequest> {
@@ -280,7 +290,7 @@ impl FileMapView {
         match &self.cached {
             Some((w, l)) if *w == width => l.clone(),
             _ => {
-                let l = layout(&self.map, width, &self.expanded, self.focus);
+                let l = layout(&self.map, width, &self.expanded, self.focus, self.focus_row);
                 self.cached = Some((width, l.clone()));
                 l
             }
@@ -473,6 +483,7 @@ impl FileMapView {
         let share = ui.ctx().data(|d| d.get_temp::<f32>(Id::unique("file-map-split"))).unwrap_or(MAP_SHARE);
         let avail = rect.height() - TITLE_H;
         let map_h = (lay.height + 8.0).min(avail * share).max(ROW_H * 3.0).min(avail);
+        self.map_h = map_h;
         let map_rect = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + TITLE_H), Vec2::new(width, map_h));
         let map_resp = ui.interact(map_rect, id.with("map"), Sense::click());
         let max_scroll = (lay.height + 8.0 - map_h).max(0.0);
@@ -516,7 +527,7 @@ impl FileMapView {
         {
             let card = |side: Side| lay.cards.iter().find(|k| k.side == side && k.rows.iter().any(|r| r.change == c)).map(|k| k.key());
             if let (Some(a), Some(b)) = (card(Side::Old), card(Side::New)) {
-                self.focus_on([a, b], width);
+                self.focus_on([a, b], width, Some(c), None);
             }
         }
         let lay = self.layout(width);
@@ -524,14 +535,22 @@ impl FileMapView {
         if map_resp.clicked() {
             let on_card = ptr.is_some_and(|p| lay.cards.iter().any(|c| c.rect.translate(origin.to_vec2()).contains(p)));
             if let Some(c) = self.hovered {
+                // a row or a curve: its move, its two cards compared, its two
+                // rows level; the row clicked (else the old one) stays put
                 self.select(c);
+                let rows = |side: Side| lay.cards.iter().filter(|k| k.side == side).find_map(|k| k.rows.iter().find(|r| r.change == c).map(|r| (k.key(), r.rect)));
+                if let (Some((a, ar)), Some((b, br))) = (rows(Side::Old), rows(Side::New)) {
+                    let clicked_new = ptr.is_some_and(|p| br.translate(origin.to_vec2()).contains(p));
+                    let anchor = if clicked_new { (Side::New, br.top()) } else { (Side::Old, ar.top()) };
+                    self.focus_on([a, b], width, Some(c), Some(anchor));
+                }
             } else if let Some(key) = self.hovered_file {
                 // a header: its first move, and the card to compare it with
                 self.select_file(key.0, key.1);
                 let partners: Vec<CardKey> = Self::partners(&lay, key).iter().map(|c| c.key()).collect();
                 match partners[..] {
                     [] => {}
-                    [other] => self.focus_on([key, other], width),
+                    [other] => self.focus_on([key, other], width, None, None),
                     _ => {
                         self.chooser = ptr.map(|p| (key, p));
                         chooser_opened = true;
@@ -603,6 +622,9 @@ impl FileMapView {
         let has_rows = |k: CardKey| self.map.files.get(k.1).is_some_and(|f| !if k.0 == Side::Old { &f.old_rows } else { &f.new_rows }.is_empty());
         if self.focus.is_some_and(|f| !f.iter().all(|&k| has_rows(k))) {
             self.focus = None;
+        }
+        if self.focus.is_none() || self.focus_row.is_some_and(|c| !moves.contains(&c)) {
+            self.focus_row = None;
         }
         // its frames and ribbons follow the filters
         self.move_view = None;
@@ -705,27 +727,45 @@ impl FileMapView {
             ui.close();
         }
         if let Some(other) = picked {
-            self.focus_on([key, other], width);
+            self.focus_on([key, other], width, None, None);
             ui.close();
         }
     }
 
-    /// Compares two cards: puts them level, fades the rest, picks the
-    /// first move between them and scrolls them into view.
-    fn focus_on(&mut self, pair: [CardKey; 2], width: f32) {
+    /// Compares two cards: fades the rest and puts the two rows of `row`
+    /// (else of the first move between them) level, and picks that move.
+    /// `anchor`: the side whose row keeps its place on screen, and where
+    /// its top was in the map before; else the rows go a third of the way
+    /// down the map.
+    fn focus_on(&mut self, pair: [CardKey; 2], width: f32, row: Option<usize>, anchor: Option<(Side, f32)>) {
         self.focus = Some(pair);
         self.chooser = None;
         self.cached = None;
+        self.focus_row = None;
+        let row = row.or_else(|| Self::shared(&self.layout(width), pair).into_iter().min());
+        self.focus_row = row;
+        self.cached = None;
         let l = self.layout(width);
-        if let Some(c) = l.cards.iter().find(|c| c.key() == pair[0]) {
-            self.map_scroll = c.rect.top() - LABEL_H;
-        }
-        if let Some(&c) = Self::shared(&l, pair).iter().min() {
+        if let Some(c) = row {
             self.select(c);
+        }
+        let row_top = |side: Side| l.cards.iter().find(|k| pair.contains(&k.key()) && k.side == side).and_then(|k| row.and_then(|c| k.rows.iter().find(|r| r.change == c)).map(|r| r.rect.top()).or(Some(k.rect.top())));
+        match anchor {
+            Some((side, was)) => {
+                if let Some(now) = row_top(side) {
+                    self.map_scroll += now - was;
+                }
+            }
+            None => {
+                if let Some(now) = row_top(pair[0].0) {
+                    self.map_scroll = now - (self.map_h / 3.0).max(LABEL_H);
+                }
+            }
         }
     }
 
     fn clear_focus(&mut self) {
+        self.focus_row = None;
         if self.focus.take().is_some() {
             self.cached = None;
         }
@@ -761,7 +801,7 @@ impl FileMapView {
             });
         });
         if let Some(other) = picked {
-            self.focus_on([key, other], width);
+            self.focus_on([key, other], width, None, None);
         } else if !just_opened && ui.input(|i| i.pointer.any_click() || i.key_pressed(egui::Key::Escape)) && !area.response.contains_pointer() {
             self.chooser = None;
         }
@@ -991,7 +1031,7 @@ mod tests {
     fn rows_dont_overlap_and_curves_sit_on_card_edges() {
         let (old, new) = crc();
         let map = map(&refs(&old), &refs(&new));
-        let lay = layout(&map, 1200.0, &HashSet::new(), None);
+        let lay = layout(&map, 1200.0, &HashSet::new(), None, None);
         let rows: Vec<&CardRow> = lay.cards.iter().flat_map(|c| &c.rows).collect();
         for (i, a) in rows.iter().enumerate() {
             for b in &rows[i + 1..] {
@@ -1022,7 +1062,7 @@ mod tests {
         let (mut old, mut new) = (refs(&old), refs(&new));
         old.push(("z.c", KEEP));
         new.push(("z.c", C));
-        let lay = layout(&map(&old, &new), 1200.0, &HashSet::new(), None);
+        let lay = layout(&map(&old, &new), 1200.0, &HashSet::new(), None, None);
         assert!(lay.cards.iter().all(|c| c.path != "z.c"), "z.c changed, but nothing moved in or out");
         assert!(lay.cards.iter().all(|c| !c.rows.is_empty()));
     }
@@ -1032,11 +1072,11 @@ mod tests {
         let row = |i: usize| MapRow { change: i, name: format!("block {i}"), line: i * 10 + 1, lines: 5 };
         let rows: Vec<MapRow> = (0..55).map(row).collect();
         let map = FileMap { files: vec![MapFile { old_path: Some("a.c".into()), new_path: Some("a.c".into()), status: "modified", old_rows: rows.clone(), new_rows: rows }], changes: Vec::new(), hidden: Default::default() };
-        let lay = layout(&map, 1200.0, &HashSet::new(), None);
+        let lay = layout(&map, 1200.0, &HashSet::new(), None, None);
         let old = lay.cards.iter().find(|c| c.side == Side::Old).unwrap();
         assert_eq!((old.rows.len(), old.hidden), (CAP, 15));
         assert!(old.more.is_some());
-        let all = layout(&map, 1200.0, &[(Side::Old, old.file)].into(), None);
+        let all = layout(&map, 1200.0, &[(Side::Old, old.file)].into(), None, None);
         let old = all.cards.iter().find(|c| c.side == Side::Old).unwrap();
         assert_eq!((old.rows.len(), old.hidden), (55, 0));
     }
@@ -1049,9 +1089,9 @@ mod tests {
         let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("y.c", vec![row(3)], vec![]), file("z.c", vec![], vec![row(3)]), file("w.c", vec![], vec![row(0)])], changes: Vec::new(), hidden: Default::default() };
         let top = |l: &MapLayout, k: CardKey| l.cards.iter().find(|c| c.key() == k).unwrap().rect.top();
         let (y, z, w) = ((Side::Old, 1), (Side::New, 2), (Side::New, 3));
-        let plain = layout(&map, 1200.0, &HashSet::new(), None);
+        let plain = layout(&map, 1200.0, &HashSet::new(), None, None);
         assert!(top(&plain, z) < top(&plain, y), "z.c starts higher");
-        let lay = layout(&map, 1200.0, &HashSet::new(), Some([y, z]));
+        let lay = layout(&map, 1200.0, &HashSet::new(), Some([y, z]), None);
         assert_eq!(top(&lay, y), top(&lay, z), "level");
         assert_eq!(top(&lay, y), top(&plain, y), "the lower card stays");
         assert!(top(&lay, w) > top(&lay, z), "the cards under z.c went down with it");
@@ -1062,12 +1102,30 @@ mod tests {
             assert!(card.rect.bottom() <= lay.height);
         }
         // the other way round: the same
-        let back = layout(&map, 1200.0, &HashSet::new(), Some([z, y]));
+        let back = layout(&map, 1200.0, &HashSet::new(), Some([z, y]), None);
         assert_eq!(top(&back, y), top(&back, z));
         // y.c's partner is z.c only; x.c's is w.c
         let keys = |k| FileMapView::partners(&plain, k).iter().map(|c| c.key()).collect::<Vec<_>>();
         assert_eq!(keys(y), [z]);
         assert_eq!(keys((Side::Old, 0)), [w]);
+    }
+
+    #[test]
+    fn a_focused_row_sits_level_with_its_other_end() {
+        let row = |change: usize| MapRow { change, name: format!("block {change}"), line: change * 10 + 1, lines: 5 };
+        let file = |path: &str, old: Vec<MapRow>, new: Vec<MapRow>| MapFile { old_path: Some(path.into()), new_path: Some(path.into()), status: "modified", old_rows: old, new_rows: new };
+        // x.c's third row goes to z.c's first: level, the cards' tops aren't
+        let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("z.c", vec![], vec![row(2), row(7)])], changes: Vec::new(), hidden: Default::default() };
+        let (x, z) = ((Side::Old, 0), (Side::New, 1));
+        let lay = layout(&map, 1200.0, &HashSet::new(), Some([x, z]), Some(2));
+        let r = |side| lay.cards.iter().filter(|c| c.side == side).flat_map(|c| &c.rows).find(|r| r.change == 2).unwrap().rect.top();
+        assert_eq!(r(Side::Old), r(Side::New), "the two ends of the move level");
+        let top = |k: CardKey| lay.cards.iter().find(|c| c.key() == k).unwrap().rect.top();
+        assert_eq!(top(x), LABEL_H, "the lower row's card stays");
+        assert_eq!(top(z), LABEL_H + 2.0 * ROW_H, "the other went down");
+        // a move only one card lists: their tops level, as without a row
+        let lay = layout(&map, 1200.0, &HashSet::new(), Some([x, z]), Some(7));
+        assert_eq!(lay.cards[0].rect.top(), lay.cards[1].rect.top());
     }
 
     #[test]
@@ -1080,7 +1138,7 @@ mod tests {
         let a = lay.cards.iter().find(|c| c.path == "a.c").unwrap().key();
         let b = lay.cards.iter().find(|c| c.path == "b.c").unwrap().key();
         assert_eq!(FileMapView::shared(&lay, [a, b]), [0].into());
-        m.focus_on([a, b], 1200.0);
+        m.focus_on([a, b], 1200.0, None, None);
         assert_eq!((m.focus, m.selected), (Some([a, b]), Some(0)));
         let lay = m.layout(1200.0);
         let top = |k| lay.cards.iter().find(|c| c.key() == k).unwrap().rect.top();
@@ -1124,7 +1182,7 @@ mod tests {
         let v = Arc::new(views_of(&[("a.c", B)], &[("a.c", &B.replace("0x1021", "POLY"))]));
         let m = FileMapView::new(v.clone());
         assert_eq!(m.selected, None);
-        assert!(layout(&v.map, 1200.0, &HashSet::new(), None).cards.is_empty());
+        assert!(layout(&v.map, 1200.0, &HashSet::new(), None, None).cards.is_empty());
     }
 
     #[test]
