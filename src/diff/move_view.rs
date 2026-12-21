@@ -454,12 +454,10 @@ impl MoveView {
             let path = &self.paths[side];
             let icon = crate::ui::file_icons::for_path(path, pal.dark);
             hp.text(Pos2::new(hr.left() + 21.0, cy), Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(21.0), icon.color.unwrap_or(pal.fg));
-            let big = FontId::proportional(18.0);
-            let name = hp.text(Pos2::new(hr.left() + 38.0, cy), Align2::LEFT_CENTER, path, big.clone(), pal.fg);
-            // no bold face: draw it twice, a little apart
-            hp.text(Pos2::new(hr.left() + 38.7, cy), Align2::LEFT_CENTER, path, big, pal.fg);
+            let x = super::view::file_title(&hp, Pos2::new(hr.left() + 38.0, cy), path, 18.0, pal.fg, pal.header_fg);
             let rest = label.strip_prefix(path.as_str()).unwrap_or(label);
-            hp.text(Pos2::new(name.right() + 1.0, cy), Align2::LEFT_CENTER, rest, FontId::proportional(14.0), pal.header_fg);
+            let rest = rest.strip_prefix(':').unwrap_or(rest);
+            hp.text(Pos2::new(x + 14.0, cy), Align2::LEFT_CENTER, rest, FontId::proportional(14.0), pal.header_fg);
             let code = Rect::from_min_max(Pos2::new(r.left(), hr.bottom()), r.max);
             codes[side] = code;
             let cp = p.with_clip_rect(code.intersect(p.clip_rect()));

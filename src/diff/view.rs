@@ -1296,15 +1296,13 @@ impl DiffView {
         let view = self.view();
         let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), m.body.top()));
         painter.rect_filled(head, 0.0, pal.header);
-        let caption = |path: &Option<String>, label: &str, missing: &str| match path {
-            Some(p) => format!("{p} · {label}"),
-            None => missing.to_string(),
-        };
-        let mut new = caption(&view.new_path, &self.views.new_label, "(deleted)");
+        // each side: its file's title, then the revision (or why there's
+        // no file), quieter
+        let mut new_rest = format!("· {}", self.views.new_label);
         if self.dirty() {
-            new.push_str("  ● unsaved");
+            new_rest.push_str("  ● unsaved");
         }
-        let texts = [caption(&view.old_path, &self.views.old_label, "(new file)"), new];
+        let sides = [(&view.old_path, format!("· {}", self.views.old_label), "(new file)"), (&view.new_path, new_rest, "(deleted)")];
         // which side of git this is: a coloured chip at the right
         let chip = match self.kind {
             DiffKind::Staged => Some(("STAGED  HEAD → index", pal.staged)),
@@ -1321,10 +1319,19 @@ impl DiffView {
             painter.rect_filled(Rect::from_min_size(Pos2::new(head.left(), head.bottom() - 2.0), Vec2::new(head.width(), 2.0)), 0.0, color.gamma_multiply(0.8));
             chip_left = r.left() - 8.0;
         }
-        for (side, text) in texts.iter().enumerate() {
+        for (side, (path, rest, missing)) in sides.iter().enumerate() {
             let right = (m.pane_x(side) + m.pane_w).min(chip_left);
             let p = painter.with_clip_rect(Rect::from_min_max(Pos2::new(m.pane_x(side), head.top()), Pos2::new(right, head.bottom())));
-            p.text(Pos2::new(m.pane_x(side) + 10.0, head.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), pal.header_fg);
+            let pos = Pos2::new(m.pane_x(side) + 10.0, head.center().y);
+            match path {
+                Some(path) => {
+                    let x = file_title(&p, pos, path, 13.5, pal.fg, pal.header_fg);
+                    p.text(Pos2::new(x + 7.0, pos.y), Align2::LEFT_CENTER, rest, FontId::proportional(12.0), pal.header_fg.gamma_multiply(0.85));
+                }
+                None => {
+                    p.text(pos, Align2::LEFT_CENTER, *missing, FontId::proportional(12.5), pal.header_fg);
+                }
+            }
         }
         painter.line_segment([Pos2::new(head.left(), head.bottom()), Pos2::new(head.right(), head.bottom())], Stroke::new(1.0, pal.border));
     }
@@ -1744,6 +1751,27 @@ static WHITESPACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 
 pub fn set_whitespace(w: Whitespace) {
     WHITESPACE.store(w as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A file's title at `pos` (its left, vertically centred): the file name
+/// bold at `size`, then its folder smaller, thinner and dimmer
+/// ("link.c  src/net"). Returns where the title ends.
+pub(crate) fn file_title(p: &egui::Painter, pos: Pos2, path: &str, size: f32, name_color: Color32, folder_color: Color32) -> f32 {
+    let (folder, name) = match path.rsplit_once('/') {
+        Some((d, n)) => (d, n),
+        None => ("", path),
+    };
+    let font = FontId::proportional(size);
+    let r = p.text(pos, Align2::LEFT_CENTER, name, font.clone(), name_color);
+    // no bold face: the name twice, a little apart
+    let bold = (size / 24.0).clamp(0.4, 0.8);
+    p.text(pos + Vec2::new(bold, 0.0), Align2::LEFT_CENTER, name, font, name_color);
+    let mut right = r.right() + bold;
+    if !folder.is_empty() {
+        let f = p.text(Pos2::new(right + size * 0.45, pos.y + size * 0.06), Align2::LEFT_CENTER, folder, FontId::proportional((size * 0.82).max(10.0)), folder_color.gamma_multiply(0.7));
+        right = f.right();
+    }
+    right
 }
 
 /// Special characters shown (every space and tab, line endings, and the
