@@ -93,6 +93,16 @@ pub struct MoveView {
     pub focused: bool,
     /// a move was clicked: the view that shows it starts in focus
     focus_next: bool,
+    /// where the files were before focus began (kept while clicks move
+    /// the focus from move to move): out of focus, they go back there
+    rest: Option<Rest>,
+    /// out of focus, the old file's shift to keep (the one from before the
+    /// focus, rather than the picked move's)
+    hold: Option<f32>,
+    /// gliding back: the scroll to reach
+    back: Option<f32>,
+    /// the old file's shift as last drawn
+    shift: f32,
     /// how far the new file is scrolled (px); the old one is shifted so the
     /// picked move is level
     scroll: f32,
@@ -104,6 +114,13 @@ pub struct MoveView {
     /// the last frame's half page and row height (for key scrolls)
     page: f32,
     rh: f32,
+}
+
+/// Where the two files were: the new file's scroll and the old one's shift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rest {
+    scroll: f32,
+    shift: f32,
 }
 
 fn text(segs: &[Seg]) -> String {
@@ -244,6 +261,10 @@ impl MoveView {
             fresh: true,
             focused: false,
             focus_next: false,
+            rest: None,
+            hold: None,
+            back: None,
+            shift: 0.0,
             scroll: 0.0,
             code_h: 0.0,
             hits: Vec::new(),
@@ -360,6 +381,10 @@ impl MoveView {
             return;
         }
         self.focused = prev.focus_next;
+        // focus going from move to move: the place to go back to stays
+        if self.focused {
+            self.rest = prev.rest.or(Some(Rest { scroll: prev.scroll, shift: prev.shift }));
+        }
         let (y0, y1) = self.span_of(1, self.blocks[1], prev.rh);
         let (y0, y1) = (y0 - prev.scroll, y1 - prev.scroll);
         if y0 >= 0.0 && y1.min(y0 + prev.code_h * 0.5) <= prev.code_h {
@@ -383,6 +408,23 @@ impl MoveView {
         counts.added += usize::from(!r.is_empty());
         let kind = if r.is_empty() { RowKind::Same } else { RowKind::Added };
         MoveRow { old: None, new: Some((b[0] + y, tag_words(&plain(&lines[b[0] + y]), &r))), kind }
+    }
+
+    /// Ends the focus: the files glide back to where they were before it.
+    pub fn defocus(&mut self) {
+        self.focused = false;
+        self.focus_next = false;
+        if let Some(r) = self.rest.take() {
+            self.hold = Some(r.shift);
+            self.back = Some(r.scroll);
+        }
+    }
+
+    /// Starts the focus on the picked move, remembering where the files are.
+    fn focus(&mut self) {
+        self.focused = true;
+        self.rest.get_or_insert(Rest { scroll: self.scroll, shift: self.shift });
+        self.back = None;
     }
 
     pub fn scroll_lines(&mut self, n: f32) {
@@ -420,6 +462,10 @@ impl MoveView {
         let resp = ui.interact(body, ui.scope_id().with("move-view"), egui::Sense::hover());
         if resp.contains_pointer() {
             let d = ui.input(|i| i.smooth_scroll_delta);
+            if d != Vec2::ZERO {
+                // scrolling while it glides back: stop there
+                self.back = None;
+            }
             self.scroll -= d.y;
             self.hscroll = (self.hscroll - d.x).max(0.0);
         }
@@ -427,8 +473,25 @@ impl MoveView {
         // so the picked move is level
         // (in focus, the aligned sides too, gliding there and back)
         let level = self.y_of(0, self.blocks[0][0], rh) - self.y_of(1, self.blocks[1][0], rh);
-        let target = if self.aligned && !self.focused { 0.0 } else { level };
+        // out of focus: where it was before the focus, else at rest
+        let target = if self.focused { level } else { self.hold.unwrap_or(if self.aligned { 0.0 } else { level }) };
         let shift = ui.ctx().animate_value_with_time(ui.scope_id().with("move-view-shift"), target, if self.fresh { 0.0 } else { 0.2 });
+        self.shift = shift;
+        // the scroll glides back with the shift; else it follows the wheel
+        let scroll_id = ui.scope_id().with("move-view-scroll");
+        match self.back {
+            Some(to) => {
+                self.scroll = ui.ctx().animate_value_with_time(scroll_id, to, 0.2);
+                if (self.scroll - to).abs() < 0.5 {
+                    self.scroll = to;
+                    self.back = None;
+                }
+                ui.ctx().request_repaint();
+            }
+            None => {
+                ui.ctx().animate_value_with_time(scroll_id, self.scroll, 0.0);
+            }
+        }
         self.code_h = code_h;
         if self.fresh {
             // the picked block a fifth of the way down
@@ -506,8 +569,16 @@ impl MoveView {
         {
             // a move: it, in focus; anywhere else: out of focus
             picked = self.hit(pos);
-            self.focus_next = picked.is_some();
-            self.focused = picked == Some(self.change);
+            match picked {
+                Some(id) if id == self.change => self.focus(),
+                // another move: its view starts in focus (it takes over
+                // the place to go back to)
+                Some(_) => {
+                    self.rest.get_or_insert(Rest { scroll: self.scroll, shift: self.shift });
+                    self.focus_next = true;
+                }
+                None => self.defocus(),
+            }
             ui.ctx().request_repaint();
         }
         if click.hovered() && ui.input(|i| i.pointer.hover_pos()).and_then(|p| self.hit(p)).is_some_and(|id| id != self.change || !self.focused) {
@@ -752,6 +823,38 @@ mod tests {
         let m = MoveView::new(&v, v.map.moves()[0]).unwrap();
         assert!(!m.aligned);
         assert!(m.cols.iter().all(|c| c.iter().all(Option::is_some)));
+    }
+
+    #[test]
+    fn out_of_focus_the_files_go_back_where_they_were() {
+        let f = |n: &str| format!("int {n}(int value)\n{{\n    int {n}_scaled = value * 2;\n    return {n}_scaled + checksum(value);\n}}\n\n");
+        let (old, new) = ([f("init"), f("send"), f("recv"), f("reset")].concat(), [f("init"), f("recv"), f("send"), f("reset")].concat());
+        let v = views_of(&[("link.c", &old)], &[("link.c", &new)]);
+        let ids = v.map.moves();
+        let mut m = MoveView::new(&v, ids[0]).unwrap();
+        (m.code_h, m.scroll, m.shift, m.rh) = (400.0, 100.0, 30.0, 18.0);
+        // its own block clicked: in focus, the place remembered
+        m.focus();
+        m.scroll = 250.0;
+        m.defocus();
+        assert!(!m.focused);
+        assert_eq!((m.back, m.hold), (Some(100.0), Some(30.0)), "back to the scroll and shift before the focus");
+        // focus going on to another move: still back to before the first
+        m.back = None;
+        m.scroll = 100.0;
+        m.focus();
+        m.focus_next = true;
+        let other = ids.iter().copied().find(|&i| i != ids[0]).unwrap_or(ids[0]);
+        let mut next = MoveView::new(&v, other).unwrap();
+        next.follow(&m);
+        assert!(next.focused);
+        next.scroll = 180.0;
+        next.defocus();
+        assert_eq!((next.back, next.hold), (Some(100.0), Some(30.0)));
+        // out of focus already: nothing to go back to
+        let mut idle = MoveView::new(&v, ids[0]).unwrap();
+        idle.defocus();
+        assert_eq!((idle.back, idle.hold), (None, None));
     }
 
     #[test]
