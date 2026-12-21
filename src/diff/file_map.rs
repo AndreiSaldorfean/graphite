@@ -93,9 +93,29 @@ fn column_width(width: f32) -> f32 {
     if width < 900.0 { (width * 0.3).max(200.0) } else { (width * 0.3).clamp(240.0, 340.0) }
 }
 
+/// A card by its column and file (index into `FileMap::files`).
+pub type CardKey = (Side, usize);
+
+impl Card {
+    fn key(&self) -> CardKey {
+        (self.side, self.file)
+    }
+
+    fn shift(&mut self, dy: f32) {
+        let d = Vec2::new(0.0, dy);
+        self.rect = self.rect.translate(d);
+        for r in &mut self.rows {
+            r.rect = r.rect.translate(d);
+        }
+        self.more = self.more.map(|m| m.translate(d));
+    }
+}
+
 /// Where everything goes, in map coordinates (0, 0 at the top left).
-/// `expanded`: cards (side, file) showing all their rows.
-pub fn layout(map: &FileMap, width: f32, expanded: &HashSet<(Side, usize)>) -> MapLayout {
+/// `expanded`: cards (side, file) showing all their rows. `align`: two
+/// cards, one per column, to put level: the higher one and the cards
+/// under it move down.
+pub fn layout(map: &FileMap, width: f32, expanded: &HashSet<(Side, usize)>, align: Option<[CardKey; 2]>) -> MapLayout {
     let col_w = column_width(width);
     let mut out = MapLayout { col_w, ..Default::default() };
     for side in [Side::Old, Side::New] {
@@ -135,6 +155,19 @@ pub fn layout(map: &FileMap, width: f32, expanded: &HashSet<(Side, usize)>) -> M
             y = ry + 4.0 + GAP;
         }
         out.height = out.height.max(y);
+    }
+    if let Some([a, b]) = align
+        && let (Some(ia), Some(ib)) = (out.cards.iter().position(|c| c.key() == a), out.cards.iter().position(|c| c.key() == b))
+        && a.0 != b.0
+    {
+        let d = out.cards[ia].rect.top() - out.cards[ib].rect.top();
+        // the higher card, and those under it in its column, go down
+        let (low, d) = if d > 0.0 { (ib, d) } else { (ia, -d) };
+        let (side, top) = (out.cards[low].side, out.cards[low].rect.top());
+        for c in out.cards.iter_mut().filter(|c| c.side == side && c.rect.top() >= top) {
+            c.shift(d);
+        }
+        out.height = out.cards.iter().map(|c| c.rect.bottom() + GAP).fold(out.height, f32::max);
     }
     // curves: the same change on both sides
     let mut olds: HashMap<usize, Pos2> = HashMap::new();
@@ -190,6 +223,10 @@ pub struct FileMapView {
     hovered_file: Option<(Side, usize)>,
     /// the selected move, side by side
     move_view: Option<super::move_view::MoveView>,
+    /// two cards put level (right-click → Align with)
+    align: Option<[CardKey; 2]>,
+    /// the card right-clicked, and the move of the row under the pointer
+    menu: Option<(CardKey, Option<usize>)>,
     /// the code's size (the editor font)
     pub font_size: f32,
     /// Vim keys: ]m / [m; else F8 / Shift+F8
@@ -220,7 +257,7 @@ impl FileMapView {
         let map = &views.map;
         let selected = map.moves().first().copied();
         let colour_of = map.moves().into_iter().enumerate().map(|(i, c)| (c, i)).collect();
-        Self { trace: false, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, font_size: 13.0, vim: true, pending: None, reveal: false }
+        Self { trace: false, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, align: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false }
     }
 
     pub fn take_requests(&mut self) -> Vec<MapRequest> {
@@ -231,7 +268,7 @@ impl FileMapView {
         match &self.cached {
             Some((w, l)) if *w == width => l.clone(),
             _ => {
-                let l = layout(&self.views.map, width, &self.expanded);
+                let l = layout(&self.views.map, width, &self.expanded, self.align);
                 self.cached = Some((width, l.clone()));
                 l
             }
@@ -469,6 +506,14 @@ impl FileMapView {
         if self.hovered.is_some() || self.hovered_file.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        // right-click on a card: open its diff, or align it with a card on
+        // the other side
+        if map_resp.secondary_clicked() {
+            self.menu = ptr.and_then(|p| lay.cards.iter().find(|c| c.rect.translate(origin.to_vec2()).contains(p))).map(|c| (c.key(), self.hovered));
+        }
+        if self.menu.is_some() {
+            map_resp.context_menu(|ui| self.card_menu(ui, &lay, width));
+        }
 
         let mp = painter.with_clip_rect(map_rect);
         self.draw_map(&mp, &lay, origin, &pal, width);
@@ -488,6 +533,61 @@ impl FileMapView {
         }
         let below = Rect::from_min_max(Pos2::new(rect.left(), split.bottom()), rect.max);
         self.move_view_ui(ui, below, &pal);
+    }
+
+    /// The cards on the other side that the moves of `key` reach (or come
+    /// from).
+    fn partners(lay: &MapLayout, key: CardKey) -> Vec<&Card> {
+        let Some(card) = lay.cards.iter().find(|c| c.key() == key) else { return Vec::new() };
+        let changes: HashSet<usize> = card.rows.iter().map(|r| r.change).collect();
+        lay.cards.iter().filter(|c| c.side != key.0 && c.rows.iter().any(|r| changes.contains(&r.change))).collect()
+    }
+
+    /// The right-clicked card's menu.
+    fn card_menu(&mut self, ui: &mut Ui, lay: &MapLayout, width: f32) {
+        let Some((key, row)) = self.menu else { return };
+        let Some(card) = lay.cards.iter().find(|c| c.key() == key) else { return };
+        let name = card.path.rsplit('/').next().unwrap_or(&card.path).to_string();
+        if ui.button(format!("Open Diff of {name}")).on_hover_text("This file's diff in the Diff tab").clicked() {
+            // at the clicked row's move, else the card's first
+            let side = if key.0 == Side::Old { 0 } else { 1 };
+            let line = row.or(card.rows.first().map(|r| r.change)).and_then(|c| self.views.map.change(c)).map_or(0, |c| if side == 0 { c.old.start } else { c.new.start });
+            self.requests.push(MapRequest::Open { path: card.path.clone(), side, line });
+            ui.close();
+        }
+        let partners = Self::partners(lay, key);
+        if !partners.is_empty() || self.align.is_some() {
+            ui.separator();
+        }
+        let mut picked = None;
+        if partners.len() == 1 {
+            if ui.button(format!("Align with {}", partners[0].path)).on_hover_text("Put the two cards level, side by side").clicked() {
+                picked = Some(partners[0].key());
+            }
+        } else if !partners.is_empty() {
+            ui.menu_button("Align with", |ui| {
+                for p in &partners {
+                    if ui.button(&p.path).clicked() {
+                        picked = Some(p.key());
+                    }
+                }
+            });
+        }
+        if self.align.is_some() && ui.button("Undo Alignment").clicked() {
+            self.align = None;
+            self.cached = None;
+            ui.close();
+        }
+        if let Some(other) = picked {
+            self.align = Some([key, other]);
+            self.cached = None;
+            // keep the two in view
+            let l = self.layout(width);
+            if let Some(c) = l.cards.iter().find(|c| c.key() == key) {
+                self.map_scroll = c.rect.top() - LABEL_H;
+            }
+            ui.close();
+        }
     }
 
     /// Asks to open a move's code in the Diff tab: its new place, or its
@@ -691,7 +791,7 @@ mod tests {
     fn rows_dont_overlap_and_curves_sit_on_card_edges() {
         let (old, new) = crc();
         let map = map(&refs(&old), &refs(&new));
-        let lay = layout(&map, 1200.0, &HashSet::new());
+        let lay = layout(&map, 1200.0, &HashSet::new(), None);
         let rows: Vec<&CardRow> = lay.cards.iter().flat_map(|c| &c.rows).collect();
         for (i, a) in rows.iter().enumerate() {
             for b in &rows[i + 1..] {
@@ -722,7 +822,7 @@ mod tests {
         let (mut old, mut new) = (refs(&old), refs(&new));
         old.push(("z.c", KEEP));
         new.push(("z.c", C));
-        let lay = layout(&map(&old, &new), 1200.0, &HashSet::new());
+        let lay = layout(&map(&old, &new), 1200.0, &HashSet::new(), None);
         assert!(lay.cards.iter().all(|c| c.path != "z.c"), "z.c changed, but nothing moved in or out");
         assert!(lay.cards.iter().all(|c| !c.rows.is_empty()));
     }
@@ -732,13 +832,42 @@ mod tests {
         let row = |i: usize| MapRow { change: i, name: format!("block {i}"), line: i * 10 + 1, lines: 5 };
         let rows: Vec<MapRow> = (0..55).map(row).collect();
         let map = FileMap { files: vec![MapFile { old_path: Some("a.c".into()), new_path: Some("a.c".into()), status: "modified", old_rows: rows.clone(), new_rows: rows }], changes: Vec::new() };
-        let lay = layout(&map, 1200.0, &HashSet::new());
+        let lay = layout(&map, 1200.0, &HashSet::new(), None);
         let old = lay.cards.iter().find(|c| c.side == Side::Old).unwrap();
         assert_eq!((old.rows.len(), old.hidden), (CAP, 15));
         assert!(old.more.is_some());
-        let all = layout(&map, 1200.0, &[(Side::Old, old.file)].into());
+        let all = layout(&map, 1200.0, &[(Side::Old, old.file)].into(), None);
         let old = all.cards.iter().find(|c| c.side == Side::Old).unwrap();
         assert_eq!((old.rows.len(), old.hidden), (55, 0));
+    }
+
+    #[test]
+    fn aligned_cards_sit_level_and_nothing_overlaps() {
+        let row = |change: usize| MapRow { change, name: format!("block {change}"), line: change * 10 + 1, lines: 5 };
+        let file = |path: &str, old: Vec<MapRow>, new: Vec<MapRow>| MapFile { old_path: Some(path.into()), new_path: Some(path.into()), status: "modified", old_rows: old, new_rows: new };
+        // before: x.c (3 moves out), y.c (1); after: z.c (y.c's move), w.c
+        let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("y.c", vec![row(3)], vec![]), file("z.c", vec![], vec![row(3)]), file("w.c", vec![], vec![row(0)])], changes: Vec::new() };
+        let top = |l: &MapLayout, k: CardKey| l.cards.iter().find(|c| c.key() == k).unwrap().rect.top();
+        let (y, z, w) = ((Side::Old, 1), (Side::New, 2), (Side::New, 3));
+        let plain = layout(&map, 1200.0, &HashSet::new(), None);
+        assert!(top(&plain, z) < top(&plain, y), "z.c starts higher");
+        let lay = layout(&map, 1200.0, &HashSet::new(), Some([y, z]));
+        assert_eq!(top(&lay, y), top(&lay, z), "level");
+        assert_eq!(top(&lay, y), top(&plain, y), "the lower card stays");
+        assert!(top(&lay, w) > top(&lay, z), "the cards under z.c went down with it");
+        for card in &lay.cards {
+            for other in lay.cards.iter().filter(|o| o.side == card.side && o.file != card.file) {
+                assert!(!card.rect.intersects(other.rect), "cards overlap");
+            }
+            assert!(card.rect.bottom() <= lay.height);
+        }
+        // the other way round: the same
+        let back = layout(&map, 1200.0, &HashSet::new(), Some([z, y]));
+        assert_eq!(top(&back, y), top(&back, z));
+        // y.c's partner is z.c only; x.c's is w.c
+        let keys = |k| FileMapView::partners(&plain, k).iter().map(|c| c.key()).collect::<Vec<_>>();
+        assert_eq!(keys(y), [z]);
+        assert_eq!(keys((Side::Old, 0)), [w]);
     }
 
     #[test]
@@ -761,7 +890,7 @@ mod tests {
         let v = Arc::new(views_of(&[("a.c", B)], &[("a.c", &B.replace("0x1021", "POLY"))]));
         let m = FileMapView::new(v.clone());
         assert_eq!(m.selected, None);
-        assert!(layout(&v.map, 1200.0, &HashSet::new()).cards.is_empty());
+        assert!(layout(&v.map, 1200.0, &HashSet::new(), None).cards.is_empty());
     }
 
     #[test]
