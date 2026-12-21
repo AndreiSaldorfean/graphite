@@ -66,7 +66,11 @@ staging, unstaging, discarding, editing and amending.
   push it. Pick the branch it would merge into (e.g. `develop`); the Commits
   and Diff tabs show what it brings in since the merge base. Leave inline
   **comments** and **tasks** on any line; open tasks hold back Merge until
-  they're resolved. Notes stay in `.git/graphite/review/`, never pushed.
+  they're resolved. **Merge…** asks how, as GitHub does: a merge commit,
+  **squash and merge** (one commit, its message editable; nothing changes
+  if it would conflict) or **rebase and merge** (the commits replayed on
+  the target, which fast-forwards; on conflicts, resolve, Continue and
+  Merge… again). Notes stay in `.git/graphite/review/`, never pushed.
   **Squash view** shows the whole branch as one commit (merge base → head)
   in the Commit pane and opens it in Code movement, so code cut in one
   commit and pasted in another shows up as a move.
