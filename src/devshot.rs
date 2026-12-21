@@ -4,6 +4,7 @@
 //! GRAPHITE_SHOT=out.ppm GRAPHITE_COMMIT=<rev> [GRAPHITE_FILE=<path>] [GRAPHITE_KEYS=']c<C-d>']
 //! [GRAPHITE_FILEMAP=1: open the File map tab of the commit; GRAPHITE_MAP_KEYS=']m]m': keys for it]
 //! [GRAPHITE_MAP_FILTERS=other,edited,min:3,text:foo: its filters]
+//! [GRAPHITE_SPECIAL=1: whitespace and special characters shown]
 
 use eframe::egui::{self, ViewportCommand};
 

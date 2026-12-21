@@ -43,6 +43,8 @@ pub struct MapChange {
     /// block's own lines ("link_send, link_stats"); None if it found none
     /// (a few lines out of a function, a language it doesn't know)
     pub what: Option<String>,
+    /// the same at the old end: other names if it was renamed on the way
+    pub old_what: Option<String>,
 }
 
 /// Where a block is: 0-based lines, end exclusive.
@@ -93,7 +95,7 @@ impl Filters {
         !(self.other_files_only && c.old.file == c.new.file)
             && (!self.edited_only || edited)
             && lines >= self.min_lines
-            && (text.is_empty() || has(&c.old.file) || has(&c.new.file) || has(&c.old.name) || has(&c.new.name) || c.what.as_deref().is_some_and(has))
+            && (text.is_empty() || has(&c.old.file) || has(&c.new.file) || has(&c.old.name) || has(&c.new.name) || c.what.as_deref().is_some_and(has) || c.old_what.as_deref().is_some_and(has))
     }
 }
 
@@ -166,11 +168,17 @@ impl FileMap {
                     new: Span { file: new_path.clone(), name: name_of(&nt, m.new[0], m.new[1]), start: m.new[0], end: m.new[1] },
                     similarity: m.similarity,
                     what: what_of(&new_path, &nt, m.new[0], m.new[1]),
+                    old_what: what_of(&path(of, true), &ot, m.old[0], m.old[1]),
                 }
             })
             .collect();
-        // a card names a block by the functions in it, else its first telling line
-        let row = |c: &MapChange, s: &Span| MapRow { change: c.id, name: c.what.clone().unwrap_or_else(|| s.name.clone()), line: s.start + 1, lines: s.end - s.start };
+        // a card names a block by the functions in it, else its first
+        // telling line: each end by its own (a renamed function shows its
+        // old name at the old end)
+        let row = |c: &MapChange, s: &Span| {
+            let what = if std::ptr::eq(s, &c.old) { c.old_what.as_ref().or(c.what.as_ref()) } else { c.what.as_ref() };
+            MapRow { change: c.id, name: what.cloned().unwrap_or_else(|| s.name.clone()), line: s.start + 1, lines: s.end - s.start }
+        };
         let files = files
             .iter()
             .enumerate()
@@ -261,6 +269,20 @@ pub(crate) mod tests {
         assert_eq!((ch.new.file.as_str(), ch.new.start, ch.new.end), ("b.c", 5, 11));
         assert_eq!(ch.new.name, "int b(int value)");
         assert_eq!(ch.what.as_deref(), Some("b"), "tree-sitter names it from the block alone");
+    }
+
+    #[test]
+    fn a_function_renamed_on_the_way_moves_whole_and_keeps_both_names() {
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let renamed = B.replace("int b(", "int checksum(");
+        let m = map(&[("a.c", &format!("{KEEP}\n{B}")), ("b.c", c)], &[("a.c", KEEP), ("b.c", &format!("{c}\n{renamed}"))]);
+        assert_eq!(m.moves(), vec![0]);
+        let ch = m.change(0).unwrap();
+        assert_eq!((ch.old.start, ch.new.start), (5, 5), "its header moved with it");
+        assert_eq!((ch.old.name.as_str(), ch.new.name.as_str()), ("int b(int value)", "int checksum(int value)"));
+        assert_eq!((ch.old_what.as_deref(), ch.what.as_deref()), (Some("b"), Some("checksum")));
+        let names = |old: bool| m.files.iter().flat_map(|f| if old { &f.old_rows } else { &f.new_rows }).map(|r| r.name.clone()).collect::<Vec<_>>();
+        assert_eq!((names(true), names(false)), (vec!["b".to_string()], vec!["checksum".to_string()]), "each card by its own name");
     }
 
     #[test]

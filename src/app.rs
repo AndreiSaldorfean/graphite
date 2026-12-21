@@ -279,6 +279,10 @@ impl App {
                 }
             }
         }
+        // screenshots: show whitespace and special characters
+        if env("GRAPHITE_SPECIAL").is_some() {
+            settings.special_chars = true;
+        }
         if let Some(t) = env("GRAPHITE_THEME") {
             settings.theme = if t == "light" { Theme::Light } else { Theme::Dark };
         }
@@ -468,6 +472,8 @@ impl App {
             Theme::Light => egui::ThemePreference::Light,
             Theme::System => egui::ThemePreference::System,
         });
+        crate::diff::view::set_whitespace(s.whitespace);
+        crate::diff::view::set_special(s.special_chars);
         if self.applied.is_some() && !self.ephemeral {
             s.save();
         }
@@ -1112,6 +1118,10 @@ impl State {
         for r in requests {
             let result = match r {
                 Request::Save => self.save(),
+                Request::ToggleSpecial => {
+                    self.settings.special_chars = !self.settings.special_chars;
+                    Ok(())
+                }
                 // only the Branch Review's diff takes notes
                 Request::AddNote { .. } | Request::ToggleNotes { .. } => Ok(()),
                 Request::RemoveFromCommit { n, lines } => {
@@ -1480,6 +1490,11 @@ impl eframe::App for App {
         // F5, not a letter: letters belong to the diff view's Vim keys
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             s.reload_all();
+        }
+        // F11: fullscreen (no title bar), and back
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
         }
 
         self.state.focused_tab = self.dock.find_active_focused().map(|(_, t)| *t);

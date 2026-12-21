@@ -1015,7 +1015,14 @@ impl State {
             if source == Source::Unstaged && unsaved.contains(&f.path) {
                 name.push_str(" ●");
             }
+            // a renamed file: where it was, after it
+            let renamed = f.old_path.as_deref().map(|o| renamed_from(o, &f.path, detail));
+            let detail = renamed.as_deref().unwrap_or(detail);
             let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
+            let resp = match &f.old_path {
+                Some(o) => resp.on_hover_text(format!("Renamed from {o}")),
+                None => resp,
+            };
             // buttons and the menu act on the selection when this row is in it
             let targets = || self.targets(Some(&sel));
             match (source, action) {
@@ -1753,6 +1760,17 @@ impl State {
                 setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
                     ui.checkbox(&mut s.vim, "Enable Vim key bindings");
                 });
+                setting(ui, &c, "Editor", "Whitespace", "Show spaces as faint · and tabs as →, as VS Code's Render Whitespace does. Boundary marks only indentation and trailing whitespace. (Changed whitespace is highlighted in the diff either way.)", |ui| {
+                    use crate::diff::view::Whitespace;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut s.whitespace, Whitespace::Off, "Off");
+                        ui.radio_value(&mut s.whitespace, Whitespace::Boundary, "Boundary");
+                        ui.radio_value(&mut s.whitespace, Whitespace::All, "All");
+                    });
+                });
+                setting(ui, &c, "Editor", "Special Characters", "Show every space (·) and tab (→), CRLF line endings (↵), and characters you can't otherwise see: no-break spaces (°), zero-width and direction marks and control characters (▯ on amber), as Bitbucket does. The ¶ button over a diff turns it on and off.", |ui| {
+                    ui.checkbox(&mut s.special_chars, "Show whitespace and special characters");
+                });
                 setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
                     ui.checkbox(&mut s.blame, "Show git blame in the diff view");
                 });
@@ -2048,4 +2066,12 @@ fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stri
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
     clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
     resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
+}
+
+/// What a renamed file's row shows after its name: its folder, then where
+/// it came from ("← rx.c", the whole old path if the folder changed).
+pub(crate) fn renamed_from(old: &str, new: &str, folder: &str) -> String {
+    let dir = |p: &str| p.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    let was = if dir(old) == dir(new) { file_name(old) } else { old };
+    if folder.is_empty() { format!("← {was}") } else { format!("{folder}  ← {was}") }
 }

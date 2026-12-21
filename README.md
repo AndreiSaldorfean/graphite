@@ -62,6 +62,15 @@ staging, unstaging, discarding, editing and amending.
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
 - **Inline blame** (a setting), like GitLens / gitsigns
+- **Changed whitespace** highlighted in the diff like changed words, as VS
+  Code does: re-indented lines show the indentation added or removed, a tab
+  swapped for spaces shows both. Optionally, whitespace drawn as faint `·`
+  (spaces) and `→` (tabs), like VS Code's Render Whitespace (Settings:
+  Off, the default, Boundary or All)
+- **Special characters** (the ¶ button over a diff, or Settings), like
+  Bitbucket: every space `·` and tab `→`, CRLF line endings `↵`, and the
+  characters you can't otherwise see, no-break spaces `°` and zero-width,
+  direction and control characters `▯`, on amber
 - **Branch Review**: review a local branch like a pull request before you
   push it. Pick the branch it would merge into (e.g. `develop`); the Commits
   and Diff tabs show what it brings in since the merge base. Leave inline
@@ -83,6 +92,8 @@ staging, unstaging, discarding, editing and amending.
   or more, indentation may change), also when it changed a little on the
   way; **⇄ Moved Code** in the graph
   lists only the commits that move code
+- **Renamed files** show as one file, `R`, with where they came from after
+  the name (`io.c ← rx.c`), in a commit's files as in a comparison
 - **Code movement** (first row of the files of a commit that moves code;
   the Diff tab itself shows moved code as plain deletions and additions):
   a file map, the files code left (before) and reached (after) as cards
@@ -94,8 +105,10 @@ staging, unstaging, discarding, editing and amending.
   one side has; across files, the picked move sits level. Clicking a block
   or a ribbon focuses its move: its two ends glide level and the rest fades,
   until you click elsewhere in the code or press `Esc`. Click a block or a
-  ribbon to pick it. Lines that changed on the way are red and green with
-  their words marked. **Colour each move** (or `t`) gives every move its
+  ribbon to pick it. A line edited on the way shows only its changed words
+  marked; a line only one end has is red or green (no `−` / `+`). A function renamed on the way moves
+  whole, its header an edited line, and each card names it as it was at
+  that end. **Colour each move** (or `t`) gives every move its
   own colour, to follow reordered code. Above the files, the picked block's
   line, highlighted like the code, and where it went, with each file's
   icon. Click a move's row or curve to **compare** its two cards: the rest
@@ -131,7 +144,7 @@ Planned: more lazygit favourites. See the
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
 | Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a row: its move, its two rows level, the rest faded; click a card's file name: compare it; right-click a card: Open Diff, Compare with |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
-| Anywhere | `F5` reload |
+| Anywhere | `F5` reload, `F11` fullscreen |
 
 ---
 

@@ -143,7 +143,7 @@ pub fn changeset(git: &Git, args: &[&str], index: Option<&Path>, new_side: &NewS
         if f.lines.is_empty() && !f.binary && f.new_path.is_some() {
             let path = f.new_path.as_deref().unwrap();
             let text = read_new(git, new_side, path, index).unwrap_or_default();
-            f.lines = lines_of(&text).into_iter().enumerate().map(|(i, t)| Line { tag: b' ', moved: None, old: Some(i), new: Some(i), text: t }).collect();
+            f.lines = lines_of(&text).into_iter().enumerate().map(|(i, (t, cr))| Line { tag: b' ', moved: None, old: Some(i), new: Some(i), text: t, cr }).collect();
         }
     }
     let moves = grow(&files, pair(&files))
@@ -207,6 +207,7 @@ fn plain_view(f: &Patch) -> FileView {
         new_lines: side(false),
         blocks,
         annotations: Vec::new(),
+        cr: [true, false].map(|old| f.lines.iter().filter(|l| if old { l.old.is_some() } else { l.new.is_some() }).map(|l| l.cr).collect()),
     }
 }
 
@@ -235,9 +236,15 @@ fn read_new(git: &Git, side: &NewSide, path: &str, index: Option<&Path>) -> Opti
     git.run(&["cat-file", "blob", &spec], index, None).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// The lines of a file's text, without their line breaks.
-fn lines_of(text: &str) -> Vec<String> {
-    text.split_inclusive('\n').map(|l| l.trim_end_matches(['\n', '\r']).to_string()).collect()
+/// The lines of a file's text, without their line breaks, and whether
+/// each ended in a carriage return.
+fn lines_of(text: &str) -> Vec<(String, bool)> {
+    text.split_inclusive('\n')
+        .map(|l| {
+            let l = l.strip_suffix('\n').unwrap_or(l);
+            (l.strip_suffix('\r').unwrap_or(l).to_string(), l.ends_with('\r'))
+        })
+        .collect()
 }
 
 /// One line of a patch.
@@ -249,6 +256,8 @@ struct Line {
     old: Option<usize>,
     new: Option<usize>,
     text: String,
+    /// it ended in a carriage return (CRLF)
+    cr: bool,
 }
 
 #[derive(Default)]
@@ -323,25 +332,31 @@ fn parse(out: &str) -> Vec<Patch> {
             At::Hunk if line.is_empty() => {}
             At::Hunk => {
                 let tag = line.as_bytes()[0];
-                let text = uncolor(&line[1..]).1;
+                // a CRLF line: git puts the \r after its colour reset
+                let (raw_cr, body) = match line[1..].strip_suffix('\r') {
+                    Some(b) => (true, b),
+                    None => (false, &line[1..]),
+                };
+                let text = uncolor(body).1;
                 let moved = match (tag, color) {
                     (b'-', Some(35)) | (b'+', Some(33)) => Some(false),
                     (b'-', Some(34)) | (b'+', Some(36)) => Some(true),
                     _ => None,
                 };
+                let cr = raw_cr || text.ends_with('\r');
                 let text = text.strip_suffix('\r').unwrap_or(text).to_string();
                 match tag {
                     b' ' => {
-                        f.lines.push(Line { tag, moved, old: Some(o), new: Some(n), text });
+                        f.lines.push(Line { tag, moved, old: Some(o), new: Some(n), text, cr });
                         o += 1;
                         n += 1;
                     }
                     b'-' => {
-                        f.lines.push(Line { tag, moved, old: Some(o), new: None, text });
+                        f.lines.push(Line { tag, moved, old: Some(o), new: None, text, cr });
                         o += 1;
                     }
                     b'+' => {
-                        f.lines.push(Line { tag, moved, old: None, new: Some(n), text });
+                        f.lines.push(Line { tag, moved, old: None, new: Some(n), text, cr });
                         n += 1;
                     }
                     // "\ No newline at end of file"
@@ -581,21 +596,6 @@ fn grow(files: &[Patch], mut moves: Vec<Move>) -> Vec<Move> {
             adds[m.new_file].remove(&l);
         }
     }
-    // the plain lines from `from` on, going up or down, at most GAP
-    let stretch = |side: &HashMap<usize, &str>, from: usize, up: bool| -> Vec<usize> {
-        let mut out = Vec::new();
-        let mut l = from;
-        while out.len() < GAP && side.contains_key(&l) {
-            out.push(l);
-            if up {
-                let Some(p) = l.checked_sub(1) else { break };
-                l = p;
-            } else {
-                l += 1;
-            }
-        }
-        out
-    };
 
     // join neighbours: same files, in order on both sides, only plain
     // changes between them
@@ -629,44 +629,96 @@ fn grow(files: &[Patch], mut moves: Vec<Move>) -> Vec<Move> {
         joined.push(m);
     }
 
-    // take in the plain changes at each end while they line up
+    // take in the plain changes at each end while they line up: lines the
+    // same at both ends, and a pair alike enough to be one line edited (a
+    // function's header when it's renamed on the way)
     for m in &mut joined {
         for up in [false, true] {
-            let (o_from, n_from) = if up { (m.old[0].checked_sub(1), m.new[0].checked_sub(1)) } else { (Some(m.old[1]), Some(m.new[1])) };
-            let (Some(o_from), Some(n_from)) = (o_from, n_from) else { continue };
-            let o = stretch(&dels[m.old_file], o_from, up);
-            let n = stretch(&adds[m.new_file], n_from, up);
-            if o.is_empty() && n.is_empty() {
-                continue;
-            }
-            // nearest the move first: align outwards, keep up to the last
-            // line that's the same at both ends
-            let rows = align(&o, &n, &dels[m.old_file], &adds[m.new_file], false);
-            let Some(last) = rows.iter().rposition(|r| r[0].is_some() && r[1].is_some()) else { continue };
-            let mut rows: Vec<[Option<usize>; 2]> = rows[..=last].to_vec();
-            for r in &rows {
-                if let Some(l) = r[0] {
-                    dels[m.old_file].remove(&l);
-                }
-                if let Some(l) = r[1] {
-                    adds[m.new_file].remove(&l);
-                }
-            }
-            let (no, nn) = (rows.iter().filter(|r| r[0].is_some()).count(), rows.iter().filter(|r| r[1].is_some()).count());
-            if up {
-                rows.reverse();
-                m.old[0] -= no;
-                m.new[0] -= nn;
-                rows.append(&mut m.rows);
-                m.rows = rows;
-            } else {
-                m.old[1] += no;
-                m.new[1] += nn;
-                m.rows.extend(rows);
-            }
+            while take_equal(m, up, &mut dels, &mut adds) || take_alike(m, up, &mut dels, &mut adds) {}
         }
     }
     joined
+}
+
+/// The plain lines from `from` on, going up or down, at most GAP.
+fn stretch(side: &HashMap<usize, &str>, from: usize, up: bool) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut l = from;
+    while out.len() < GAP && side.contains_key(&l) {
+        out.push(l);
+        if up {
+            let Some(p) = l.checked_sub(1) else { break };
+            l = p;
+        } else {
+            l += 1;
+        }
+    }
+    out
+}
+
+/// The next plain line past a move's end on one side, if there's one.
+fn next_line(m: &Move, old: bool, up: bool) -> Option<usize> {
+    let r = if old { m.old } else { m.new };
+    if up { r[0].checked_sub(1) } else { Some(r[1]) }
+}
+
+/// Grows a move over the plain lines past one end that are the same at
+/// both ends (with lines one end has alone between them). Whether it grew.
+fn take_equal(m: &mut Move, up: bool, dels: &mut [HashMap<usize, &str>], adds: &mut [HashMap<usize, &str>]) -> bool {
+    let (Some(o_from), Some(n_from)) = (next_line(m, true, up), next_line(m, false, up)) else { return false };
+    let o = stretch(&dels[m.old_file], o_from, up);
+    let n = stretch(&adds[m.new_file], n_from, up);
+    if o.is_empty() && n.is_empty() {
+        return false;
+    }
+    // nearest the move first: align outwards, keep up to the last line
+    // that's the same at both ends
+    let rows = align(&o, &n, &dels[m.old_file], &adds[m.new_file], false);
+    let Some(last) = rows.iter().rposition(|r| r[0].is_some() && r[1].is_some()) else { return false };
+    let mut rows: Vec<[Option<usize>; 2]> = rows[..=last].to_vec();
+    for r in &rows {
+        if let Some(l) = r[0] {
+            dels[m.old_file].remove(&l);
+        }
+        if let Some(l) = r[1] {
+            adds[m.new_file].remove(&l);
+        }
+    }
+    let (no, nn) = (rows.iter().filter(|r| r[0].is_some()).count(), rows.iter().filter(|r| r[1].is_some()).count());
+    if up {
+        rows.reverse();
+        m.old[0] -= no;
+        m.new[0] -= nn;
+        rows.append(&mut m.rows);
+        m.rows = rows;
+    } else {
+        m.old[1] += no;
+        m.new[1] += nn;
+        m.rows.extend(rows);
+    }
+    true
+}
+
+/// Grows a move by the plain line just past one end on each side when the
+/// two are alike: one line edited on the way. Whether it grew.
+fn take_alike(m: &mut Move, up: bool, dels: &mut [HashMap<usize, &str>], adds: &mut [HashMap<usize, &str>]) -> bool {
+    let (Some(o), Some(n)) = (next_line(m, true, up), next_line(m, false, up)) else { return false };
+    let (Some(a), Some(b)) = (dels[m.old_file].get(&o), adds[m.new_file].get(&n)) else { return false };
+    if a.is_empty() || b.is_empty() || super::moved::likeness(a, b) < super::moved::ALIKE {
+        return false;
+    }
+    dels[m.old_file].remove(&o);
+    adds[m.new_file].remove(&n);
+    if up {
+        m.old[0] -= 1;
+        m.new[0] -= 1;
+        m.rows.insert(0, [Some(o), Some(n)]);
+    } else {
+        m.old[1] += 1;
+        m.new[1] += 1;
+        m.rows.push([Some(o), Some(n)]);
+    }
+    true
 }
 
 /// Rows pairing old lines `o` with new lines `n` (each in order, nearest
@@ -795,6 +847,30 @@ mod algorithm {
         assert_eq!((m.old_file, m.old, m.new_file, m.new), (file("link.c"), [13, 25], file("rx.c"), [11, 24]));
         assert!((m.similarity - 12.0 / 13.0).abs() < 1e-9, "{}", m.similarity);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod suite {
+    /// The moves of each tree-diff-test-suite case, to compare runs:
+    /// GRAPHITE_SUITE=<suite>/build/c cargo test suite_moves -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn suite_moves() {
+        let Ok(dir) = std::env::var("GRAPHITE_SUITE") else { return };
+        let mut cases: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        cases.sort();
+        for case in cases {
+            let git = super::Git::new(&case);
+            let Ok(c) = super::changeset(&git, &["HEAD^", "HEAD"], None, &super::NewSide::Rev("HEAD".into())) else { continue };
+            let name = |i: usize, old: bool| {
+                let f = &c.files[i];
+                if old { f.old_path.clone() } else { f.new_path.clone() }.unwrap_or_default()
+            };
+            let mut moves: Vec<String> = c.moves.iter().map(|m| format!("move {}:{}-{} -> {}:{}-{}", name(m.old_file, true), m.old[0] + 1, m.old[1], name(m.new_file, false), m.new[0] + 1, m.new[1])).collect();
+            moves.sort();
+            println!("{} {}", case.file_name().unwrap().to_string_lossy(), if moves.is_empty() { "none".into() } else { moves.join(", ") });
+        }
     }
 }
 

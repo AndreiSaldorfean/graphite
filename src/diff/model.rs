@@ -18,6 +18,8 @@ pub struct FileView {
     /// Consecutive aligned blocks covering both files top to bottom.
     pub blocks: Vec<Block>,
     pub annotations: Vec<Annotation>,
+    /// each side's lines that end in a carriage return (CRLF), by line
+    pub cr: [Vec<bool>; 2],
 }
 
 /// One aligned block.

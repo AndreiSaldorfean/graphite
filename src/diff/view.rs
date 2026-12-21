@@ -63,6 +63,8 @@ pub enum Request {
     AddNote { side: usize, line: usize, task: bool },
     /// show / hide the notes on a line
     ToggleNotes { side: usize, line: usize },
+    /// show whitespace and special characters, or stop (the ¶ button)
+    ToggleSpecial,
 }
 
 /// A line with inline review notes, as the gutter marks it.
@@ -578,6 +580,7 @@ impl DiffView {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
         self.draw_header(&painter, &m, rect, &pal);
+        self.special_toggle(ui, &painter, &m, rect, &pal);
         self.blame_rect = self.draw_rows(&painter, &m, &pal, focused);
         self.draw_notes(&painter, &m, &pal);
         self.draw_buttons(&painter, &m, &pal);
@@ -1266,6 +1269,29 @@ impl DiffView {
 
     // ------------------------------------------------------------ drawing
 
+    /// The ¶ button at the right of the old side's header: whitespace and
+    /// special characters on or off.
+    fn special_toggle(&mut self, ui: &Ui, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette) {
+        let head_h = m.body.top() - rect.top();
+        if head_h < 12.0 {
+            return;
+        }
+        let size = (head_h - 4.0).min(20.0);
+        let r = Rect::from_center_size(Pos2::new(m.pane_x(OLD) + m.pane_w - size / 2.0 - 6.0, rect.top() + head_h / 2.0), Vec2::splat(size));
+        let resp = ui.interact(r, ui.scope_id().with("special-toggle"), Sense::click()).on_hover_text(if special() { "Hide whitespace and special characters" } else { "Show whitespace and special characters (·, →, ↵ and invisible ones)" });
+        let on = special();
+        if on || resp.hovered() {
+            painter.rect_filled(r, 3.0, if on { pal.mov_border.gamma_multiply(0.3) } else { pal.button_hover });
+        }
+        painter.text(r.center(), Align2::CENTER_CENTER, "¶", FontId::monospace(size * 0.7), if on { pal.fg } else { pal.line_no });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            self.requests.push(Request::ToggleSpecial);
+        }
+    }
+
     fn draw_header(&self, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette) {
         let view = self.view();
         let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), m.body.top()));
@@ -1378,6 +1404,13 @@ impl DiffView {
                 };
                 let width = galley.size().x;
                 tp.galley(Pos2::new(tx, y), galley, pal.fg);
+                // a CRLF line ending, with special characters shown
+                if special()
+                    && segs.is_some()
+                    && analysed.is_some_and(|v| view.cr[side].get(v) == Some(&true))
+                {
+                    tp.text(Pos2::new(tx + width, y + m.rh / 2.0), Align2::LEFT_CENTER, CR_MARK, m.font.clone(), pal.line_no.gamma_multiply(0.55));
+                }
 
                 let mut x = tx + width + 3.0 * m.cw;
                 if let Some(v) = analysed
@@ -1691,27 +1724,96 @@ pub(crate) enum Words {
     Move,
 }
 
+/// Which whitespace the code shows as faint marks (· a space, → a tab),
+/// as VS Code's "Render Whitespace" does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Whitespace {
+    #[default]
+    Off,
+    /// leading and trailing whitespace: indentation shows
+    Boundary,
+    All,
+}
+
+/// The background of a special character's mark.
+const SPECIAL_BG: Color32 = Color32::from_rgba_premultiplied(0x73, 0x52, 0x25, 0x80);
+
+/// The whitespace setting, for every code line laid out (set with the
+/// settings).
+static WHITESPACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_whitespace(w: Whitespace) {
+    WHITESPACE.store(w as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Special characters shown (every space and tab, line endings, and the
+/// invisible ones), as Bitbucket's toggle does.
+static SPECIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_special(on: bool) {
+    SPECIAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn special() -> bool {
+    SPECIAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a character hard to see looks like with special characters shown
+/// (one column, like the character): a no-break space °, anything with no
+/// glyph of its own (zero-width, direction marks, controls) ▯.
+fn special_glyph(ch: char) -> Option<char> {
+    match ch {
+        '\u{a0}' | '\u{2007}' | '\u{202f}' => Some('°'),
+        '\t' => None,
+        c if c.is_control() => Some('▯'),
+        '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => Some('▯'),
+        _ => None,
+    }
+}
+
+/// The line-ending mark after a line that ends in CRLF.
+pub(crate) const CR_MARK: &str = "↵";
+
+/// What whitespace and special characters a line shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Show {
+    whitespace: Whitespace,
+    special: bool,
+}
+
+fn whitespace() -> Whitespace {
+    match WHITESPACE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Whitespace::Boundary,
+        2 => Whitespace::All,
+        _ => Whitespace::Off,
+    }
+}
+
 /// [`seg_job`], painting "del" / "ins" for `words`; "rep" (a word replaced
-/// inside a move) is blue either way.
+/// inside a move) is blue either way. Whitespace shows as the setting says
+/// (marks take the place of the spaces, so columns don't move).
 pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words) -> LayoutJob {
+    seg_job_marked(segs, font, rh, pal, italic, words, Show { whitespace: whitespace(), special: special() })
+}
+
+/// [`seg_job_with`] with whitespace and special characters shown as `show`
+/// says.
+fn seg_job_marked(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words, show: Show) -> LayoutJob {
+    let mode = if show.special { Whitespace::All } else { show.whitespace };
     let mut job = LayoutJob::default();
+    // which characters (by index, line breaks left out) get a mark
+    let chars: Vec<char> = segs.iter().flat_map(|s| s.0.chars()).filter(|c| *c != '\n' && *c != '\r').collect();
+    let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+    let trail = chars.iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
+    let marked = |i: usize| match mode {
+        Whitespace::Off => false,
+        Whitespace::All => true,
+        Whitespace::Boundary => i < lead || i >= trail,
+    };
+    let mark_color = pal.line_no.gamma_multiply(0.55);
     let mut col = 0;
+    let mut i = 0;
     for (text, diff, syn) in segs {
-        let mut s = String::with_capacity(text.len());
-        for ch in text.chars() {
-            match ch {
-                '\t' => {
-                    let n = TAB - col % TAB;
-                    s.extend(std::iter::repeat_n(' ', n));
-                    col += n;
-                }
-                '\n' | '\r' => {}
-                _ => {
-                    s.push(ch);
-                    col += 1;
-                }
-            }
-        }
         let background = match (*diff, words) {
             ("del", Words::Move) => pal.del_word,
             ("ins", Words::Move) => pal.ins_word,
@@ -1722,7 +1824,52 @@ pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, 
             _ => Color32::TRANSPARENT,
         };
         let format = TextFormat { font_id: font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(rh), ..Default::default() };
-        job.append(&s, 0.0, format);
+        let marks = TextFormat { color: mark_color, ..format.clone() };
+        // an invisible character: its mark on a warning colour
+        let warn = TextFormat { color: pal.fg, background: SPECIAL_BG, ..format.clone() };
+        // runs of plain text and of marks, each with its colour
+        let (mut s, mut in_marks) = (String::with_capacity(text.len()), false);
+        let flush = |s: &mut String, marks_run: bool, job: &mut LayoutJob| {
+            if !s.is_empty() {
+                job.append(s, 0.0, if marks_run { marks.clone() } else { format.clone() });
+                s.clear();
+            }
+        };
+        for ch in text.chars() {
+            if ch == '\n' || (ch == '\r' && !show.special) {
+                continue;
+            }
+            if let Some(g) = special_glyph(ch).filter(|_| show.special) {
+                flush(&mut s, in_marks, &mut job);
+                job.append(&g.to_string(), 0.0, warn.clone());
+                col += 1;
+                i += 1;
+                continue;
+            }
+            let mark = (ch == ' ' || ch == '\t') && marked(i);
+            if mark != in_marks {
+                flush(&mut s, in_marks, &mut job);
+                in_marks = mark;
+            }
+            match ch {
+                '\t' => {
+                    let n = TAB - col % TAB;
+                    s.push(if mark { '→' } else { ' ' });
+                    s.extend(std::iter::repeat_n(' ', n - 1));
+                    col += n;
+                }
+                ' ' if mark => {
+                    s.push('·');
+                    col += 1;
+                }
+                _ => {
+                    s.push(ch);
+                    col += 1;
+                }
+            }
+            i += 1;
+        }
+        flush(&mut s, in_marks, &mut job);
     }
     job
 }
@@ -2027,6 +2174,25 @@ mod tests {
         assert!(d.view().annotations.is_empty() && d.annos.iter().all(|m| m.is_empty()));
         assert_eq!(d.rows.iter().filter_map(|r| r.o).count(), d.view().old_lines.len());
         assert_eq!(d.rows.iter().filter_map(|r| r.n).count(), d.view().new_lines.len());
+    }
+
+    #[test]
+    fn whitespace_shows_as_marks_without_moving_columns() {
+        let pal = Palette::new(true);
+        let font = FontId::monospace(13.0);
+        let text = |mode| seg_job_marked(&[("\tif (a  b) { \n".to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, Show { whitespace: mode, special: false }).text;
+        assert_eq!(text(Whitespace::Off), "    if (a  b) { ");
+        assert_eq!(text(Whitespace::Boundary), "→   if (a  b) {·", "indentation and the trailing space");
+        assert_eq!(text(Whitespace::All), "→   if·(a··b)·{·");
+        for mode in [Whitespace::Off, Whitespace::Boundary, Whitespace::All] {
+            assert_eq!(text(mode).chars().count(), 16, "one column per column");
+        }
+        // special characters: every space, and the invisible ones marked
+        let special = |line: &str| seg_job_marked(&[(line.to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, Show { whitespace: Whitespace::Off, special: true }).text;
+        assert_eq!(special("a b"), "a·b");
+        assert_eq!(special("x\u{200b}y\u{a0}z\u{202e}"), "x▯y°z▯", "zero-width, no-break space, direction override");
+        assert_eq!(special("a\u{7}b"), "a▯b", "a control character");
+        assert_eq!(seg_job_marked(&[("x\u{200b}y".to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, Show { whitespace: Whitespace::Off, special: false }).text, "x\u{200b}y", "off: as it is");
     }
 
     #[test]

@@ -15,13 +15,18 @@ pub(crate) fn squash(s: &str) -> String {
 
 /// Code tokens: identifier / number runs, whitespace runs, single other chars.
 pub(crate) fn tokens(s: &str) -> Vec<&str> {
+    split_tokens(s, false)
+}
+
+/// [`tokens`], each whitespace character its own token with `fine`.
+fn split_tokens(s: &str, fine: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
     let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
     let mut prev: Option<u8> = None;
     for (i, c) in s.char_indices() {
         let k = class(c);
-        if prev.is_some_and(|p| p != k || k == 2) {
+        if prev.is_some_and(|p| p != k || k == 2 || (k == 1 && fine)) {
             out.push(&s[start..i]);
             start = i;
         }
@@ -53,8 +58,19 @@ pub type WordRange = (usize, usize, Word);
 /// is `Del` (old side) or `Ins` (new side). Whitespace-only runs are
 /// ignored, and ranges don't start or end on whitespace.
 pub fn word_ops(a: &str, b: &str) -> (Vec<WordRange>, Vec<WordRange>) {
+    word_ops_with(a, b, false)
+}
+
+/// [`word_ops`] where whitespace counts too (the Diff tab, as VS Code
+/// marks it): a space or tab added, removed or swapped is marked like a
+/// word, one character at a time, so re-indented lines show what changed.
+pub fn word_ops_exact(a: &str, b: &str) -> (Vec<WordRange>, Vec<WordRange>) {
+    word_ops_with(a, b, true)
+}
+
+fn word_ops_with(a: &str, b: &str, exact: bool) -> (Vec<WordRange>, Vec<WordRange>) {
     use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
-    let (ta, tb) = (tokens(a), tokens(b));
+    let (ta, tb) = (split_tokens(a, exact), split_tokens(b, exact));
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
     // ops as (tag, old tokens, new tokens), a delete right before an insert
     // at the same spot merged into a replace
@@ -71,8 +87,13 @@ pub fn word_ops(a: &str, b: &str) -> (Vec<WordRange>, Vec<WordRange>) {
     }
     let chars = |t: &[&str]| t.iter().map(|x| x.chars().count()).sum::<usize>();
     // the run's char range without the whitespace at its ends; None if blank
+    // (exact: the whole run, whitespace too)
     let range = |t: &[&str], r: &std::ops::Range<usize>| -> Option<(usize, usize)> {
         let run = &t[r.clone()];
+        if exact {
+            let from = chars(&t[..r.start]);
+            return (!run.is_empty()).then(|| (from, from + chars(run)));
+        }
         let first = run.iter().position(|x| !x.trim().is_empty())?;
         let last = run.iter().rposition(|x| !x.trim().is_empty())?;
         let from = chars(&t[..r.start + first]);
@@ -249,6 +270,21 @@ mod tests {
         assert_eq!(w("function f()", "export function f()"), (vec![], vec![(0, 6, Word::Ins)]));
         assert_eq!(w("    return x;", "\treturn  x;"), (vec![], vec![]), "whitespace only: nothing");
         assert_eq!(w("a", "a"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn exact_word_ops_mark_changed_whitespace() {
+        let w = word_ops_exact;
+        // re-indented: the four spaces added, nothing else
+        let (old, new) = w("    int c;", "        int c;");
+        assert!(old.is_empty());
+        assert!(matches!(new[..], [(s, e, Word::Ins)] if e - s == 4 && e <= 8), "{new:?}");
+        // a tab for four spaces: the tab replaced by the spaces
+        assert_eq!(w("\tr->mem = mem;", "    r->mem = mem;"), (vec![(0, 1, Word::Rep)], vec![(0, 4, Word::Rep)]));
+        let (_, new) = w("a = b", "a  = b");
+        assert!(matches!(new[..], [(s, e, Word::Ins)] if e - s == 1 && (1..=3).contains(&s)), "{new:?}");
+        // words still as before
+        assert_eq!(w("x ^ 0x1021u;", "x ^ CRC16_POLY;"), (vec![(4, 11, Word::Rep)], vec![(4, 14, Word::Rep)]));
     }
 
     #[test]

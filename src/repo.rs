@@ -41,9 +41,28 @@ pub struct Stash {
     pub id: Oid,
 }
 
+/// A file of a tree-to-tree diff, its old path if it was renamed.
+fn changed_file(d: &git2::DiffDelta) -> ChangedFile {
+    let path = |f: git2::DiffFile| f.path().map(|p| p.display().to_string());
+    let status = match d.status() {
+        Delta::Added => 'A',
+        Delta::Deleted => 'D',
+        Delta::Renamed => 'R',
+        Delta::Copied => 'C',
+        _ => 'M',
+    };
+    ChangedFile {
+        path: path(d.new_file()).or_else(|| path(d.old_file())).unwrap_or_default(),
+        status,
+        old_path: matches!(status, 'R' | 'C').then(|| path(d.old_file())).flatten(),
+    }
+}
+
 pub struct ChangedFile {
     pub path: String,
     pub status: char,
+    /// a renamed (or copied) file's path before
+    pub old_path: Option<String>,
 }
 
 /// Local changes, as `git status` sees them.
@@ -230,19 +249,12 @@ impl Repo {
             Ok(p) => Some(p.tree()?),
             Err(_) => None,
         };
-        let diff = self.git.diff_tree_to_tree(old.as_ref(), Some(&new), Some(&mut DiffOptions::new()))?;
+        let mut diff = self.git.diff_tree_to_tree(old.as_ref(), Some(&new), Some(&mut DiffOptions::new()))?;
+        // renamed files as one (as git diff shows them), not deleted + added
+        diff.find_similar(None)?;
         Ok(diff
             .deltas()
-            .map(|d| ChangedFile {
-                path: d.new_file().path().or(d.old_file().path()).map(|p| p.display().to_string()).unwrap_or_default(),
-                status: match d.status() {
-                    Delta::Added => 'A',
-                    Delta::Deleted => 'D',
-                    Delta::Renamed => 'R',
-                    Delta::Copied => 'C',
-                    _ => 'M',
-                },
-            })
+            .map(|d| changed_file(&d))
             .collect())
     }
 
@@ -258,7 +270,7 @@ impl Repo {
             let Ok(path) = e.path() else { continue };
             let s = e.status();
             if s.contains(Status::CONFLICTED) {
-                out.conflicted.push(ChangedFile { path: path.to_string(), status: 'U' });
+                out.conflicted.push(ChangedFile { path: path.to_string(), status: 'U', old_path: None });
                 continue;
             }
             let staged = if s.contains(Status::INDEX_NEW) {
@@ -286,10 +298,10 @@ impl Repo {
                 None
             };
             if let Some(c) = staged {
-                out.staged.push(ChangedFile { path: path.to_string(), status: c });
+                out.staged.push(ChangedFile { path: path.to_string(), status: c, old_path: None });
             }
             if let Some(c) = unstaged {
-                out.unstaged.push(ChangedFile { path: path.to_string(), status: c });
+                out.unstaged.push(ChangedFile { path: path.to_string(), status: c, old_path: None });
             }
         }
         Ok(out)
@@ -752,16 +764,7 @@ impl Repo {
         diff.find_similar(None)?;
         Ok(diff
             .deltas()
-            .map(|d| ChangedFile {
-                path: d.new_file().path().or(d.old_file().path()).map(|p| p.display().to_string()).unwrap_or_default(),
-                status: match d.status() {
-                    Delta::Added => 'A',
-                    Delta::Deleted => 'D',
-                    Delta::Renamed => 'R',
-                    Delta::Copied => 'C',
-                    _ => 'M',
-                },
-            })
+            .map(|d| changed_file(&d))
             .collect())
     }
 
@@ -1064,6 +1067,28 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").status().unwrap().success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn a_renamed_file_is_one_file_with_its_old_path() {
+        let dir = std::env::temp_dir().join(format!("graphite-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("rx.c"), &text).unwrap();
+        fs::write(dir.join("tx.c"), "tx\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "init"]);
+        git(&dir, &["mv", "rx.c", "io.c"]);
+        git(&dir, &["rm", "-q", "tx.c"]);
+        fs::write(dir.join("io.c"), format!("{text}more\n")).unwrap();
+        git(&dir, &["commit", "-qam", "merge"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let mut files: Vec<_> = repo.changed_files(repo.resolve("HEAD").unwrap()).unwrap().into_iter().map(|f| (f.path, f.status, f.old_path)).collect();
+        files.sort();
+        assert_eq!(files, [("io.c".into(), 'R', Some("rx.c".into())), ("tx.c".into(), 'D', None)]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
