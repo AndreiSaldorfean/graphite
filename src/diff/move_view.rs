@@ -554,15 +554,16 @@ impl MoveView {
             let dim = keep.is_some_and(|k| l < k[0] || l >= k[1]);
             let (p, text_clip) = if dim { (&faded, &faded_clip) } else { (bright, &bright_clip) };
             let rr = Rect::from_min_size(Pos2::new(code.left(), y), Vec2::new(code.width(), rh));
-            let (bg, sign, sign_color) = match (self.kinds[side][l], side) {
-                (None, _) => (Color32::TRANSPARENT, "", pal.line_no),
-                (Some(_), 0) => (pal.del_line, "−", pal.sign_del),
-                _ => (pal.ins_line, "+", pal.sign_ins),
+            // a line only one end has: red or green; a line edited on the
+            // way shows only its marked words (no − / + signs either)
+            let bg = match self.kinds[side][l] {
+                Some(RowKind::Removed) => pal.del_line,
+                Some(RowKind::Added) => pal.ins_line,
+                _ => Color32::TRANSPARENT,
             };
             p.rect_filled(rr, 0.0, bg);
             let right = rr.left() + gutter - 20.0;
             p.text(Pos2::new(right, rr.center().y), Align2::RIGHT_CENTER, (l + 1).to_string(), font.clone(), pal.line_no);
-            p.text(Pos2::new(right + 11.0, rr.center().y), Align2::CENTER_CENTER, sign, font.clone(), sign_color);
             let galley = p.layout_job(seg_job_with(segs, font, rh, pal, false, Words::Move));
             if super::view::special() && self.cr[side].get(l) == Some(&true) {
                 let x = code.left() + gutter + 4.0 - self.hscroll + galley.size().x;
@@ -648,8 +649,8 @@ impl MoveView {
             let t = p.text(Pos2::new(sw.right() + 6.0, cy), Align2::LEFT_CENTER, label, font.clone(), pal.fg);
             x = t.right() + 18.0;
         }
-        if r.right() - x > 220.0 {
-            p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, "Plain lines: the same at both ends", font, pal.line_no);
+        if r.right() - x > 330.0 {
+            p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, "Plain lines: the same at both ends but for the marked words", font, pal.line_no);
         }
     }
 }

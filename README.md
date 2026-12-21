@@ -92,6 +92,8 @@ staging, unstaging, discarding, editing and amending.
   or more, indentation may change), also when it changed a little on the
   way; **⇄ Moved Code** in the graph
   lists only the commits that move code
+- **Renamed files** show as one file, `R`, with where they came from after
+  the name (`io.c ← rx.c`), in a commit's files as in a comparison
 - **Code movement** (first row of the files of a commit that moves code;
   the Diff tab itself shows moved code as plain deletions and additions):
   a file map, the files code left (before) and reached (after) as cards
@@ -103,8 +105,10 @@ staging, unstaging, discarding, editing and amending.
   one side has; across files, the picked move sits level. Clicking a block
   or a ribbon focuses its move: its two ends glide level and the rest fades,
   until you click elsewhere in the code or press `Esc`. Click a block or a
-  ribbon to pick it. Lines that changed on the way are red and green with
-  their words marked. **Colour each move** (or `t`) gives every move its
+  ribbon to pick it. A line edited on the way shows only its changed words
+  marked; a line only one end has is red or green (no `−` / `+`). A function renamed on the way moves
+  whole, its header an edited line, and each card names it as it was at
+  that end. **Colour each move** (or `t`) gives every move its
   own colour, to follow reordered code. Above the files, the picked block's
   line, highlighted like the code, and where it went, with each file's
   icon. Click a move's row or curve to **compare** its two cards: the rest

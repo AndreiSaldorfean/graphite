@@ -1015,7 +1015,14 @@ impl State {
             if source == Source::Unstaged && unsaved.contains(&f.path) {
                 name.push_str(" ●");
             }
+            // a renamed file: where it was, after it
+            let renamed = f.old_path.as_deref().map(|o| renamed_from(o, &f.path, detail));
+            let detail = renamed.as_deref().unwrap_or(detail);
             let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
+            let resp = match &f.old_path {
+                Some(o) => resp.on_hover_text(format!("Renamed from {o}")),
+                None => resp,
+            };
             // buttons and the menu act on the selection when this row is in it
             let targets = || self.targets(Some(&sel));
             match (source, action) {
@@ -2059,4 +2066,12 @@ fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stri
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
     clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
     resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
+}
+
+/// What a renamed file's row shows after its name: its folder, then where
+/// it came from ("← rx.c", the whole old path if the folder changed).
+pub(crate) fn renamed_from(old: &str, new: &str, folder: &str) -> String {
+    let dir = |p: &str| p.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    let was = if dir(old) == dir(new) { file_name(old) } else { old };
+    if folder.is_empty() { format!("← {was}") } else { format!("{folder}  ← {was}") }
 }

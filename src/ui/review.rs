@@ -383,7 +383,8 @@ impl State {
             ui.spacing_mut().item_spacing.y = 0.0;
             for f in &r.files {
                 let selected = r.file.as_deref() == Some(f.path.as_str());
-                let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail: parent(&f.path), status: f.status, depth: 0, selected, focused, actions: &[], stripe: None });
+                let renamed = f.old_path.as_deref().map(|o| crate::ui::panes::renamed_from(o, &f.path, parent(&f.path)));
+                let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail: renamed.as_deref().unwrap_or(parent(&f.path)), status: f.status, depth: 0, selected, focused, actions: &[], stripe: None });
                 // how many notes, and if a task is open
                 let notes: Vec<_> = r.notes_in(&f.path).collect();
                 if !notes.is_empty() {
