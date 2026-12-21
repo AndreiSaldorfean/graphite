@@ -223,8 +223,12 @@ pub struct FileMapView {
     hovered_file: Option<(Side, usize)>,
     /// the selected move, side by side
     move_view: Option<super::move_view::MoveView>,
-    /// two cards put level (right-click → Align with)
-    align: Option<[CardKey; 2]>,
+    /// two cards compared: put level, the rest of the map faded (a card's
+    /// header clicked, or right-click → Compare with)
+    focus: Option<[CardKey; 2]>,
+    /// the card whose header was clicked, and where: picks the card to
+    /// compare it with
+    chooser: Option<(CardKey, Pos2)>,
     /// the card right-clicked, and the move of the row under the pointer
     menu: Option<(CardKey, Option<usize>)>,
     /// the code's size (the editor font)
@@ -235,6 +239,8 @@ pub struct FileMapView {
     pending: Option<char>,
     /// scroll the map to the selection next frame (picked by keys)
     reveal: bool,
+    /// compare the selected move's two cards next frame (f)
+    focus_selected: bool,
     /// "Colour each move": every move in its own colour, in the map and
     /// in the move view (the app keeps it in the settings)
     pub trace: bool,
@@ -257,7 +263,7 @@ impl FileMapView {
         let map = &views.map;
         let selected = map.moves().first().copied();
         let colour_of = map.moves().into_iter().enumerate().map(|(i, c)| (c, i)).collect();
-        Self { trace: false, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, align: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false }
+        Self { trace: false, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false }
     }
 
     pub fn take_requests(&mut self) -> Vec<MapRequest> {
@@ -268,7 +274,7 @@ impl FileMapView {
         match &self.cached {
             Some((w, l)) if *w == width => l.clone(),
             _ => {
-                let l = layout(&self.views.map, width, &self.expanded, self.align);
+                let l = layout(&self.views.map, width, &self.expanded, self.focus);
                 self.cached = Some((width, l.clone()));
                 l
             }
@@ -337,7 +343,7 @@ impl FileMapView {
                 (0, n) => format!("{n} move{}", if n == 1 { "" } else { "s" }),
                 (i, n) => format!("Move {i} of {n}"),
             },
-            hints: if self.vim { "]m [m · t colours · Enter open · o old" } else { "F8 next move · t colours · Enter open" },
+            hints: if self.vim { "]m [m · t colours · f focus · Enter open · o old" } else { "F8 next move · t colours · f focus · Enter open" },
             blame: None,
         }
     }
@@ -360,7 +366,11 @@ impl FileMapView {
                             self.open(c, Side::New);
                         }
                     }
-                    egui::Key::Escape => self.pending = None,
+                    egui::Key::Escape => {
+                        self.pending = None;
+                        self.chooser = None;
+                        self.clear_focus();
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -376,6 +386,7 @@ impl FileMapView {
                 (Some('['), 'm') => self.next_move(true),
                 (_, ']' | '[') if self.vim => self.pending = Some(ch),
                 (_, 't') => self.trace = !self.trace,
+                (_, 'f') => self.focus_selected = true,
                 (_, 'j') if self.vim => self.scroll_code(1.0),
                 (_, 'k') if self.vim => self.scroll_code(-1.0),
                 (_, 'o') => {
@@ -484,11 +495,36 @@ impl FileMapView {
             (Some(p), None) => lay.cards.iter().find(|c| Rect::from_min_size(c.rect.min, Vec2::new(c.rect.width(), HEAD_H)).translate(origin.to_vec2()).contains(p)).map(|c| (c.side, c.file)),
             _ => None,
         };
+        // f: compare the cards the selected move leaves and reaches
+        if std::mem::take(&mut self.focus_selected)
+            && let Some(c) = self.selected
+        {
+            let card = |side: Side| lay.cards.iter().find(|k| k.side == side && k.rows.iter().any(|r| r.change == c)).map(|k| k.key());
+            if let (Some(a), Some(b)) = (card(Side::Old), card(Side::New)) {
+                self.focus_on([a, b], width);
+            }
+        }
+        let lay = self.layout(width);
+        let mut chooser_opened = false;
         if map_resp.clicked() {
+            let on_card = ptr.is_some_and(|p| lay.cards.iter().any(|c| c.rect.translate(origin.to_vec2()).contains(p)));
             if let Some(c) = self.hovered {
                 self.select(c);
-            } else if let Some((side, f)) = self.hovered_file {
-                self.select_file(side, f);
+            } else if let Some(key) = self.hovered_file {
+                // a header: its first move, and the card to compare it with
+                self.select_file(key.0, key.1);
+                let partners: Vec<CardKey> = Self::partners(&lay, key).iter().map(|c| c.key()).collect();
+                match partners[..] {
+                    [] => {}
+                    [other] => self.focus_on([key, other], width),
+                    _ => {
+                        self.chooser = ptr.map(|p| (key, p));
+                        chooser_opened = true;
+                    }
+                }
+            } else if !on_card {
+                // an empty spot: every file again
+                self.clear_focus();
             }
             // "+ N more": show the card's rows
             if let Some(p) = ptr
@@ -517,6 +553,7 @@ impl FileMapView {
 
         let mp = painter.with_clip_rect(map_rect);
         self.draw_map(&mp, &lay, origin, &pal, width);
+        self.chooser_ui(ui, &lay, width, chooser_opened);
 
         // the split, then the move view
         let split = Rect::from_min_size(Pos2::new(rect.left(), map_rect.bottom()), Vec2::new(width, 1.0));
@@ -556,37 +593,88 @@ impl FileMapView {
             ui.close();
         }
         let partners = Self::partners(lay, key);
-        if !partners.is_empty() || self.align.is_some() {
+        if !partners.is_empty() || self.focus.is_some() {
             ui.separator();
         }
         let mut picked = None;
+        let tip = "Put the two cards level, side by side, and fade the rest";
         if partners.len() == 1 {
-            if ui.button(format!("Align with {}", partners[0].path)).on_hover_text("Put the two cards level, side by side").clicked() {
+            if ui.button(format!("Compare with {}", partners[0].path)).on_hover_text(tip).clicked() {
                 picked = Some(partners[0].key());
             }
         } else if !partners.is_empty() {
-            ui.menu_button("Align with", |ui| {
+            ui.menu_button("Compare with", |ui| {
                 for p in &partners {
-                    if ui.button(&p.path).clicked() {
+                    if ui.button(&p.path).on_hover_text(tip).clicked() {
                         picked = Some(p.key());
                     }
                 }
             });
         }
-        if self.align.is_some() && ui.button("Undo Alignment").clicked() {
-            self.align = None;
-            self.cached = None;
+        if self.focus.is_some() && ui.button("Clear Focus").on_hover_text("Show every file again (or click an empty spot, or Esc)").clicked() {
+            self.clear_focus();
             ui.close();
         }
         if let Some(other) = picked {
-            self.align = Some([key, other]);
-            self.cached = None;
-            // keep the two in view
-            let l = self.layout(width);
-            if let Some(c) = l.cards.iter().find(|c| c.key() == key) {
-                self.map_scroll = c.rect.top() - LABEL_H;
-            }
+            self.focus_on([key, other], width);
             ui.close();
+        }
+    }
+
+    /// Compares two cards: puts them level, fades the rest, picks the
+    /// first move between them and scrolls them into view.
+    fn focus_on(&mut self, pair: [CardKey; 2], width: f32) {
+        self.focus = Some(pair);
+        self.chooser = None;
+        self.cached = None;
+        let l = self.layout(width);
+        if let Some(c) = l.cards.iter().find(|c| c.key() == pair[0]) {
+            self.map_scroll = c.rect.top() - LABEL_H;
+        }
+        if let Some(&c) = Self::shared(&l, pair).iter().min() {
+            self.select(c);
+        }
+    }
+
+    fn clear_focus(&mut self) {
+        if self.focus.take().is_some() {
+            self.cached = None;
+        }
+    }
+
+    /// The moves between two cards.
+    fn shared(lay: &MapLayout, pair: [CardKey; 2]) -> HashSet<usize> {
+        let changes = |k: CardKey| lay.cards.iter().find(|c| c.key() == k).map(|c| c.rows.iter().map(|r| r.change).collect::<HashSet<_>>()).unwrap_or_default();
+        changes(pair[0]).intersection(&changes(pair[1])).copied().collect()
+    }
+
+    /// The card picker that a header click opens: the cards on the other
+    /// side to compare with. A pick, a click elsewhere or Esc closes it.
+    fn chooser_ui(&mut self, ui: &mut Ui, lay: &MapLayout, width: f32, just_opened: bool) {
+        let Some((key, pos)) = self.chooser else { return };
+        let Some(card) = lay.cards.iter().find(|c| c.key() == key) else {
+            self.chooser = None;
+            return;
+        };
+        let partners: Vec<(CardKey, String, usize)> = Self::partners(lay, key).iter().map(|c| (c.key(), c.path.clone(), Self::shared(lay, [key, c.key()]).len())).collect();
+        let name = card.path.rsplit('/').next().unwrap_or(&card.path).to_string();
+        let mut picked = None;
+        let area = egui::Area::new(ui.scope_id().with("file-map-chooser")).order(egui::Order::Foreground).fixed_pos(pos + Vec2::new(4.0, 4.0)).constrain(true).show(ui.ctx(), |ui| {
+            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                ui.set_min_width(220.0);
+                ui.label(egui::RichText::new(format!("Compare {name} with")).small().weak());
+                for (k, path, n) in &partners {
+                    let label = format!("{path}   {n} move{}", if *n == 1 { "" } else { "s" });
+                    if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                        picked = Some(*k);
+                    }
+                }
+            });
+        });
+        if let Some(other) = picked {
+            self.focus_on([key, other], width);
+        } else if !just_opened && ui.input(|i| i.pointer.any_click() || i.key_pressed(egui::Key::Escape)) && !area.response.contains_pointer() {
+            self.chooser = None;
         }
     }
 
@@ -604,7 +692,14 @@ impl FileMapView {
     fn draw_title(&self, p: &egui::Painter, rect: Rect, pal: &Palette, right: f32) {
         let y = rect.top() + TITLE_H / 2.0;
         let title = p.text(Pos2::new(rect.left() + PAD, y), Align2::LEFT_CENTER, "Code movement", FontId::proportional(15.0), pal.fg);
-        let what = p.text(Pos2::new(title.right() + 10.0, y), Align2::LEFT_CENTER, "Each moved block by its functions: from where it was (left) to where it went (right). Click one to see it.", FontId::proportional(12.0), pal.line_no);
+        let what = match self.focus {
+            Some(pair) => {
+                let name = |k: CardKey| self.views.map.files.get(k.1).and_then(|f| if k.0 == Side::Old { f.old_path.clone() } else { f.new_path.clone() }).unwrap_or_default();
+                format!("Comparing {} with {}. Click an empty spot (or Esc) to see every file.", name(pair[0]), name(pair[1]))
+            }
+            None => "Each moved block by its functions: from where it was (left) to where it went (right). Click one to see it, or a file to compare it.".to_string(),
+        };
+        let what = p.text(Pos2::new(title.right() + 10.0, y), Align2::LEFT_CENTER, what, FontId::proportional(12.0), if self.focus.is_some() { pal.fg } else { pal.line_no });
         // "link.c → link.c, util.c": the files the moves leave and reach
         let map = &self.views.map;
         let (mut from, mut to): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
@@ -636,11 +731,20 @@ impl FileMapView {
         p.text(at(Pos2::new(left_x, LABEL_H / 2.0)), Align2::LEFT_CENTER, ids.0, label_font.clone(), pal.line_no);
         p.text(at(Pos2::new(right_x, LABEL_H / 2.0)), Align2::LEFT_CENTER, ids.1, label_font, pal.line_no);
 
+        // focused: the two cards and the moves between them stand out, the
+        // rest is faded
+        let shared = self.focus.map(|pair| Self::shared(lay, pair));
+        let faded = |c: usize| shared.as_ref().is_some_and(|s| !s.contains(&c));
         // curves behind the cards, the selected and the hovered on top
         let hot = |c: usize| self.hovered == Some(c);
         let mut order: Vec<&Curve> = lay.curves.iter().collect();
-        order.sort_by_key(|c| (self.selected == Some(c.change), hot(c.change)));
+        order.sort_by_key(|c| (!faded(c.change), self.selected == Some(c.change), hot(c.change)));
         for c in order {
+            if faded(c.change) {
+                let w = if hot(c.change) { 2.0 } else { 1.0 };
+                p.add(CubicBezierShape::from_points_stroke(bezier(at(c.from), at(c.to)), false, Color32::TRANSPARENT, Stroke::new(w, pal.line_no.gamma_multiply(if hot(c.change) { 0.5 } else { 0.18 }))));
+                continue;
+            }
             let selected = self.selected == Some(c.change);
             // with colours: each move in its own, a bit thicker
             let own = self.move_colour(c.change, pal);
@@ -665,6 +769,12 @@ impl FileMapView {
         let small = FontId::proportional(11.5);
         let show_numbers = width >= 700.0;
         for card in &lay.cards {
+            let focused = self.focus.is_some_and(|f| f.contains(&card.key()));
+            let mut cp = p.clone();
+            if self.focus.is_some() && !focused {
+                cp.multiply_opacity(0.3);
+            }
+            let p = &cp;
             let r = card.rect.translate(off);
             p.rect_filled(r, CornerRadius::same(6), card_bg);
             // header: file icon, name, badge (picked or hovered: the file)
@@ -725,7 +835,8 @@ impl FileMapView {
                 let mr = m.translate(off);
                 p.text(Pos2::new(mr.left() + 12.0, mr.center().y), Align2::LEFT_CENTER, format!("+ {} more", card.hidden), small.clone(), pal.line_no);
             }
-            p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, card_border), StrokeKind::Inside);
+            let border = if focused { Stroke::new(1.5, pal.mov_border) } else { Stroke::new(1.0, card_border) };
+            p.rect_stroke(r, CornerRadius::same(6), border, StrokeKind::Inside);
         }
     }
 
@@ -868,6 +979,25 @@ mod tests {
         let keys = |k| FileMapView::partners(&plain, k).iter().map(|c| c.key()).collect::<Vec<_>>();
         assert_eq!(keys(y), [z]);
         assert_eq!(keys((Side::Old, 0)), [w]);
+    }
+
+    #[test]
+    fn focusing_two_cards_aligns_them_and_picks_a_move_between_them() {
+        let (old, new) = crc();
+        let v = Arc::new(views_of(&refs(&old), &refs(&new)));
+        let mut m = FileMapView::new(v.clone());
+        m.selected = None;
+        let lay = m.layout(1200.0);
+        let a = lay.cards.iter().find(|c| c.path == "a.c").unwrap().key();
+        let b = lay.cards.iter().find(|c| c.path == "b.c").unwrap().key();
+        assert_eq!(FileMapView::shared(&lay, [a, b]), [0].into());
+        m.focus_on([a, b], 1200.0);
+        assert_eq!((m.focus, m.selected), (Some([a, b]), Some(0)));
+        let lay = m.layout(1200.0);
+        let top = |k| lay.cards.iter().find(|c| c.key() == k).unwrap().rect.top();
+        assert_eq!(top(a), top(b), "level");
+        m.clear_focus();
+        assert_eq!(m.focus, None);
     }
 
     #[test]
