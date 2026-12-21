@@ -35,7 +35,9 @@ staging, unstaging, discarding, editing and amending.
 
 - Commit graph of all branches; click a commit or a stash to see its changes
 - Side-by-side line diffs from `git diff` (histogram, like VS Code): changed lines that are
-  alike sit side by side with the words that differ marked
+  alike sit side by side with the words that differ marked. Each side's
+  title is the file name in bold, then its folder smaller and dimmer
+  (`frame.c  src/proto`), as in the Code movement tab
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
   single changes
 - **Vim keys** in the diff view: motions, counts, operators (`d c y`), insert
