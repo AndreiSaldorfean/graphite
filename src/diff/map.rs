@@ -59,7 +59,42 @@ pub struct Span {
 pub struct FileMap {
     /// the changeset's files, in its order, with the moves at each end
     pub files: Vec<MapFile>,
+    /// every move, filtered out or not (a move's id is its place here)
     pub changes: Vec<MapChange>,
+    /// moves the filters leave out: no rows, not in `moves()`
+    pub hidden: std::collections::HashSet<usize>,
+}
+
+/// Which moves the Code movement tab shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Filters {
+    /// leave out code relocated inside its own file
+    pub other_files_only: bool,
+    /// only moves whose code changed on the way
+    pub edited_only: bool,
+    /// leave out blocks shorter than this many lines (0 or 1: none)
+    pub min_lines: usize,
+    /// only moves whose files or block names contain this (any case)
+    pub text: String,
+}
+
+impl Filters {
+    /// How many filters are on.
+    pub fn active(&self) -> usize {
+        [self.other_files_only, self.edited_only, self.min_lines > 1, !self.text.trim().is_empty()].into_iter().filter(|&b| b).count()
+    }
+
+    /// Whether the move `c` passes (`edited`: its code changed on the way).
+    pub fn keeps(&self, c: &MapChange, edited: bool) -> bool {
+        let lines = (c.old.end - c.old.start).max(c.new.end - c.new.start);
+        let text = self.text.trim().to_lowercase();
+        let has = |s: &str| s.to_lowercase().contains(&text);
+        !(self.other_files_only && c.old.file == c.new.file)
+            && (!self.edited_only || edited)
+            && lines >= self.min_lines
+            && (text.is_empty() || has(&c.old.file) || has(&c.new.file) || has(&c.old.name) || has(&c.new.name) || c.what.as_deref().is_some_and(has))
+    }
 }
 
 /// The longest name a block gets (characters).
@@ -147,7 +182,19 @@ impl FileMap {
                 MapFile { old_path: f.old_path.clone(), new_path: f.new_path.clone(), status: f.status, old_rows, new_rows }
             })
             .collect();
-        Self { files, changes }
+        Self { files, changes, hidden: Default::default() }
+    }
+
+    /// This map with only the moves `filters` keep: the others lose their
+    /// rows and leave `moves()`, but keep their ids.
+    pub fn filtered(&self, filters: &Filters) -> FileMap {
+        let hidden: std::collections::HashSet<usize> = self.changes.iter().filter(|c| !filters.keeps(c, self.is_edited(c.id))).map(|c| c.id).collect();
+        let mut files = self.files.clone();
+        for f in &mut files {
+            f.old_rows.retain(|r| !hidden.contains(&r.change));
+            f.new_rows.retain(|r| !hidden.contains(&r.change));
+        }
+        FileMap { files, changes: self.changes.clone(), hidden }
     }
 
     /// The move with this id.
@@ -157,7 +204,7 @@ impl FileMap {
 
     /// The moves' ids, in file order (old file, then line).
     pub fn moves(&self) -> Vec<usize> {
-        (0..self.changes.len()).collect()
+        (0..self.changes.len()).filter(|i| !self.hidden.contains(i)).collect()
     }
 
     /// The code changed on the way (not only its place).
@@ -178,6 +225,28 @@ pub(crate) mod tests {
     /// The moves of `old` -> `new` (path, text), from git.
     pub(crate) fn map(old: &[(&str, &str)], new: &[(&str, &str)]) -> FileMap {
         crate::diff::analysis::tests::views_of(old, new).map.clone()
+    }
+
+    #[test]
+    fn filters_leave_moves_out_but_keep_their_ids() {
+        let f = "int f(int a)\n{\n    int f_scaled = a * 3;\n    return f_scaled + checksum(a);\n}\n";
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let edited = B.replace("0x1021", "POLY");
+        // f() goes down a.c; b() leaves a.c for b.c, edited on the way
+        let m = map(&[("a.c", &format!("{f}\n{KEEP}\n{B}")), ("b.c", c)], &[("a.c", &format!("{KEEP}\n{f}")), ("b.c", &format!("{c}\n{edited}"))]);
+        let same = |c: &MapChange| c.old.file == c.new.file;
+        assert!(m.changes.iter().any(same) && m.changes.iter().any(|c| !same(c)), "{:?}", m.changes);
+        let all = m.moves().len();
+        let other = m.filtered(&Filters { other_files_only: true, ..Default::default() });
+        assert!(other.moves().iter().all(|&id| !same(other.change(id).unwrap())));
+        assert_eq!(other.moves().len() + other.hidden.len(), all);
+        assert!(other.files.iter().flat_map(|f| f.old_rows.iter().chain(&f.new_rows)).all(|r| !other.hidden.contains(&r.change)), "no rows for hidden moves");
+        let b_move = m.changes.iter().find(|c| c.new.file == "b.c").unwrap().id;
+        assert_eq!(other.change(b_move).unwrap().new.file, "b.c", "ids still find their move");
+        assert_eq!(m.filtered(&Filters { edited_only: true, ..Default::default() }).moves(), [b_move]);
+        assert_eq!(m.filtered(&Filters { text: "B.C".into(), ..Default::default() }).moves(), [b_move], "any case");
+        assert!(m.filtered(&Filters { min_lines: 50, ..Default::default() }).moves().is_empty());
+        assert_eq!(Filters { other_files_only: true, min_lines: 1, text: " ".into(), ..Default::default() }.active(), 1);
     }
 
     #[test]

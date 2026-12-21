@@ -59,6 +59,8 @@ pub struct Settings {
     pub repos_root: String,
     /// the File map gives every move its own colour
     pub file_map_colours: bool,
+    /// which moves the Code movement tab shows
+    pub file_map_filters: crate::diff::map::Filters,
 }
 
 impl Default for Settings {
@@ -78,6 +80,7 @@ impl Default for Settings {
             assistant: Default::default(),
             repos_root: String::new(),
             file_map_colours: false,
+            file_map_filters: Default::default(),
         }
     }
 }

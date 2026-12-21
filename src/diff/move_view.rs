@@ -140,8 +140,14 @@ fn in_band(t: &[Pos2], b: &[Pos2], p: Pos2) -> bool {
 
 impl MoveView {
     /// The move view of `change` (a move with both ends), or None.
+    #[cfg(test)]
     pub fn new(views: &Views, change: usize) -> Option<Self> {
-        let map = &views.map;
+        Self::in_map(views, &views.map, change)
+    }
+
+    /// The move view of `change` in `map` (the views' map, filtered): the
+    /// moves it leaves out get no frame or ribbon.
+    pub fn in_map(views: &Views, map: &super::map::FileMap, change: usize) -> Option<Self> {
         let c = map.change(change)?;
         let (o, n) = (&c.old, &c.new);
         let old_lines = &views.files.iter().find(|f| f.old_path.as_deref() == Some(o.file.as_str()))?.old_lines;
@@ -156,7 +162,7 @@ impl MoveView {
         let mut kinds: [Vec<Option<RowKind>>; 2] = [vec![None; old_lines.len()], vec![None; new_lines.len()]];
         let mut moves = Vec::new();
         for m in &map.changes {
-            if m.old.file != o.file || m.new.file != n.file {
+            if m.old.file != o.file || m.new.file != n.file || (map.hidden.contains(&m.id) && m.id != change) {
                 continue;
             }
             let mb = [m.old.start.min(old_lines.len()), m.old.end.min(old_lines.len())];

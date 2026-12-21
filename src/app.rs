@@ -266,6 +266,19 @@ impl App {
         let ephemeral = shot.is_some();
         let mut settings = if ephemeral { Settings::default() } else { Settings::load() };
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        // screenshots: Code movement filters, "other,edited,min:3,text:foo"
+        if let Some(list) = env("GRAPHITE_MAP_FILTERS") {
+            let f = &mut settings.file_map_filters;
+            for item in list.split(',') {
+                match item.split_once(':') {
+                    Some(("min", n)) => f.min_lines = n.parse().unwrap_or(0),
+                    Some(("text", t)) => f.text = t.to_string(),
+                    _ if item == "other" => f.other_files_only = true,
+                    _ if item == "edited" => f.edited_only = true,
+                    _ => {}
+                }
+            }
+        }
         if let Some(t) = env("GRAPHITE_THEME") {
             settings.theme = if t == "light" { Theme::Light } else { Theme::Dark };
         }
@@ -1216,12 +1229,14 @@ impl State {
         m.font_size = self.settings.editor_font_size;
         m.vim = self.settings.vim;
         m.trace = self.settings.file_map_colours;
+        m.filters = self.settings.file_map_filters.clone();
         if let Some(k) = self.map_keys.take() {
             m.press(&k);
         }
         m.ui(ui, self.focused_tab == Some(Tab::FileMap));
         // (saved with the other settings when it changes)
         self.settings.file_map_colours = m.trace;
+        self.settings.file_map_filters = m.filters.clone();
         for r in m.take_requests() {
             match r {
                 crate::diff::file_map::MapRequest::Open { path, side, line } => {
