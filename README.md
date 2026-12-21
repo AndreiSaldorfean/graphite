@@ -67,6 +67,9 @@ staging, unstaging, discarding, editing and amending.
   and Diff tabs show what it brings in since the merge base. Leave inline
   **comments** and **tasks** on any line; open tasks hold back Merge until
   they're resolved. Notes stay in `.git/graphite/review/`, never pushed.
+  **Squash view** shows the whole branch as one commit (merge base → head)
+  in the Commit pane and opens it in Code movement, so code cut in one
+  commit and pasted in another shows up as a move.
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
