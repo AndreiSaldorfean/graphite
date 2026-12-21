@@ -61,6 +61,8 @@ pub struct Settings {
     pub file_map_colours: bool,
     /// which moves the Code movement tab shows
     pub file_map_filters: crate::diff::map::Filters,
+    /// how the Branch Review merges (the last one picked)
+    pub review_merge_method: crate::review::MergeMethod,
 }
 
 impl Default for Settings {
@@ -81,6 +83,7 @@ impl Default for Settings {
             repos_root: String::new(),
             file_map_colours: false,
             file_map_filters: Default::default(),
+            review_merge_method: Default::default(),
         }
     }
 }

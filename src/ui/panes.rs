@@ -774,6 +774,73 @@ impl State {
 
     /// "Remove from commit": keep what's taken out as local changes, or
     /// delete it for good.
+    /// "Merge…" in the Branch Review: how to bring the branch into its
+    /// target (merge commit, squash, rebase), then do it.
+    fn merge_review_dialog(&mut self, ctx: &egui::Context, branch: &str, target: &str) {
+        use crate::review::MergeMethod;
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let n = self.review.total_commits;
+        let commits = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+        let behind = self.review.behind;
+        let pushed = self.review.head.is_some_and(|h| self.repo.is_pushed(h));
+        let mut method = self.settings.review_merge_method;
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("confirm-merge-review")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(format!("Merge {branch} into {target}")).size(16.0).strong().color(c.fg));
+            ui.add_space(2.0);
+            let about = |m: MergeMethod| match m {
+                MergeMethod::Merge => format!("The {commits} keep their place, joined to {target} by a merge commit (git merge --no-ff). Conflicts show under MERGE CHANGES to resolve."),
+                MergeMethod::Squash => format!("The {commits} become one new commit on {target}, with the message below. Nothing changes if it would conflict."),
+                MergeMethod::Rebase if behind == 0 => format!("{branch} is already on top of {target}: {target} only fast-forwards to its {commits}."),
+                MergeMethod::Rebase => format!("The {commits} are replayed on top of {target}, then {target} fast-forwards to them. If one conflicts, resolve it and Continue, then Merge… again."),
+            };
+            for m in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
+                ui.radio_value(&mut method, m, RichText::new(m.label()).strong().color(c.fg));
+                ui.indent(m.label(), |ui| {
+                    ui.add(egui::Label::new(RichText::new(about(m)).color(c.fg_dim)).wrap());
+                });
+            }
+            match method {
+                MergeMethod::Squash => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Commit message").color(c.fg));
+                    ui.add(egui::TextEdit::multiline(&mut self.review.merge_message).desired_rows(6).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                }
+                MergeMethod::Rebase if pushed && behind > 0 => {
+                    ui.label(RichText::new(format!("{branch} is already pushed: its commits get new hashes, so it would need a force push.")).color(c.modified));
+                }
+                _ => {}
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new(format!("Checks out {target} and does it locally: nothing is pushed.")).small().color(c.fg_dim));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let ok = method != MergeMethod::Squash || !self.review.merge_message.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(method.verb()).color(Color32::WHITE)).fill(c.focus)).on_disabled_hover_text("Write a commit message").clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Esc").small().color(c.fg_dim));
+            });
+        });
+        self.settings.review_merge_method = method;
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        match decided {
+            Some(true) => {
+                self.confirm = None;
+                self.merge_review(branch, target, method);
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+
     fn remove_dialog(&mut self, ctx: &egui::Context, target: git2::Oid, removals: &[crate::repo::Removal]) {
         use crate::repo::Removal;
         let c = Colors::new(ctx.global_style().visuals.dark_mode);
@@ -849,6 +916,10 @@ impl State {
             self.remove_dialog(ctx, *target, removals);
             return;
         }
+        if let Confirm::MergeReview { branch, target } = &what {
+            self.merge_review_dialog(ctx, branch, target);
+            return;
+        }
         let op = self.operation.as_ref().map(|o| o.title.clone()).unwrap_or_default();
         let (title, body, verb, danger): (String, String, &str, bool) = match &what {
             Confirm::Abort => (format!("Abort? {op}"), "Everything goes back to how it was before it started: resolutions and other changes made during it are lost.".into(), "Abort", true),
@@ -862,12 +933,7 @@ impl State {
                 (format!("Use the {side} version of {}?", file_name(path)), format!("The whole file becomes the {side} side's version (deleted if that side deleted it) and is marked resolved. Any resolution work in it is lost."), "Use It", true)
             }
             Confirm::RemoveFromCommit { .. } => return, // its own dialog
-            Confirm::MergeReview { branch, target } => (
-                format!("Merge {branch} into {target}?"),
-                format!("Checks out {target} and runs git merge {branch} in it, locally (nothing is pushed). If it conflicts, the conflicted files show under MERGE CHANGES to resolve."),
-                "Merge",
-                false,
-            ),
+            Confirm::MergeReview { .. } => return, // its own dialog
             Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files show under MERGE CHANGES to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
         };
         let mut decided = None;
