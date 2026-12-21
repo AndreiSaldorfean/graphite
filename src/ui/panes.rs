@@ -1753,6 +1753,14 @@ impl State {
                 setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
                     ui.checkbox(&mut s.vim, "Enable Vim key bindings");
                 });
+                setting(ui, &c, "Editor", "Whitespace", "Show spaces as faint · and tabs as →, as VS Code's Render Whitespace does. Boundary marks only indentation and trailing whitespace, where re-indented code shows.", |ui| {
+                    use crate::diff::view::Whitespace;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut s.whitespace, Whitespace::Off, "Off");
+                        ui.radio_value(&mut s.whitespace, Whitespace::Boundary, "Boundary");
+                        ui.radio_value(&mut s.whitespace, Whitespace::All, "All");
+                    });
+                });
                 setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
                     ui.checkbox(&mut s.blame, "Show git blame in the diff view");
                 });

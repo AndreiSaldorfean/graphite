@@ -63,6 +63,8 @@ pub struct Settings {
     pub file_map_filters: crate::diff::map::Filters,
     /// how the Branch Review merges (the last one picked)
     pub review_merge_method: crate::review::MergeMethod,
+    /// which whitespace the code marks (· and →)
+    pub whitespace: crate::diff::view::Whitespace,
 }
 
 impl Default for Settings {
@@ -84,6 +86,7 @@ impl Default for Settings {
             file_map_colours: false,
             file_map_filters: Default::default(),
             review_merge_method: Default::default(),
+            whitespace: Default::default(),
         }
     }
 }

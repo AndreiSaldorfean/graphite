@@ -1691,27 +1691,56 @@ pub(crate) enum Words {
     Move,
 }
 
+/// Which whitespace the code shows as faint marks (· a space, → a tab),
+/// as VS Code's "Render Whitespace" does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Whitespace {
+    Off,
+    /// leading and trailing whitespace: indentation shows
+    #[default]
+    Boundary,
+    All,
+}
+
+/// The whitespace setting, for every code line laid out (set with the
+/// settings).
+static WHITESPACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+pub fn set_whitespace(w: Whitespace) {
+    WHITESPACE.store(w as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn whitespace() -> Whitespace {
+    match WHITESPACE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => Whitespace::Off,
+        2 => Whitespace::All,
+        _ => Whitespace::Boundary,
+    }
+}
+
 /// [`seg_job`], painting "del" / "ins" for `words`; "rep" (a word replaced
-/// inside a move) is blue either way.
+/// inside a move) is blue either way. Whitespace shows as the setting says
+/// (marks take the place of the spaces, so columns don't move).
 pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words) -> LayoutJob {
+    seg_job_marked(segs, font, rh, pal, italic, words, whitespace())
+}
+
+/// [`seg_job_with`] with whitespace shown as `mode` says.
+fn seg_job_marked(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words, mode: Whitespace) -> LayoutJob {
     let mut job = LayoutJob::default();
+    // which characters (by index, line breaks left out) get a mark
+    let chars: Vec<char> = segs.iter().flat_map(|s| s.0.chars()).filter(|c| *c != '\n' && *c != '\r').collect();
+    let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+    let trail = chars.iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
+    let marked = |i: usize| match mode {
+        Whitespace::Off => false,
+        Whitespace::All => true,
+        Whitespace::Boundary => i < lead || i >= trail,
+    };
+    let mark_color = pal.line_no.gamma_multiply(0.55);
     let mut col = 0;
+    let mut i = 0;
     for (text, diff, syn) in segs {
-        let mut s = String::with_capacity(text.len());
-        for ch in text.chars() {
-            match ch {
-                '\t' => {
-                    let n = TAB - col % TAB;
-                    s.extend(std::iter::repeat_n(' ', n));
-                    col += n;
-                }
-                '\n' | '\r' => {}
-                _ => {
-                    s.push(ch);
-                    col += 1;
-                }
-            }
-        }
         let background = match (*diff, words) {
             ("del", Words::Move) => pal.del_word,
             ("ins", Words::Move) => pal.ins_word,
@@ -1722,7 +1751,43 @@ pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, 
             _ => Color32::TRANSPARENT,
         };
         let format = TextFormat { font_id: font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(rh), ..Default::default() };
-        job.append(&s, 0.0, format);
+        let marks = TextFormat { color: mark_color, ..format.clone() };
+        // runs of plain text and of marks, each with its colour
+        let (mut s, mut in_marks) = (String::with_capacity(text.len()), false);
+        let flush = |s: &mut String, marks_run: bool, job: &mut LayoutJob| {
+            if !s.is_empty() {
+                job.append(s, 0.0, if marks_run { marks.clone() } else { format.clone() });
+                s.clear();
+            }
+        };
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' {
+                continue;
+            }
+            let mark = (ch == ' ' || ch == '\t') && marked(i);
+            if mark != in_marks {
+                flush(&mut s, in_marks, &mut job);
+                in_marks = mark;
+            }
+            match ch {
+                '\t' => {
+                    let n = TAB - col % TAB;
+                    s.push(if mark { '→' } else { ' ' });
+                    s.extend(std::iter::repeat_n(' ', n - 1));
+                    col += n;
+                }
+                ' ' if mark => {
+                    s.push('·');
+                    col += 1;
+                }
+                _ => {
+                    s.push(ch);
+                    col += 1;
+                }
+            }
+            i += 1;
+        }
+        flush(&mut s, in_marks, &mut job);
     }
     job
 }
@@ -2027,6 +2092,19 @@ mod tests {
         assert!(d.view().annotations.is_empty() && d.annos.iter().all(|m| m.is_empty()));
         assert_eq!(d.rows.iter().filter_map(|r| r.o).count(), d.view().old_lines.len());
         assert_eq!(d.rows.iter().filter_map(|r| r.n).count(), d.view().new_lines.len());
+    }
+
+    #[test]
+    fn whitespace_shows_as_marks_without_moving_columns() {
+        let pal = Palette::new(true);
+        let font = FontId::monospace(13.0);
+        let text = |mode| seg_job_marked(&[("\tif (a  b) { \n".to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, mode).text;
+        assert_eq!(text(Whitespace::Off), "    if (a  b) { ");
+        assert_eq!(text(Whitespace::Boundary), "→   if (a  b) {·", "indentation and the trailing space");
+        assert_eq!(text(Whitespace::All), "→   if·(a··b)·{·");
+        for mode in [Whitespace::Off, Whitespace::Boundary, Whitespace::All] {
+            assert_eq!(text(mode).chars().count(), 16, "one column per column");
+        }
     }
 
     #[test]

@@ -468,6 +468,7 @@ impl App {
             Theme::Light => egui::ThemePreference::Light,
             Theme::System => egui::ThemePreference::System,
         });
+        crate::diff::view::set_whitespace(s.whitespace);
         if self.applied.is_some() && !self.ephemeral {
             s.save();
         }
