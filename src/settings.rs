@@ -65,6 +65,8 @@ pub struct Settings {
     pub review_merge_method: crate::review::MergeMethod,
     /// which whitespace the code marks (· and →)
     pub whitespace: crate::diff::view::Whitespace,
+    /// show every space and tab, line endings and invisible characters
+    pub special_chars: bool,
 }
 
 impl Default for Settings {
@@ -87,6 +89,7 @@ impl Default for Settings {
             file_map_filters: Default::default(),
             review_merge_method: Default::default(),
             whitespace: Default::default(),
+            special_chars: false,
         }
     }
 }

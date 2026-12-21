@@ -84,6 +84,8 @@ pub struct MoveView {
     cols: [Vec<Option<usize>>; 2],
     /// each side's line -> its row (one past the end too)
     row_of: [Vec<usize>; 2],
+    /// each side's lines that end in CRLF
+    cr: [Vec<bool>; 2],
     /// not drawn yet: the picked block still to put near the top
     fresh: bool,
     /// the picked move in focus (its block or ribbon clicked): its two
@@ -168,8 +170,10 @@ impl MoveView {
     pub fn in_map(views: &Views, map: &super::map::FileMap, change: usize) -> Option<Self> {
         let c = map.change(change)?;
         let (o, n) = (&c.old, &c.new);
-        let old_lines = &views.files.iter().find(|f| f.old_path.as_deref() == Some(o.file.as_str()))?.old_lines;
-        let new_lines = &views.files.iter().find(|f| f.new_path.as_deref() == Some(n.file.as_str()))?.new_lines;
+        let old_view = views.files.iter().find(|f| f.old_path.as_deref() == Some(o.file.as_str()))?;
+        let new_view = views.files.iter().find(|f| f.new_path.as_deref() == Some(n.file.as_str()))?;
+        let (old_lines, new_lines) = (&old_view.old_lines, &new_view.new_lines);
+        let cr = [old_view.cr[0].clone(), new_view.cr[1].clone()];
         let ob = [o.start.min(old_lines.len()), o.end.min(old_lines.len())];
         let nb = [n.start.min(new_lines.len()), n.end.min(new_lines.len())];
 
@@ -236,6 +240,7 @@ impl MoveView {
             aligned,
             cols,
             row_of,
+            cr,
             fresh: true,
             focused: false,
             focus_next: false,
@@ -559,6 +564,10 @@ impl MoveView {
             p.text(Pos2::new(right, rr.center().y), Align2::RIGHT_CENTER, (l + 1).to_string(), font.clone(), pal.line_no);
             p.text(Pos2::new(right + 11.0, rr.center().y), Align2::CENTER_CENTER, sign, font.clone(), sign_color);
             let galley = p.layout_job(seg_job_with(segs, font, rh, pal, false, Words::Move));
+            if super::view::special() && self.cr[side].get(l) == Some(&true) {
+                let x = code.left() + gutter + 4.0 - self.hscroll + galley.size().x;
+                text_clip.text(Pos2::new(x, y + rh / 2.0), Align2::LEFT_CENTER, super::view::CR_MARK, font.clone(), pal.line_no.gamma_multiply(0.55));
+            }
             text_clip.galley(Pos2::new(code.left() + gutter + 4.0 - self.hscroll, y + (rh - galley.size().y) / 2.0), galley, pal.fg);
         }
         if let Some(from) = gap_from {

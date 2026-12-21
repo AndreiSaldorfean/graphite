@@ -289,6 +289,7 @@ pub fn plain_diff(f: &FileView) -> FileView {
         new_lines,
         blocks,
         annotations: Vec::new(),
+        cr: f.cr.clone(),
     }
 }
 
@@ -440,6 +441,14 @@ pub(crate) mod tests {
         assert_eq!(moves(Source::Commit(oid(&head))), 0, "the paste alone moves nothing");
         assert_eq!(moves(Source::Compare(oid(&base), oid(&head))), 1, "squashed, it's a move");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crlf_line_endings_are_kept_per_line() {
+        let v = views_of(&[("a.txt", "one\r\ntwo\r\nthree\r\n")], &[("a.txt", "one\ntwo\r\nthree\nfour\n")]);
+        let f = &v.files[0];
+        assert_eq!(f.cr[0], [true, true, true]);
+        assert_eq!(f.cr[1], [false, true, false, false]);
     }
 
     #[test]

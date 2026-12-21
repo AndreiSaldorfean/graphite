@@ -143,7 +143,7 @@ pub fn changeset(git: &Git, args: &[&str], index: Option<&Path>, new_side: &NewS
         if f.lines.is_empty() && !f.binary && f.new_path.is_some() {
             let path = f.new_path.as_deref().unwrap();
             let text = read_new(git, new_side, path, index).unwrap_or_default();
-            f.lines = lines_of(&text).into_iter().enumerate().map(|(i, t)| Line { tag: b' ', moved: None, old: Some(i), new: Some(i), text: t }).collect();
+            f.lines = lines_of(&text).into_iter().enumerate().map(|(i, (t, cr))| Line { tag: b' ', moved: None, old: Some(i), new: Some(i), text: t, cr }).collect();
         }
     }
     let moves = grow(&files, pair(&files))
@@ -207,6 +207,7 @@ fn plain_view(f: &Patch) -> FileView {
         new_lines: side(false),
         blocks,
         annotations: Vec::new(),
+        cr: [true, false].map(|old| f.lines.iter().filter(|l| if old { l.old.is_some() } else { l.new.is_some() }).map(|l| l.cr).collect()),
     }
 }
 
@@ -235,9 +236,15 @@ fn read_new(git: &Git, side: &NewSide, path: &str, index: Option<&Path>) -> Opti
     git.run(&["cat-file", "blob", &spec], index, None).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// The lines of a file's text, without their line breaks.
-fn lines_of(text: &str) -> Vec<String> {
-    text.split_inclusive('\n').map(|l| l.trim_end_matches(['\n', '\r']).to_string()).collect()
+/// The lines of a file's text, without their line breaks, and whether
+/// each ended in a carriage return.
+fn lines_of(text: &str) -> Vec<(String, bool)> {
+    text.split_inclusive('\n')
+        .map(|l| {
+            let l = l.strip_suffix('\n').unwrap_or(l);
+            (l.strip_suffix('\r').unwrap_or(l).to_string(), l.ends_with('\r'))
+        })
+        .collect()
 }
 
 /// One line of a patch.
@@ -249,6 +256,8 @@ struct Line {
     old: Option<usize>,
     new: Option<usize>,
     text: String,
+    /// it ended in a carriage return (CRLF)
+    cr: bool,
 }
 
 #[derive(Default)]
@@ -324,26 +333,30 @@ fn parse(out: &str) -> Vec<Patch> {
             At::Hunk => {
                 let tag = line.as_bytes()[0];
                 // a CRLF line: git puts the \r after its colour reset
-                let body = line[1..].strip_suffix('\r').unwrap_or(&line[1..]);
+                let (raw_cr, body) = match line[1..].strip_suffix('\r') {
+                    Some(b) => (true, b),
+                    None => (false, &line[1..]),
+                };
                 let text = uncolor(body).1;
                 let moved = match (tag, color) {
                     (b'-', Some(35)) | (b'+', Some(33)) => Some(false),
                     (b'-', Some(34)) | (b'+', Some(36)) => Some(true),
                     _ => None,
                 };
+                let cr = raw_cr || text.ends_with('\r');
                 let text = text.strip_suffix('\r').unwrap_or(text).to_string();
                 match tag {
                     b' ' => {
-                        f.lines.push(Line { tag, moved, old: Some(o), new: Some(n), text });
+                        f.lines.push(Line { tag, moved, old: Some(o), new: Some(n), text, cr });
                         o += 1;
                         n += 1;
                     }
                     b'-' => {
-                        f.lines.push(Line { tag, moved, old: Some(o), new: None, text });
+                        f.lines.push(Line { tag, moved, old: Some(o), new: None, text, cr });
                         o += 1;
                     }
                     b'+' => {
-                        f.lines.push(Line { tag, moved, old: None, new: Some(n), text });
+                        f.lines.push(Line { tag, moved, old: None, new: Some(n), text, cr });
                         n += 1;
                     }
                     // "\ No newline at end of file"

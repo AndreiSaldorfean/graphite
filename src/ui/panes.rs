@@ -1761,6 +1761,9 @@ impl State {
                         ui.radio_value(&mut s.whitespace, Whitespace::All, "All");
                     });
                 });
+                setting(ui, &c, "Editor", "Special Characters", "Show every space (·) and tab (→), CRLF line endings (↵), and characters you can't otherwise see: no-break spaces (°), zero-width and direction marks and control characters (▯ on amber), as Bitbucket does. The ¶ button over a diff turns it on and off.", |ui| {
+                    ui.checkbox(&mut s.special_chars, "Show whitespace and special characters");
+                });
                 setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
                     ui.checkbox(&mut s.blame, "Show git blame in the diff view");
                 });
