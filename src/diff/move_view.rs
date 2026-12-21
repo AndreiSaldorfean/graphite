@@ -297,9 +297,11 @@ impl MoveView {
         let code_h = (body.height() - pane_head).max(rh);
         self.page = code_h / 2.0;
 
-        // one scroll: the rows are already side by side
+        // one scroll: the rows are already side by side. (The click layer
+        // over the code is on top, so this one is never "hovered": ask
+        // whether the pointer is inside instead.)
         let resp = ui.interact(body, ui.scope_id().with("move-view"), egui::Sense::hover());
-        if resp.hovered() {
+        if resp.contains_pointer() {
             let d = ui.input(|i| i.smooth_scroll_delta);
             self.scroll -= d.y;
             self.hscroll = (self.hscroll - d.x).max(0.0);
