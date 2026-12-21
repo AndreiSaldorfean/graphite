@@ -47,10 +47,12 @@ pub struct Counts {
 
 pub struct MoveView {
     pub change: usize,
-    /// the block's first telling line ("int crc16_update(…)")
-    pub name: String,
+    /// the block's first telling line ("int crc16_update(…)") as the code
+    /// has it, highlighted (the header shows it)
+    name_segs: Vec<Seg>,
     pub edited: bool,
-    /// "link.c:14–25 → util.c:12–23"
+    /// "link.c:14–25 → util.c:12–23" (the header draws it with icons)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub route: String,
     /// "link.c:14–25 · 478248b^" / "util.c:12–23 · 478248b"
     pub old_label: String,
@@ -138,8 +140,14 @@ fn in_band(t: &[Pos2], b: &[Pos2], p: Pos2) -> bool {
 
 impl MoveView {
     /// The move view of `change` (a move with both ends), or None.
+    #[cfg(test)]
     pub fn new(views: &Views, change: usize) -> Option<Self> {
-        let map = &views.map;
+        Self::in_map(views, &views.map, change)
+    }
+
+    /// The move view of `change` in `map` (the views' map, filtered): the
+    /// moves it leaves out get no frame or ribbon.
+    pub fn in_map(views: &Views, map: &super::map::FileMap, change: usize) -> Option<Self> {
         let c = map.change(change)?;
         let (o, n) = (&c.old, &c.new);
         let old_lines = &views.files.iter().find(|f| f.old_path.as_deref() == Some(o.file.as_str()))?.old_lines;
@@ -154,7 +162,7 @@ impl MoveView {
         let mut kinds: [Vec<Option<RowKind>>; 2] = [vec![None; old_lines.len()], vec![None; new_lines.len()]];
         let mut moves = Vec::new();
         for m in &map.changes {
-            if m.old.file != o.file || m.new.file != n.file {
+            if m.old.file != o.file || m.new.file != n.file || (map.hidden.contains(&m.id) && m.id != change) {
                 continue;
             }
             let mb = [m.old.start.min(old_lines.len()), m.old.end.min(old_lines.len())];
@@ -175,9 +183,10 @@ impl MoveView {
         }
 
         let short = super::file_map::short_label;
+        let name_segs = Self::name_line(new_lines, nb, &n.name).or_else(|| Self::name_line(old_lines, ob, &o.name)).unwrap_or_else(|| vec![(n.name.clone(), "eq", "")]);
         Some(Self {
             change,
-            name: n.name.clone(),
+            name_segs,
             edited: map.is_edited(change),
             route: format!("{}:{} → {}:{}", o.file, lines_label(ob), n.file, lines_label(nb)),
             old_label: format!("{}:{} · {}", o.file, lines_label(ob), short(&views.old_label)),
@@ -197,6 +206,28 @@ impl MoveView {
             page: 0.0,
             rh: 18.0,
         })
+    }
+
+    /// The line of block `b` that `name` was made from, highlighted, its
+    /// indentation cut.
+    fn name_line(lines: &[Vec<Seg>], b: [usize; 2], name: &str) -> Option<Vec<Seg>> {
+        let want = name.trim_end_matches('…');
+        let line = lines[b[0]..b[1]].iter().find(|l| {
+            let t = text(l);
+            let t = t.trim();
+            !want.is_empty() && if want.len() < name.len() { t.starts_with(want) } else { t == want }
+        })?;
+        let mut segs = plain(line);
+        while let Some(first) = segs.first_mut() {
+            let trimmed = first.0.trim_start();
+            if trimmed.is_empty() {
+                segs.remove(0);
+            } else {
+                first.0 = trimmed.to_string();
+                break;
+            }
+        }
+        Some(segs)
     }
 
     /// The lines of a move's two blocks paired like a diff would pair them,
@@ -287,8 +318,8 @@ impl MoveView {
         let rh = (font_size * 1.45).round();
         let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
         self.rh = rh;
-        let (head_h, legend_h, pane_head, gap) = (42.0, 30.0, 26.0, 72.0);
-        self.draw_header(&p, Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h)), &pal, nav, frame);
+        let (head_h, legend_h, pane_head, gap) = (48.0, 30.0, 40.0, 72.0);
+        self.draw_header(&p, Rect::from_min_size(rect.min, Vec2::new(rect.width(), head_h)), &pal, nav, frame, font_size);
 
         let body = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + head_h), Pos2::new(rect.right(), rect.bottom() - legend_h));
         p.rect_filled(body, 0.0, pal.bg);
@@ -297,9 +328,11 @@ impl MoveView {
         let code_h = (body.height() - pane_head).max(rh);
         self.page = code_h / 2.0;
 
-        // one scroll: the rows are already side by side
+        // one scroll: the rows are already side by side. (The click layer
+        // over the code is on top, so this one is never "hovered": ask
+        // whether the pointer is inside instead.)
         let resp = ui.interact(body, ui.scope_id().with("move-view"), egui::Sense::hover());
-        if resp.hovered() {
+        if resp.contains_pointer() {
             let d = ui.input(|i| i.smooth_scroll_delta);
             self.scroll -= d.y;
             self.hscroll = (self.hscroll - d.x).max(0.0);
@@ -324,7 +357,19 @@ impl MoveView {
             let hr = Rect::from_min_size(r.min, Vec2::new(r.width(), pane_head));
             p.rect_filled(hr, 0.0, pal.header);
             let label = if side == 0 { &self.old_label } else { &self.new_label };
-            p.with_clip_rect(hr).text(Pos2::new(hr.left() + 10.0, hr.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.0), pal.header_fg);
+            // the file, large and bold, to tell the two apart at a glance;
+            // then its lines and revision, quieter
+            let hp = p.with_clip_rect(hr.intersect(p.clip_rect()));
+            let cy = hr.center().y;
+            let path = &self.paths[side];
+            let icon = crate::ui::file_icons::for_path(path, pal.dark);
+            hp.text(Pos2::new(hr.left() + 21.0, cy), Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(21.0), icon.color.unwrap_or(pal.fg));
+            let big = FontId::proportional(18.0);
+            let name = hp.text(Pos2::new(hr.left() + 38.0, cy), Align2::LEFT_CENTER, path, big.clone(), pal.fg);
+            // no bold face: draw it twice, a little apart
+            hp.text(Pos2::new(hr.left() + 38.7, cy), Align2::LEFT_CENTER, path, big, pal.fg);
+            let rest = label.strip_prefix(path.as_str()).unwrap_or(label);
+            hp.text(Pos2::new(name.right() + 1.0, cy), Align2::LEFT_CENTER, rest, FontId::proportional(14.0), pal.header_fg);
             let code = Rect::from_min_max(Pos2::new(r.left(), hr.bottom()), r.max);
             codes[side] = code;
             let cp = p.with_clip_rect(code.intersect(p.clip_rect()));
@@ -408,7 +453,8 @@ impl MoveView {
         }
     }
 
-    fn draw_header(&self, p: &egui::Painter, r: Rect, pal: &Palette, nav: (usize, usize), frame: Color32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_header(&self, p: &egui::Painter, r: Rect, pal: &Palette, nav: (usize, usize), frame: Color32, font_size: f32) {
         p.rect_filled(r, 0.0, pal.header);
         p.line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal.border));
         let cy = r.center().y;
@@ -419,22 +465,36 @@ impl MoveView {
             chips.push("+ edited");
         }
         for chip in chips {
-            let g = p.layout_no_wrap(chip.to_string(), FontId::proportional(12.0), chip_fg);
-            let cr = Rect::from_min_size(Pos2::new(x, cy - 11.0), Vec2::new(g.size().x + 14.0, 22.0));
+            let g = p.layout_no_wrap(chip.to_string(), FontId::proportional(13.5), chip_fg);
+            let cr = Rect::from_min_size(Pos2::new(x, cy - 13.0), Vec2::new(g.size().x + 16.0, 26.0));
             p.rect_filled(cr, 4.0, frame.gamma_multiply(0.2));
             p.rect_stroke(cr, 4.0, Stroke::new(1.0, frame.gamma_multiply(0.5)), StrokeKind::Inside);
-            p.galley(Pos2::new(cr.left() + 7.0, cy - g.size().y / 2.0), g, chip_fg);
+            p.galley(Pos2::new(cr.left() + 8.0, cy - g.size().y / 2.0), g, chip_fg);
             x = cr.right() + 6.0;
         }
         // right: "Move 1 of 3 · ]m next", then what changed on the way
         let mut rx = r.right() - 16.0;
         let navt = if nav.1 > 1 { format!("Move {} of {} · ]m next", nav.0, nav.1) } else { format!("Move {} of {}", nav.0, nav.1) };
-        let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, navt, FontId::proportional(12.0), pal.line_no);
+        let small = FontId::proportional(13.0);
+        let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, navt, small.clone(), pal.line_no);
         rx = t.left() - 20.0;
-        // left: the block's name and route, cut short of the navigation
+        // left: the block's line, highlighted like the code, then its route
+        // with each file's icon; cut short of the navigation
         let left = p.with_clip_rect(Rect::from_min_max(r.min, Pos2::new(rx, r.bottom())).intersect(p.clip_rect()));
-        let name = left.text(Pos2::new(x + 6.0, cy), Align2::LEFT_CENTER, &self.name, FontId::monospace(13.0), pal.fg);
-        let route = left.text(Pos2::new(name.right() + 12.0, cy), Align2::LEFT_CENTER, &self.route, FontId::proportional(12.0), pal.line_no);
+        let code = FontId::monospace(font_size.max(13.0) + 2.0);
+        let g = p.layout_job(seg_job_with(&self.name_segs, &code, code.size * 1.3, pal, false, Words::Move));
+        let name = Rect::from_min_size(Pos2::new(x + 6.0, cy - g.size().y / 2.0), g.size());
+        left.galley(name.min, g, pal.fg);
+        let mut route_x = name.right() + 16.0;
+        for (i, (path, lines)) in [(&self.paths[0], self.blocks[0]), (&self.paths[1], self.blocks[1])].into_iter().enumerate() {
+            if i == 1 {
+                route_x = left.text(Pos2::new(route_x + 6.0, cy), Align2::LEFT_CENTER, "→", small.clone(), pal.line_no).right() + 6.0;
+            }
+            let icon = crate::ui::file_icons::for_path(path, pal.dark);
+            let ir = left.text(Pos2::new(route_x + 8.0, cy), Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(16.0), icon.color.unwrap_or(pal.fg));
+            route_x = left.text(Pos2::new(ir.right() + 5.0, cy), Align2::LEFT_CENTER, format!("{path}:{}", lines_label(lines)), small.clone(), pal.line_no).right();
+        }
+        let route = Rect::from_min_max(Pos2::new(name.right(), cy), Pos2::new(route_x, cy));
         let c = self.counts;
         let parts = [(c.added, "added", pal.sign_ins), (c.removed, "removed", pal.sign_del), (c.replaced, "replaced", pal.rep_strand)];
         let parts: Vec<_> = parts.into_iter().filter(|(n, _, _)| *n > 0).collect();
@@ -444,10 +504,10 @@ impl MoveView {
             if rx - route.right() < 90.0 {
                 break;
             }
-            let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, format!("{n} {word}"), FontId::proportional(12.0), color);
+            let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, format!("{n} {word}"), small.clone(), color);
             rx = t.left();
             if i < last {
-                let d = p.text(Pos2::new(rx - 4.0, cy), Align2::RIGHT_CENTER, "·", FontId::proportional(12.0), pal.line_no);
+                let d = p.text(Pos2::new(rx - 4.0, cy), Align2::RIGHT_CENTER, "·", small.clone(), pal.line_no);
                 rx = d.left() - 4.0;
             }
         }
@@ -497,6 +557,9 @@ mod tests {
         let line = &m.rows[3].new.as_ref().unwrap().1;
         assert!(line.iter().any(|s| s.1 == "rep" && s.0 == "POLY"), "{line:?}");
         assert_eq!(m.rows[0].old.as_ref().unwrap().0, 5, "old file's line numbers");
+        // the header's line: the block's first one, highlighted like the code
+        assert_eq!(text(&m.name_segs), "int b(int value)");
+        assert!(m.name_segs.iter().any(|s| !s.2.is_empty()), "{:?}", m.name_segs);
     }
 
     #[test]
