@@ -144,7 +144,7 @@ Planned: more lazygit favourites. See the
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
 | Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a row: its move, its two rows level, the rest faded; click a card's file name: compare it; right-click a card: Open Diff, Compare with |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
-| Anywhere | `F5` reload |
+| Anywhere | `F5` reload, `F11` fullscreen |
 
 ---
 

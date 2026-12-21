@@ -1491,6 +1491,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             s.reload_all();
         }
+        // F11: fullscreen (no title bar), and back
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
 
         self.state.focused_tab = self.dock.find_active_focused().map(|(_, t)| *t);
         let visible = self.visible_tabs();
