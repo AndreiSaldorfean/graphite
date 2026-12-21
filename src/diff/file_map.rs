@@ -922,14 +922,19 @@ impl FileMapView {
             let icon = crate::ui::file_icons::for_path(&card.path, pal.dark);
             let hy = r.top() + HEAD_H / 2.0;
             p.text(Pos2::new(r.left() + 16.0, hy), Align2::CENTER_CENTER, icon.glyph.to_string(), crate::ui::file_icons::font(16.0), icon.color.unwrap_or(pal.fg));
-            let name = p.text(Pos2::new(r.left() + 28.0, hy), Align2::LEFT_CENTER, &card.path, FontId::proportional(12.5), pal.fg);
+            // the badge at the right, so a long folder can't push it out
+            let mut title_right = head.right() - 8.0;
             if let Some(b) = card.badge {
                 let color = if b == "new" { pal.sign_ins } else { pal.sign_del };
                 let g = p.layout_no_wrap(b.to_string(), FontId::proportional(10.5), color);
-                let br = Rect::from_min_size(Pos2::new(name.right() + 8.0, hy - 8.0), Vec2::new(g.size().x + 10.0, 16.0));
+                let br = Rect::from_min_size(Pos2::new(head.right() - g.size().x - 18.0, hy - 8.0), Vec2::new(g.size().x + 10.0, 16.0));
                 p.rect_filled(br, 8.0, color.gamma_multiply(0.18));
                 p.galley(Pos2::new(br.left() + 5.0, br.center().y - g.size().y / 2.0), g, color);
+                title_right = br.left() - 6.0;
             }
+            // the file name bold, then its folder smaller and dimmer
+            let tp = p.with_clip_rect(Rect::from_min_max(head.min, Pos2::new(title_right, head.bottom())).intersect(p.clip_rect()));
+            crate::diff::view::file_title(&tp, Pos2::new(r.left() + 28.0, hy), &card.path, 13.0, pal.fg, pal.header_fg);
             p.line_segment([Pos2::new(r.left(), r.top() + HEAD_H), Pos2::new(r.right(), r.top() + HEAD_H)], Stroke::new(1.0, card_border));
             let file = &map.files[card.file];
             let rows = if card.side == Side::Old { &file.old_rows } else { &file.new_rows };
