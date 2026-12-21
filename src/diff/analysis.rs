@@ -443,6 +443,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn crlf_lines_come_without_their_line_ending() {
+        let v = views_of(&[("a.txt", "one\r\ntwo\r\n")], &[("a.txt", "one\ntwo\r\nthree\r\n")]);
+        let f = &v.files[0];
+        assert_eq!(lines(&f.old_lines), ["one", "two"], "no \\r, no colour code");
+        assert_eq!(lines(&f.new_lines), ["one", "two", "three"]);
+    }
+
+    #[test]
     fn an_edited_line_marks_only_its_changed_word() {
         let p = plain_diff(&view(&["a", "    return -ENOSPC;", "b"], &["a", "    return -EOVERFLOW;", "b"]));
         check(&p);

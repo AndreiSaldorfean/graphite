@@ -323,7 +323,9 @@ fn parse(out: &str) -> Vec<Patch> {
             At::Hunk if line.is_empty() => {}
             At::Hunk => {
                 let tag = line.as_bytes()[0];
-                let text = uncolor(&line[1..]).1;
+                // a CRLF line: git puts the \r after its colour reset
+                let body = line[1..].strip_suffix('\r').unwrap_or(&line[1..]);
+                let text = uncolor(body).1;
                 let moved = match (tag, color) {
                     (b'-', Some(35)) | (b'+', Some(33)) => Some(false),
                     (b'-', Some(34)) | (b'+', Some(36)) => Some(true),
