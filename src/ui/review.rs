@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
-use crate::app::{Confirm, Selection, State, Tab};
+use crate::app::{Comparison, Confirm, Selection, State, Tab};
 use crate::diff::analysis::State as Analysis;
 use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
 use crate::review::assistant::{self, Role};
@@ -31,6 +31,8 @@ enum Op {
     Jump(u64),
     /// mark a file reviewed or not
     Viewed(String, bool),
+    /// the whole branch as one squashed commit, in the Code movement tab
+    Squash,
 }
 
 fn file_name(path: &str) -> &str {
@@ -112,7 +114,20 @@ impl State {
                 Op::Jump(id) => self.review.jump_to(id),
                 Op::Viewed(path, on) => self.review.set_viewed(&path, on),
                 Op::Merge => self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() }),
+                Op::Squash => self.squash_view(),
             }
+        }
+    }
+
+    /// Shows the branch as if its commits were squashed into one: the
+    /// merge base against the head, in the Commit pane and in Code
+    /// movement, where moves between commits show up as moves.
+    fn squash_view(&mut self) {
+        let r = &self.review;
+        let (Some(base), Some(head)) = (r.base, r.head) else { return };
+        self.start_compare(Comparison { old: base, new: head, old_name: r.target.clone(), new_name: r.branch.clone(), since_base: true });
+        if self.compare.as_ref().is_some_and(|c| c.old == base && c.new == head) {
+            self.open_file_map();
         }
     }
 
@@ -210,6 +225,15 @@ impl State {
                     };
                     if ui.add_enabled(can_merge, egui::Button::new("Merge…")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
                         ops.push(Op::Merge);
+                    }
+                    let can_squash = self.review.total_commits > 0 && self.review.base.is_some();
+                    let tip = if can_squash {
+                        "Show the whole branch as one squashed commit in Code movement, to catch code moved from one commit to another"
+                    } else {
+                        "Nothing to squash"
+                    };
+                    if ui.add_enabled(can_squash, egui::Button::new("Squash view")).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                        ops.push(Op::Squash);
                     }
                     if open_tasks > 0 {
                         let text = format!("{open_tasks} open task{}", if open_tasks == 1 { "" } else { "s" });
