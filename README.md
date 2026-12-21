@@ -89,7 +89,11 @@ staging, unstaging, discarding, editing and amending.
   listing the moved blocks by function name, a curve from each block's old
   place to its new one. Under the map, the whole old file (left) and new
   file (right): every block that moved between them framed on both sides
-  and joined by its own ribbon, the picked one level; click a block or a
+  and joined by its own ribbon. Code moved inside one file keeps the two
+  sides aligned as the diff pairs them, a hatched gap opposite what only
+  one side has; across files, the picked move sits level. Clicking a block
+  or a ribbon focuses its move: its two ends glide level and the rest fades,
+  until you click elsewhere in the code or press `Esc`. Click a block or a
   ribbon to pick it. Lines that changed on the way are red and green with
   their words marked. **Colour each move** (or `t`) gives every move its
   own colour, to follow reordered code. Above the files, the picked block's

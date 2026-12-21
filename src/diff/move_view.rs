@@ -1,8 +1,13 @@
 //! The move view under the Code movement map: the file the code left
 //! (left) and the file it went to (right), whole. Every block that moved
 //! between the two is framed in its move's colour on both sides and joined
-//! by its own ribbon across the gap; the picked move's two ends sit level
-//! (the left file slides to it). Inside a block, lines that are the same at
+//! by its own ribbon across the gap. Code moved inside one file: the two
+//! sides stay aligned as its diff pairs them, with a hatched gap opposite
+//! what only one side has, and the ribbon shows where each block went;
+//! clicking a block or ribbon focuses that move (its ends glide level, the
+//! rest fades) until a click elsewhere or Esc.
+//! Across files: the picked move's two ends sit level (the left file
+//! slides to it). Inside a block, lines that are the same at
 //! both ends are plain; lines that changed on the way are red and green
 //! with the words that differ marked. Click a block or a ribbon to pick it.
 
@@ -11,7 +16,7 @@ use super::model::Seg;
 
 use super::analysis::Views;
 use super::moved::{ALIKE, Word, WordRange, likeness, pair_lines, plain, refine, squash, tag_words, word_ops};
-use super::view::{Palette, Words, seg_job_with};
+use super::view::{Palette, Words, hatch, seg_job_with};
 
 /// How a row of the move view relates its two lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,8 +76,21 @@ pub struct MoveView {
     pub moves: Vec<(usize, [usize; 2], [usize; 2])>,
     /// the picked move's lines (old, new)
     blocks: [[usize; 2]; 2],
+    /// a move inside one file: both sides laid out as the diff aligns
+    /// them (gaps opposite what only one side has), and kept so; else each
+    /// file on its own, the old one slid so the picked move is level
+    aligned: bool,
+    /// each side's rows: the line on it, None for a gap
+    cols: [Vec<Option<usize>>; 2],
+    /// each side's line -> its row (one past the end too)
+    row_of: [Vec<usize>; 2],
     /// not drawn yet: the picked block still to put near the top
     fresh: bool,
+    /// the picked move in focus (its block or ribbon clicked): its two
+    /// ends slid level, everything else faded; a click elsewhere ends it
+    pub focused: bool,
+    /// a move was clicked: the view that shows it starts in focus
+    focus_next: bool,
     /// how far the new file is scrolled (px); the old one is shifted so the
     /// picked move is level
     scroll: f32,
@@ -182,6 +200,23 @@ impl MoveView {
             moves.push((m.id, mb, nb2));
         }
 
+        // a move inside one file: the two sides side by side as its diff
+        // pairs them
+        let diff = (o.file == n.file).then(|| views.files.iter().find(|f| f.old_path.as_deref() == Some(o.file.as_str()) && f.new_path.as_deref() == Some(n.file.as_str()))).flatten();
+        let (aligned, cols) = match diff {
+            Some(f) => (true, Self::align(&f.blocks, old_lines.len(), new_lines.len())),
+            None => (false, [(0..old_lines.len()).map(Some).collect(), (0..new_lines.len()).map(Some).collect()]),
+        };
+        let row_of = [0, 1].map(|side| {
+            let len = if side == 0 { old_lines.len() } else { new_lines.len() };
+            let mut r = vec![cols[side].len(); len + 1];
+            for (row, l) in cols[side].iter().enumerate() {
+                if let Some(l) = *l {
+                    r[l] = row;
+                }
+            }
+            r
+        });
         let short = super::file_map::short_label;
         let name_segs = Self::name_line(new_lines, nb, &n.name).or_else(|| Self::name_line(old_lines, ob, &o.name)).unwrap_or_else(|| vec![(n.name.clone(), "eq", "")]);
         Some(Self {
@@ -198,7 +233,12 @@ impl MoveView {
             kinds,
             moves,
             blocks: [ob, nb],
+            aligned,
+            cols,
+            row_of,
             fresh: true,
+            focused: false,
+            focus_next: false,
             scroll: 0.0,
             code_h: 0.0,
             hits: Vec::new(),
@@ -206,6 +246,46 @@ impl MoveView {
             page: 0.0,
             rh: 18.0,
         })
+    }
+
+    /// The rows of a file's two sides as its diff aligns them: equal lines
+    /// side by side, a changed run line by line, what only one side has
+    /// opposite a gap. Lines the blocks miss come after, alone.
+    fn align(blocks: &[super::model::Block], old_len: usize, new_len: usize) -> [Vec<Option<usize>>; 2] {
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        let (mut seen_o, mut seen_n) = (0, 0);
+        for b in blocks {
+            let o = b.o.map_or(0..0, |r| r[0].min(old_len)..r[1].min(old_len));
+            let n = b.n.map_or(0..0, |r| r[0].min(new_len)..r[1].min(new_len));
+            seen_o = seen_o.max(o.end);
+            seen_n = seen_n.max(n.end);
+            let rows = o.len().max(n.len());
+            for i in 0..rows {
+                old.push((i < o.len()).then(|| o.start + i));
+                new.push((i < n.len()).then(|| n.start + i));
+            }
+        }
+        for l in seen_o..old_len {
+            old.push(Some(l));
+            new.push(None);
+        }
+        for l in seen_n..new_len {
+            old.push(None);
+            new.push(Some(l));
+        }
+        [old, new]
+    }
+
+    /// Where line `l` of `side` starts, in px from the top of the rows.
+    fn y_of(&self, side: usize, l: usize, rh: f32) -> f32 {
+        self.row_of[side].get(l).copied().unwrap_or(self.cols[side].len()) as f32 * rh
+    }
+
+    /// A block's top and bottom, in px from the top of the rows.
+    fn span_of(&self, side: usize, b: [usize; 2], rh: f32) -> (f32, f32) {
+        let top = self.y_of(side, b[0], rh);
+        let bottom = if b[1] > b[0] { self.y_of(side, b[1] - 1, rh) + rh } else { top };
+        (top, bottom)
     }
 
     /// The line of block `b` that `name` was made from, highlighted, its
@@ -274,8 +354,9 @@ impl MoveView {
         if prev.paths != self.paths || prev.code_h <= 0.0 {
             return;
         }
-        let (rh, [s, e]) = (prev.rh, self.blocks[1]);
-        let (y0, y1) = (s as f32 * rh - prev.scroll, e as f32 * rh - prev.scroll);
+        self.focused = prev.focus_next;
+        let (y0, y1) = self.span_of(1, self.blocks[1], prev.rh);
+        let (y0, y1) = (y0 - prev.scroll, y1 - prev.scroll);
         if y0 >= 0.0 && y1.min(y0 + prev.code_h * 0.5) <= prev.code_h {
             self.scroll = prev.scroll;
             self.fresh = false;
@@ -337,16 +418,20 @@ impl MoveView {
             self.scroll -= d.y;
             self.hscroll = (self.hscroll - d.x).max(0.0);
         }
-        // the old file is shifted so the picked move is level
-        let shift = (self.blocks[0][0] as f32 - self.blocks[1][0] as f32) * rh;
+        // aligned: the two sides scroll as one; else the old file is shifted
+        // so the picked move is level
+        // (in focus, the aligned sides too, gliding there and back)
+        let level = self.y_of(0, self.blocks[0][0], rh) - self.y_of(1, self.blocks[1][0], rh);
+        let target = if self.aligned && !self.focused { 0.0 } else { level };
+        let shift = ui.ctx().animate_value_with_time(ui.scope_id().with("move-view-shift"), target, if self.fresh { 0.0 } else { 0.2 });
         self.code_h = code_h;
         if self.fresh {
             // the picked block a fifth of the way down
-            self.scroll = self.blocks[1][0] as f32 * rh - code_h * 0.2;
+            self.scroll = self.y_of(1, self.blocks[1][0], rh) - code_h * 0.2;
             self.fresh = false;
         }
         let lo = (-shift).min(0.0) - rh;
-        let hi = (self.files[1].len() as f32 * rh).max(self.files[0].len() as f32 * rh - shift) - code_h * 0.5;
+        let hi = (self.cols[1].len() as f32 * rh).max(self.cols[0].len() as f32 * rh - shift) - code_h * 0.5;
         self.scroll = self.scroll.clamp(lo, hi.max(lo));
         let tops = [self.scroll + shift, self.scroll];
 
@@ -373,7 +458,8 @@ impl MoveView {
             let code = Rect::from_min_max(Pos2::new(r.left(), hr.bottom()), r.max);
             codes[side] = code;
             let cp = p.with_clip_rect(code.intersect(p.clip_rect()));
-            self.draw_file(&cp, code, side, tops[side], &font, rh, gutter, &pal);
+            let keep = self.focused.then_some(self.blocks[side]);
+            self.draw_file(&cp, code, side, tops[side], &font, rh, gutter, &pal, keep);
         }
 
         // each move: its two blocks framed, joined by its ribbon
@@ -389,10 +475,13 @@ impl MoveView {
             let c = colour(id);
             let frame = |side: usize, b: [usize; 2]| {
                 let code = codes[side];
-                Rect::from_min_max(Pos2::new(code.left() + 1.0, code.top() + b[0] as f32 * rh - tops[side]), Pos2::new(code.right() - 1.0, code.top() + b[1] as f32 * rh - tops[side]))
+                let (t, bt) = self.span_of(side, b, rh);
+                Rect::from_min_max(Pos2::new(code.left() + 1.0, code.top() + t - tops[side]), Pos2::new(code.right() - 1.0, code.top() + bt - tops[side]))
             };
             let f = [frame(0, ob), frame(1, nb)];
             let (t, b) = ribbon(f);
+            // in focus, the other moves fade
+            let c = if self.focused && !picked { c.gamma_multiply(0.3) } else { c };
             let fill = c.gamma_multiply(if picked { 0.35 } else { 0.16 });
             for k in 0..t.len() - 1 {
                 bp.add(egui::Shape::convex_polygon(vec![t[k], t[k + 1], b[k + 1], b[k]], fill, Stroke::NONE));
@@ -412,9 +501,13 @@ impl MoveView {
         if click.clicked()
             && let Some(pos) = click.interact_pointer_pos()
         {
+            // a move: it, in focus; anywhere else: out of focus
             picked = self.hit(pos);
+            self.focus_next = picked.is_some();
+            self.focused = picked == Some(self.change);
+            ui.ctx().request_repaint();
         }
-        if click.hovered() && ui.input(|i| i.pointer.hover_pos()).and_then(|p| self.hit(p)).is_some_and(|id| id != self.change) {
+        if click.hovered() && ui.input(|i| i.pointer.hover_pos()).and_then(|p| self.hit(p)).is_some_and(|id| id != self.change || !self.focused) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         self.draw_legend(&p, Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - legend_h), rect.max), &pal);
@@ -429,15 +522,32 @@ impl MoveView {
     /// A side's whole file: the moved lines on their background (red and
     /// green where they changed on the way), the rest plain.
     #[allow(clippy::too_many_arguments)]
-    fn draw_file(&self, p: &egui::Painter, code: Rect, side: usize, top: f32, font: &FontId, rh: f32, gutter: f32, pal: &Palette) {
+    /// `keep`: in focus, the lines that stay bright (the rest fade).
+    fn draw_file(&self, p: &egui::Painter, code: Rect, side: usize, top: f32, font: &FontId, rh: f32, gutter: f32, pal: &Palette, keep: Option<[usize; 2]>) {
         let lines = &self.files[side];
-        let text_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(code.left() + gutter, code.top()), code.max).intersect(p.clip_rect()));
+        let bright_clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(code.left() + gutter, code.top()), code.max).intersect(p.clip_rect()));
+        let (mut faded, mut faded_clip) = (p.clone(), bright_clip.clone());
+        faded.multiply_opacity(0.3);
+        faded_clip.multiply_opacity(0.3);
+        let bright = p;
         let first = (top / rh).floor().max(0.0) as usize;
-        for (l, segs) in lines.iter().enumerate().skip(first) {
-            let y = code.top() + l as f32 * rh - top;
+        // gaps (what only the other side has): hatched, a run at a time
+        let mut gap_from: Option<f32> = None;
+        for (row, line) in self.cols[side].iter().enumerate().skip(first) {
+            let y = code.top() + row as f32 * rh - top;
             if y > code.bottom() {
                 break;
             }
+            let Some(l) = *line else {
+                gap_from.get_or_insert(y);
+                continue;
+            };
+            if let Some(from) = gap_from.take() {
+                hatch(if keep.is_some() { &faded } else { p }, Rect::from_min_max(Pos2::new(code.left(), from), Pos2::new(code.right(), y)), pal.filler);
+            }
+            let Some(segs) = lines.get(l) else { continue };
+            let dim = keep.is_some_and(|k| l < k[0] || l >= k[1]);
+            let (p, text_clip) = if dim { (&faded, &faded_clip) } else { (bright, &bright_clip) };
             let rr = Rect::from_min_size(Pos2::new(code.left(), y), Vec2::new(code.width(), rh));
             let (bg, sign, sign_color) = match (self.kinds[side][l], side) {
                 (None, _) => (Color32::TRANSPARENT, "", pal.line_no),
@@ -450,6 +560,10 @@ impl MoveView {
             p.text(Pos2::new(right + 11.0, rr.center().y), Align2::CENTER_CENTER, sign, font.clone(), sign_color);
             let galley = p.layout_job(seg_job_with(segs, font, rh, pal, false, Words::Move));
             text_clip.galley(Pos2::new(code.left() + gutter + 4.0 - self.hscroll, y + (rh - galley.size().y) / 2.0), galley, pal.fg);
+        }
+        if let Some(from) = gap_from {
+            let end = (code.top() + self.cols[side].len() as f32 * rh - top).min(code.bottom());
+            hatch(if keep.is_some() { &faded } else { p }, Rect::from_min_max(Pos2::new(code.left(), from), Pos2::new(code.right(), end)), pal.filler);
         }
     }
 
@@ -592,6 +706,44 @@ mod tests {
         let mut other = MoveView::new(&v, ids[1]).unwrap();
         other.follow(&m);
         assert_eq!(other.paths, m.paths);
+    }
+
+    #[test]
+    fn a_move_inside_a_file_keeps_the_two_sides_aligned() {
+        let f = |n: &str| format!("int {n}(int value)\n{{\n    int {n}_scaled = value * 2;\n    return {n}_scaled + checksum(value);\n}}\n\n");
+        let (old, new) = ([f("init"), f("send"), f("recv"), f("reset")].concat(), [f("init"), f("recv"), f("send"), f("reset")].concat());
+        let v = views_of(&[("link.c", &old)], &[("link.c", &new)]);
+        let m = MoveView::new(&v, v.map.moves()[0]).expect("a move view");
+        assert!(m.aligned);
+        assert_eq!(m.cols[0].len(), m.cols[1].len(), "one row each, side by side");
+        // a row with a line on both sides has the same line on both
+        for (o, n) in m.cols[0].iter().zip(&m.cols[1]) {
+            if let (Some(o), Some(n)) = (o, n) {
+                assert_eq!(text(&m.files[0][*o]), text(&m.files[1][*n]));
+            }
+        }
+        // the moved block faces a gap; init and reset stay level
+        let (t0, _) = m.span_of(0, m.blocks[0], 1.0);
+        let (t1, _) = m.span_of(1, m.blocks[1], 1.0);
+        assert_ne!(t0, t1, "the two ends of the move aren't slid level");
+        let gap_opposite = |side: usize, b: [usize; 2]| (b[0]..b[1]).all(|l| m.cols[1 - side][m.row_of[side][l]].is_none());
+        assert!(gap_opposite(0, m.blocks[0]) || gap_opposite(1, m.blocks[1]), "the block that's only on one side has a gap opposite");
+        assert_eq!(m.row_of[0][0], m.row_of[1][0], "init level");
+        assert_eq!(m.row_of[0][old.lines().count() - 1], m.row_of[1][new.lines().count() - 1], "reset level");
+        // a move clicked in this view: the view of it starts in focus
+        let mut m = m;
+        m.code_h = 400.0;
+        m.focus_next = true;
+        let mut next = MoveView::new(&v, v.map.moves()[0]).unwrap();
+        assert!(!next.focused);
+        next.follow(&m);
+        assert!(next.focused);
+        // across files: each file on its own, as before
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let v = views_of(&[("a.c", &*format!("{KEEP}\n{B}")), ("b.c", c)], &[("a.c", KEEP), ("b.c", &*format!("{c}\n{B}"))]);
+        let m = MoveView::new(&v, v.map.moves()[0]).unwrap();
+        assert!(!m.aligned);
+        assert!(m.cols.iter().all(|c| c.iter().all(Option::is_some)));
     }
 
     #[test]
