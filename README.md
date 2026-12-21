@@ -62,9 +62,11 @@ staging, unstaging, discarding, editing and amending.
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
 - **Inline blame** (a setting), like GitLens / gitsigns
-- **Whitespace** shown as faint `·` (spaces) and `→` (tabs), like VS Code's
-  Render Whitespace: Boundary (indentation and trailing, the default), All
-  or Off in Settings, so re-indented code shows
+- **Changed whitespace** highlighted in the diff like changed words, as VS
+  Code does: re-indented lines show the indentation added or removed, a tab
+  swapped for spaces shows both. Optionally, whitespace drawn as faint `·`
+  (spaces) and `→` (tabs), like VS Code's Render Whitespace (Settings:
+  Off, the default, Boundary or All)
 - **Branch Review**: review a local branch like a pull request before you
   push it. Pick the branch it would merge into (e.g. `develop`); the Commits
   and Diff tabs show what it brings in since the merge base. Leave inline
