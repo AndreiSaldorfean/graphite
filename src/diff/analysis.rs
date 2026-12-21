@@ -423,6 +423,25 @@ pub(crate) mod tests {
         assert_eq!(a_c.language, Some("c"));
     }
 
+    /// A function deleted from a.c in one commit and added to b.c in the
+    /// next: neither commit moves code, but the two squashed together (the
+    /// Branch Review's Squash view) do.
+    #[test]
+    fn a_move_split_over_two_commits_shows_once_squashed() {
+        let c = "int c(void)\n{\n    return 3;\n}\n";
+        let (dir, base, cut) = repo_of(&[("a.c", &format!("{KEEP}\n{B}")), ("b.c", c)], &[("a.c", KEEP), ("b.c", c)]);
+        std::fs::write(dir.join("b.c"), format!("{c}\n{B}")).unwrap();
+        git(&dir, &["commit", "-qam", "paste"]);
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        let git_dir = dir.join(".git");
+        let oid = |s: &str| Oid::from_str(s).unwrap();
+        let moves = |s| run(&git_dir, s, Vec::new()).unwrap().map.moves().len();
+        assert_eq!(moves(Source::Commit(oid(&cut))), 0, "the cut alone moves nothing");
+        assert_eq!(moves(Source::Commit(oid(&head))), 0, "the paste alone moves nothing");
+        assert_eq!(moves(Source::Compare(oid(&base), oid(&head))), 1, "squashed, it's a move");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn an_edited_line_marks_only_its_changed_word() {
         let p = plain_diff(&view(&["a", "    return -ENOSPC;", "b"], &["a", "    return -EOVERFLOW;", "b"]));
