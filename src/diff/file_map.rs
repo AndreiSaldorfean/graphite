@@ -387,7 +387,7 @@ impl FileMapView {
                     egui::Key::Escape => {
                         self.pending = None;
                         if let Some(m) = &mut self.move_view {
-                            m.focused = false;
+                            m.defocus();
                         }
                         self.chooser = None;
                         self.clear_focus();
