@@ -15,15 +15,17 @@
 
 ## 📌 Description
 
-**graphite** is a fast, native git viewer written in **Rust**: diffs are plain
-line diffs that read like VS Code's, and moved code has its own place, the
-**Code movement** view: a map of which file each moved function came from
-and went to, and under it the file it left and the file it reached side by
-side, the moved block framed in each and joined by a ribbon, instead of an
-unrelated deletion and insertion. Diffs are plain `git diff` (histogram) and moves are git's own
-`--color-moved`, so they work for any language or text file. The normal diff
-highlights just its hunks. Branch Review can also analyze full Rust and C
-files with Tree-sitter on demand.
+**graphite** is a native Git viewer written in **Rust**. **RAID** is the
+default refactoring-aware diff across Changes, History, Review, Compare,
+Stashes and Search. Click an **R** beside a line to compare a function
+before and after a move or rename, even across files. Choose
+**Refactorings** for the full list or **Plain** for the original line view.
+
+**Code movement** maps moved blocks between files and connects both ends
+with a ribbon. Git's histogram diff and `--color-moved` provide the line
+coordinates. Graphite uses Tree-sitter for structural comparisons and keeps
+staging, editing and review notes anchored to the original file lines.
+See [RAID usage, supported languages and research credits](docs/review-research.md#raid-in-every-diff).
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -134,7 +136,7 @@ its task needs on one screen, and is as you left it when you come back:
 - **Renamed files** show as one file, `R`, with where they came from after
   the name (`io.c ← rx.c`), in a commit's files as in a comparison
 - **Code movement** (the row above the files of a commit or stash
-  that moves code, and a tab of the Review and Compare pages; diffs show moved code as plain deletions and additions):
+  that moves code, and a tab of the Review and Compare pages)
   a file map, the files code left (before) and reached (after) as cards
   listing the moved blocks by function name, a curve from each block's old
   place to its new one. Under the map, the whole old file (left) and new

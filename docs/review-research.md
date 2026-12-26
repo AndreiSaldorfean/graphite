@@ -1,4 +1,57 @@
-# Branch Review overview
+# Refactoring-aware diffs and Branch Review
+
+## RAID in every diff
+
+Graphite's default diff implements the workflow described by Rodrigo Brito
+and Marco Tulio Valente in [RAID: Tool Support for Refactoring-Aware Code Reviews](https://arxiv.org/abs/2103.11453).
+It runs locally using Git, the project's Tree-sitter grammars and Graphite's
+own pairing logic. It uses no upstream RAID code, RefDiff binaries, browser
+extension, hosted service or CI job.
+
+1. Open a file diff in **Changes**, **History**, **Review**, **Compare**,
+   **Stashes** or **Search**. **RAID** is selected on opening a file.
+   **Plain** switches off markers and refactoring colors for that viewer.
+2. Click an **R** in either gutter to inspect an operation. The marker is
+   separate from the review note button. Matching moves and consistent
+   renames use the movement color. Every original line stays accessible.
+3. Choose **Refactorings** for the entire snapshot. Search operation names,
+   symbols and paths. Select an entry, then use **Previous** or **Next** to
+   navigate the list. Overlapping operations can share a gutter position.
+4. The inspector aligns the old and new definitions side by side, including
+   edits within moved code. **Edits only** hides equal lines in that window.
+   For an extraction or inlining, the caller comparison sits above the
+   transferred helper. Click an endpoint or a comparison row to open the
+   original file at that line.
+5. The Code movement and Raw Diff tabs also provide the operation list.
+   **Copy patch** copies the unchanged Git patch. In the merge editor,
+   RAID compares the immutable Incoming (left) and Current (right) versions
+   of a supported conflicted file when operations are found. These are
+   alternatives under review. The analysis never resolves conflicts or
+   modifies the editable Result.
+
+[The shared index](../src/diff/raid.rs) uses the displayed snapshots,
+including staged content and unsaved buffers. Editing invalidates markers
+until a matching analysis arrives. Review notes, blame, Vim commands and
+staging always use original Git coordinates. An inspector preview is capped
+at 20,000 lines and 2 MiB per side. Long lines may be shortened there.
+Use the source links to see the full lines.
+
+Structural analysis recognizes common functions and methods in Rust, C,
+Go, Java, JavaScript, TypeScript, TSX and Python. Coverage varies by grammar.
+It can suggest moves, renames, signature changes, extractions and inlining.
+For simple explicit class inheritance, a matching method changing owner
+can also suggest a pull up or push down. Git may align a method as unchanged
+even as its containing class changes. Review the class boundaries.
+
+The automatic pass allows 2 MiB per snapshot, 32 MiB of source per comparison
+and 250,000 definitions, calls and identifier accesses. Invalid syntax,
+decoding problems or these limits can skip a structural comparison.
+The original line diff and Git movement data remain available across file
+types. A missing marker does not establish that no refactoring occurred.
+Reviewers should verify candidates against the source, particularly when
+names are ambiguous or a move changes scope.
+
+## Branch Review overview
 
 Open **Review → Overview** to inspect the branch head against its merge base.
 Graphite works on committed snapshots. The latest commit subject is a clue
@@ -40,7 +93,9 @@ tab. Changing scope or bindings can change behavior even with identical text.
   bytes, including comments and literals, must match. This catches simple
   cases and can miss destructuring, shadowing and macros.
 - If a surviving caller replaces a single removed function with a new one,
-  Graphite can suggest a replacement even with edits. **Remaining edits**
+  Graphite can suggest a replacement even with edits. A unique signature
+  match after masking the name plus similar bodies can also suggest a pair.
+  **Remaining edits**
   compares the two complete definitions with only their names masked.
   The preview links up to 12 differing lines back to the original code.
   This hypothesis stays visible when exact changes are hidden.
@@ -65,7 +120,7 @@ shows up to 120 nodes at a time. Stepping visits the complete result.
 
 [The analysis](../src/review/overview.rs) assigns changed lines to a move,
 a definition or a fallback range. Binary files and file renames remain
-visible. The worker parses Rust and C snapshots on both sides and reuses
+visible. The worker parses supported snapshots on both sides and reuses
 results for the same blob and language. Other languages retain text and
 Git move detection. Files over 2 MiB, invalid UTF-8 and parse failures skip
 the structural pass.
@@ -196,7 +251,7 @@ data before sharing them.
 
 | Research | What to try in Graphite |
 | --- | --- |
-| RAID | Filter exact transformations and inspect remaining edits side by side with their source locations. |
+| RAID | Inspect changes from either gutter, list operations and compare paired definitions, edits and extracted helpers. |
 | CG-Diff | Traverse a revision-specific graph and inspect a change in its call context. |
 | SEMCIA | Trace possible indirect impact through callers and shared values. |
 | Change decomposition | Compare connected groups with the ungrouped file order. |
