@@ -17,32 +17,83 @@ to intent and opens the commit. It may describe only part of the branch.
    sides independently. Similarity helps describe a pairing. Equality also
    checks indentation, literal whitespace, CRLF and final newlines. Review
    encoding warnings manually. Identical moved text can still behave differently.
-4. Turn on **Search unchanged callers** to inspect candidate calls outside the
-   diff. Expand a result for the line of source at the branch head. The scan
-   stops after 3,000 additional files or at the 64 MiB budget. It runs locally.
+4. Choose **Explore graph** for a definition, or select **Graph** and pick
+   another item in the sidebar. Turn on **Search unchanged callers** to
+   follow paths through files outside the diff. The additional scan stops
+   at 3,000 files, 64 MiB or 500,000 definitions, calls and identifier
+   accesses. A limit indicator or skipped files mean coverage is incomplete.
 
-### How groups work
+### Review a refactoring
+
+**Hide exact moves and renames** filters the list. Clear it to recover the
+original items. This filter never marks a file reviewed or changes the Diff
+tab. Changing scope or bindings can change behavior even with identical text.
+
+[The pairing pass](../src/review/overview/refactor.rs) uses these rules.
+
+- A unique match on the body across changed files suggests a function move
+  or rename. Graphite checks the surrounding declaration and line bytes
+  with only the declared function name removed. Duplicate bodies are
+  ambiguous. A matching signature alone is insufficient.
+- For a local or parameter rename, Graphite checks a single declaration
+  and consistent identifier replacements within the same function. Other
+  bytes, including comments and literals, must match. This catches simple
+  cases and can miss destructuring, shadowing and macros.
+- If a surviving caller replaces a single removed function with a new one,
+  Graphite can suggest a replacement even with edits. **Remaining edits**
+  compares the two complete definitions with only their names masked.
+  The preview links up to 12 differing lines back to the original code.
+  This hypothesis stays visible when exact changes are hidden.
+- A transferred fragment plus a new call suggests extraction. A disappearing
+  call and a transfer back into the caller suggest inlining. Always check
+  the original fragment, call site and surrounding control flow.
+
+### Traverse the graph
+
+[The graph](../src/review/overview/graph.rs) keeps the merge base and head
+separate. Select **Base** or **Head** where available. **Dependencies** follows
+calls and reads, then possible writers of shared values. **Impact** reverses
+this traversal to find callers, readers and potentially affected tests.
+
+Select a node for the relationship, source location and embedded change or
+unchanged definition preview. **Next** and **Previous** step through the
+traversal. **Focus here** starts a traversal at the selected node. **Back**
+returns to a previous root. Arrows point in the direction of exploration.
+Each node uses one shortest path so a cycle cannot repeat forever.
+**All direct links** includes alternative paths and back edges. The canvas
+shows up to 120 nodes at a time. Stepping visits the complete result.
 
 [The analysis](../src/review/overview.rs) assigns changed lines to a move,
-a function or a fallback range. File-only changes, including binary files
-and renames, remain visible. A background worker parses changed Rust and C
-files on both sides and reuses results for identical blobs within a pass.
-Other languages retain textual changes and Git move detection. Files over
-2 MiB, invalid UTF-8 and parse failures skip the structural pass.
+a definition or a fallback range. Binary files and file renames remain
+visible. The worker parses Rust and C snapshots on both sides and reuses
+results for the same blob and language. Other languages retain text and
+Git move detection. Files over 2 MiB, invalid UTF-8 and parse failures skip
+the structural pass.
 
-[The visitor](../src/review/symbols.rs) looks for definitions, signatures,
-call expressions and test markers. A signature comparison includes spelling
-and whitespace. Related groups are connected components of candidate calls
-and extraction links. A possible extraction requires a moved fragment from
-the caller into a new function and a changed call in that caller.
+[The visitor](../src/review/symbols.rs) identifies signatures, calls, test
+markers and simple shared values such as a C global or Rust static.
+Graphite connects changed items through direct calls, shared reads and
+writes, and refactoring links. Isolated items are listed by change kind.
+A multi-purpose function can still tie separate tasks together.
 
-Names are matched within a language and revision. Duplicate targets in
-changed files are omitted. Scope, overloads, module aliases, macros, dynamic
-dispatch, function pointers and unchanged definitions can produce missing or
-incorrect links. The wider search checks unchanged callers against the
-definitions from the diff. Use these links for navigation. A compiler
-can resolve additional details.
-No action in Overview marks files reviewed.
+Names must be unique within the scanned language and revision. Enabling
+the wider scan can remove an apparent edge by revealing another definition.
+Scope, overloads, aliases, indirect calls, macros and dynamic dispatch can
+produce incorrect or missing links. The shared-value pass recognizes simple
+identifier reads and assignments. It does not track arbitrary value flow
+through pointers, fields, aliases or function arguments. Verify impact
+with the compiler, tests or a trace.
+
+### Check a prediction
+
+Open **Check my understanding** in Changes. If the graph has a direct
+caller, enter one qualified caller name for the indicated revision. Predict
+a concrete input and outcome, then choose **Check against evidence**.
+The name check accepts any direct caller found in that snapshot and shows
+an example. The behavioral prediction is for the reviewer to check against
+source and recorded cases. **Ask AI to challenge my prediction** sends the
+prediction and source evidence to the configured assistant only on request.
+Predictions are temporary and do not gate merging.
 
 ## Explain a selection
 
@@ -95,6 +146,66 @@ and set `"flaky": true` for inconclusive cases. Graphite compares status
 and output as strings, and flags missing observations separately. A matching
 test name is only a hint. Results describe the supplied cases, with no claim
 about untested inputs or the authenticity of the reports.
+
+### Collect runtime values
+
+The desktop app only reads reports. The separate [Python collector](../scripts/review_trace.py)
+**compiles and runs both revisions with your permissions**. Use trusted code
+in an isolated environment. Temporary directories keep build products out
+of the checkout but provide no sandbox. Use small, bounded programs.
+
+For example, suppose a standalone program in `examples/price.rs` computes
+an integer named `total` on line 12 at the merge base and line 15 on the
+branch. Run the following from the repository root with Python 3 and
+`rustc` available, substituting the actual file, variable and line numbers.
+
+```sh
+python3 scripts/review_trace.py --run-trusted --target develop --head HEAD \
+  --source examples/price.rs --probe total:12:15 --input 0 --input 7
+```
+
+Paste the output into **Test runs**. The script reads committed blobs from
+Git, inserts probes in temporary copies, builds each revision and runs each
+input as a line on stdin. Each probe must follow a complete statement in a
+braced block where the variable is in scope. Use initialized, plain integer
+values representable as signed 64-bit numbers. Avoid volatile reads, macros,
+control statements and expressions with side effects. Probes can perturb
+timing, line numbers and behavior. A zero exit code counts as a pass.
+
+The helper supports a single UTF-8 file at the same path on both sides,
+using Rust 2024 or C11 with `cc`. It allows 60 seconds per build and 10
+seconds per case. Repeat `--probe` for distinct names and `--input` for
+different cases. For Cargo workspaces or multi-file builds, supply reports
+from your own test harness. A case may include this optional field.
+
+```json
+{"probes": [{"path": "examples/price.rs", "line": 12, "name": "total", "values": [15, 17]}]}
+```
+
+Names pair the observations across revisions, even if source lines changed.
+An empty array means no hits. Each probe accepts up to 4,096 hits per case.
+**Source changes** shows probes for matching paths, sides and changed
+lines. **Test runs** shows all supplied probes, including any outside the
+diff. **Observed properties** aggregates matching successful, non-flaky
+cases by test and probe locations. It reports constants, observed ranges,
+signs and sample counts. These are hypotheses over the supplied samples.
+They establish no guarantee on other executions. Review reports for private
+data before sharing them.
+
+## Which ideas were adapted?
+
+| Research | What to try in Graphite |
+| --- | --- |
+| RAID | Filter exact transformations and inspect remaining edits side by side with their source locations. |
+| CG-Diff | Traverse a revision-specific graph and inspect a change in its call context. |
+| SEMCIA | Trace possible indirect impact through callers and shared values. |
+| Change decomposition | Compare connected groups with the ungrouped file order. |
+| GETTY | Compare properties inferred from supplied integer observations. |
+| Collector-Sahab | Collect and inspect values at selected source locations. |
+| Review workload and comprehension studies | Predict an outcome, check a caller and request a source-grounded challenge. |
+
+These are independent adaptations. Graphite has no dependency on the
+research tools, and their empirical findings have not been replicated here.
 
 ## A worked review
 

@@ -115,10 +115,12 @@ its task needs on one screen, and is as you left it when you come back:
   Its **Code movement** tab takes the whole branch as one squashed commit
   (merge base → head), so code cut in one commit and pasted in another
   shows up as a move.
-- **Review → Overview** groups edits by possible calls, keeps moved text
-  separate from edits and links each item back to the full diff. Choose
-  **Search unchanged callers** for a wider search or **Test runs** to
-  compare recorded observations. [Usage and research credits](docs/review-research.md).
+- **Review → Overview** groups edits by calls, shared values and
+  refactorings. Hide exact moves and renames, inspect the remaining edits
+  and open **Graph** to follow dependencies or possible impact. Turn on
+  **Search unchanged callers** for a wider scan. **Test runs** compares
+  recorded results and optional runtime values alongside changed lines.
+  [Usage and research credits](docs/review-research.md).
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
