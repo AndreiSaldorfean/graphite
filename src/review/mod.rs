@@ -8,6 +8,9 @@
 //! be pushed by accident. Open tasks hold back "Merge" until resolved.
 
 pub mod assistant;
+pub mod behavior;
+pub mod overview;
+mod symbols;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -77,6 +80,8 @@ pub enum Sub {
     Diff,
     /// where code moved, over the whole branch
     Moves,
+    /// what the changed functions affect
+    Overview,
     /// every comment and task, to jump to
     Notes,
 }
@@ -195,6 +200,7 @@ pub struct Review {
     /// notes folded down to their marker
     pub folded: HashSet<u64>,
     pub target_query: String,
+    pub overview: overview::Workspace,
     pub chat: assistant::Chat,
     pub chat_open: bool,
     pub error: Option<String>,
@@ -235,6 +241,7 @@ impl Review {
             draft: None,
             folded: HashSet::new(),
             target_query: String::new(),
+            overview: Default::default(),
             chat: assistant::Chat::default(),
             chat_open: false,
             error: None,
@@ -311,6 +318,7 @@ impl Review {
     /// Reads the branch, the target and what lies between them again.
     /// Returns true when the compared commits changed.
     pub fn refresh(&mut self, repo: &Repo) -> bool {
+        let previous = (self.branch.clone(), self.target.clone(), self.base, self.head);
         let branch = repo.head_name();
         if self.loaded_for.as_deref() != Some(branch.as_str()) {
             let switched = self.loaded_for.is_some();
@@ -331,7 +339,15 @@ impl Review {
             (Some(h), Some(t)) => repo.merge_base(h, t).ok(),
             _ => None,
         };
-        let changed = (head, tip, base) != (self.head, self.target_tip, self.base);
+        let switched = previous != (self.branch.clone(), self.target.clone(), base, head);
+        if switched {
+            self.overview = Default::default();
+            self.chat = Default::default();
+            self.pending_line = None;
+            self.pending_jump = None;
+            self.draft = None;
+        }
+        let changed = switched || tip != self.target_tip;
         self.head = head;
         self.target_tip = tip;
         self.base = base;

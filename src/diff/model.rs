@@ -18,7 +18,9 @@ pub struct FileView {
     /// Consecutive aligned blocks covering both files top to bottom.
     pub blocks: Vec<Block>,
     pub annotations: Vec<Annotation>,
-    /// each side's lines that end in a carriage return (CRLF), by line
+    /// Git's no-final-newline marker on each side.
+    pub no_lf: [bool; 2],
+    /// Each side's lines that end in a carriage return (CRLF), by line.
     pub cr: [Vec<bool>; 2],
 }
 

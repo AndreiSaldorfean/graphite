@@ -207,6 +207,7 @@ fn plain_view(f: &Patch) -> FileView {
         new_lines: side(false),
         blocks,
         annotations: Vec::new(),
+        no_lf: f.no_lf,
         cr: [true, false].map(|old| f.lines.iter().filter(|l| if old { l.old.is_some() } else { l.new.is_some() }).map(|l| l.cr).collect()),
     }
 }
@@ -266,6 +267,7 @@ struct Patch {
     new_path: Option<String>,
     status: &'static str,
     binary: bool,
+    no_lf: [bool; 2],
     lines: Vec<Line>,
 }
 
@@ -360,7 +362,12 @@ fn parse(out: &str) -> Vec<Patch> {
                         n += 1;
                     }
                     // "\ No newline at end of file"
-                    b'\\' => {}
+                    b'\\' => {
+                        if let Some(last) = f.lines.last() {
+                            f.no_lf[0] |= last.old.is_some();
+                            f.no_lf[1] |= last.new.is_some();
+                        }
+                    }
                     _ => at = At::Skip,
                 }
             }

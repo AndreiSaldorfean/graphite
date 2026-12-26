@@ -36,6 +36,7 @@ pub enum MergeRequest {
 }
 
 pub struct MergeEditor {
+    refactorings: super::refactorings::Between,
     pub path: String,
     /// incoming, current
     sides: [Vec<String>; 2],
@@ -95,6 +96,7 @@ impl MergeEditor {
         let side_segs = [highlight(path, &incoming, changed(|c| c.incoming.clone()).into_iter()), highlight(path, &current, changed(|c| c.current.clone()).into_iter())];
         let buf = Buffer::new(Lines::split(worktree), false);
         let mut me = Self {
+            refactorings: super::refactorings::Between::new(path, versions[2].clone(), versions[1].clone()),
             path: path.to_string(),
             missing: [versions[2].is_none(), versions[1].is_none()],
             sides: [incoming, current],
@@ -380,6 +382,11 @@ impl MergeEditor {
                 }
             }
         }
+        if let Some(lines) = self.refactorings.picked.take() {
+            for side in [INC, CUR] {
+                self.top[side] = lines[side] as f32 * rh - bodies[side].height() * 0.3;
+            }
+        }
         for s in 0..3 {
             let max = (max_lines[s] as f32 * rh - bodies[s].height() + SCROLLOFF * rh).max(0.0);
             self.top[s] = self.top[s].clamp(0.0, max);
@@ -464,6 +471,7 @@ impl MergeEditor {
                     self.requests.push(MergeRequest::Reset);
                 }
             });
+            self.refactorings.menu(b);
             if self.dirty() && b.button("Save").on_hover_text(":w / Ctrl+S").clicked() {
                 self.requests.push(MergeRequest::Save);
             }

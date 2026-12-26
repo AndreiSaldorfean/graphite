@@ -248,6 +248,8 @@ pub struct State {
     pub switch_repo: Option<std::path::PathBuf>,
     /// show the moved code of the page's commit or comparison, not a file
     pub map_open: bool,
+    /// pick this move once the moved code is on screen
+    pub pending_move: Option<usize>,
     /// the moved code each page shows, and of which changeset
     pub file_maps: HashMap<Page, (Source, crate::diff::file_map::FileMapView)>,
     /// screenshots: keys for the moved code, once it's on screen
@@ -430,6 +432,7 @@ impl App {
         if let Some(sub) = env("GRAPHITE_REVIEW") {
             state.go(Page::Review);
             state.review.sub = match sub.as_str() {
+                "overview" => crate::review::Sub::Overview,
                 "commits" => crate::review::Sub::Commits,
                 "notes" => crate::review::Sub::Notes,
                 "moves" => crate::review::Sub::Moves,
@@ -655,6 +658,7 @@ impl State {
             repos_open: false,
             switch_repo: None,
             map_open: false,
+            pending_move: None,
             file_maps: HashMap::new(),
             map_keys: None,
         }
@@ -1378,6 +1382,10 @@ impl State {
         let sel_source = sel.source;
         for r in requests {
             let result = match r {
+                Request::ShowInMap(id) => {
+                    self.show_move(id);
+                    continue;
+                }
                 Request::Save => self.save(),
                 Request::ToggleSpecial => {
                     self.settings.special_chars = !self.settings.special_chars;
@@ -1518,7 +1526,9 @@ impl State {
         match self.page {
             Page::Review if self.review.sub == crate::review::Sub::Moves => self.review.source(),
             Page::Compare if self.compare_tab != CompareTab::Commits => self.compare.as_ref().map(Comparison::source),
-            Page::Changes | Page::Settings => None,
+            // staged or unstaged, as the open file
+            Page::Changes => self.file.as_ref().map(|f| f.source),
+            Page::Settings => None,
             _ => self.commit.map(Source::Commit),
         }
     }
@@ -1526,6 +1536,11 @@ impl State {
     /// How many blocks of code that changeset moves, once it's known.
     pub fn move_count(&self) -> Option<usize> {
         self.analyses.ready(self.file_map_source()?).map(|v| v.move_count())
+    }
+
+    /// "13 moves, 2 refactorings", once it's known and if there are any.
+    pub fn move_summary(&self) -> Option<String> {
+        self.analyses.ready(self.file_map_source()?).filter(|v| v.move_count() > 0).map(|v| v.map.summary())
     }
 
     /// Whether the page shows its moved code in place of a file. Commits
@@ -1544,6 +1559,16 @@ impl State {
     pub fn open_file_map(&mut self) {
         self.map_open = true;
         self.picked.clear();
+    }
+
+    /// Shows one of the page's moves or refactorings in Code movement.
+    pub fn show_move(&mut self, id: usize) {
+        match self.page {
+            Page::Review if self.review.sub != crate::review::Sub::Commits => self.review.sub = crate::review::Sub::Moves,
+            Page::Compare if self.compare_tab != CompareTab::Commits => self.show_compare_tab(CompareTab::Moves),
+            _ => self.open_file_map(),
+        }
+        self.pending_move = Some(id);
     }
 
     /// The moved code: a map of the files, and the two ends of a move.
@@ -1574,6 +1599,9 @@ impl State {
         m.vim = self.settings.vim;
         m.trace = self.settings.file_map_colours;
         m.filters = self.settings.file_map_filters.clone();
+        if let Some(id) = self.pending_move.take() {
+            m.reveal_move(id);
+        }
         if let Some(k) = self.map_keys.take() {
             m.press(&k);
         }
@@ -1745,7 +1773,10 @@ impl eframe::App for App {
         if let Some(path) = self.state.switch_repo.take() {
             self.switch_repo(path, &ctx);
         }
-        let busy = self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
+        let overview_busy = self.state.page == Page::Review
+            && self.state.review.sub == crate::review::Sub::Overview
+            && matches!(self.state.review.overview.job, crate::review::overview::Job::Running(..));
+        let busy = overview_busy || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }
@@ -1954,6 +1985,158 @@ mod tests {
         // picking a file goes back to its diff
         s.open(FileSel { source: Source::Commit(head), path: "to.rs".into() });
         assert!(!s.shows_map());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refactoring_marker_opens_code_movement_on_each_page() {
+        let (dir, mut s) = sample("markers");
+        let f = |name: &str| format!("fn {name}(x: i32) -> i32 {{ x + 1 }}\n");
+        let save = |name: &str| fs::write(dir.join("f.rs"), f(name)).unwrap();
+        save("one");
+        git(&dir, &["add", "f.rs"]);
+        git(&dir, &["commit", "-qm", "one"]);
+        git(&dir, &["branch", "-f", "base"]);
+        save("two");
+        git(&dir, &["commit", "-qam", "two"]);
+        save("three");
+        s.reload_all();
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        let show = |s: &mut State| {
+            s.show_move(0);
+            analyse(s);
+            assert_eq!(s.move_count(), Some(1), "{:?}", s.page);
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440., 860.))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| s.window_ui(ui));
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|x| matches!(&x.shape, egui::Shape::Text(t) if t.galley.text() == "⇄ Renamed")), "{:?}", s.page);
+            assert!(s.pending_move.is_none());
+        };
+        let head = s.repo.resolve("HEAD").unwrap();
+        s.go(Page::Changes);
+        s.open(FileSel { source: Source::Unstaged, path: "f.rs".into() });
+        show(&mut s);
+        s.go(Page::History);
+        s.pick_commit(head);
+        show(&mut s);
+        s.go(Page::Review);
+        s.review.saved.target = "base".into();
+        s.review.refresh(&s.repo);
+        s.review.sub = crate::review::Sub::Diff;
+        show(&mut s);
+        assert_eq!(s.review.sub, crate::review::Sub::Moves);
+        s.compare_revs("base", "HEAD");
+        s.show_compare_tab(CompareTab::Diff);
+        show(&mut s);
+        assert_eq!(s.compare_tab, CompareTab::Moves);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overview_renders_and_drops_stale_evidence() {
+        use crate::review::{Sub, overview::Job};
+        let (dir, mut s) = sample("overview");
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        s.go(Page::Review);
+        s.review.saved.target = "old".into();
+        s.review.refresh(&s.repo);
+        s.review.sub = Sub::Overview;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            s.analyses.poll();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 760.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| s.review_ui(ui, ui.available_rect_before_wrap()));
+            out.textures_delta.clear();
+            if let Job::Ready(data) = &s.review.overview.job {
+                assert_eq!(data.items.len(), 2);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Changed functions")));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "overview did not become ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.review.overview.import.text = "earlier snapshot".into();
+        s.review.chat.suggestions.push(crate::review::assistant::Suggested {
+            path: "a.txt".into(), line: 1, side: "new".into(), kind: "task".into(), text: "Check".into(),
+        });
+        assert_eq!(s.review.open_tasks(), 0);
+        git(&dir, &["commit", "-qam", "changed"]);
+        s.review.refresh(&s.repo);
+        assert!(matches!(s.review.overview.job, Job::Idle));
+        assert!(s.review.overview.import.text.is_empty());
+        assert!(s.review.chat.suggestions.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overview_shows_code_in_the_diff_view() {
+        use crate::review::{Sub, overview::Job};
+        let (dir, mut s) = sample("overview-code");
+        let filler = "\n".repeat(200);
+        let work = |x: i32| format!("{filler}pub fn work() -> i32 {{\n    {x}\n}}\n");
+        fs::write(dir.join("work.rs"), work(1)).unwrap();
+        fs::write(dir.join("caller.rs"), format!("{filler}fn caller() -> i32 {{\n    work()\n}}\n")).unwrap();
+        git(&dir, &["add", "work.rs", "caller.rs"]);
+        git(&dir, &["commit", "-qm", "code"]);
+        git(&dir, &["branch", "before"]);
+        fs::write(dir.join("work.rs"), work(2)).unwrap();
+        git(&dir, &["commit", "-qm", "edit", "work.rs"]);
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        s.go(Page::Review);
+        s.review.saved.target = "before".into();
+        s.review.refresh(&s.repo);
+        s.review.file = Some("elsewhere.rs".into());
+        s.review.sub = Sub::Overview;
+        let frame = |s: &mut State| {
+            s.analyses.poll();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 760.))),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| s.review_ui(ui, ui.available_rect_before_wrap())).textures_delta.clear();
+        };
+        let wait = |s: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                frame(s);
+                if matches!(s.review.overview.job, Job::Ready(_)) && s.review.overview.browser.item.is_some() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "overview did not become ready");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            frame(s);
+        };
+        let on_screen = |s: &State, path: &str| {
+            let (p, view) = s.review.overview.code.view.as_ref().unwrap();
+            assert_eq!(p, path);
+            assert!(view.line_rect(1, 200).is_some(), "the function is scrolled into view");
+        };
+        wait(&mut s);
+        on_screen(&s, "work.rs");
+        // typing in the filter goes on, and the Diff tab keeps its file
+        assert!(ctx.memory(|m| m.focused()).is_none());
+        assert_eq!(s.review.file.as_deref(), Some("elsewhere.rs"));
+
+        // a caller in a file the branch doesn't change shows the same way
+        let source = s.review.source().unwrap();
+        let views = s.analyses.ready(source).unwrap().clone();
+        let ids = [s.review.base.unwrap(), s.review.head.unwrap()];
+        s.review.overview.browser.item = None;
+        s.review.overview.job = Job::start(s.repo.git_dir(), ids, views, true, || {});
+        wait(&mut s);
+        let b = &mut s.review.overview.browser;
+        assert_eq!(b.steps.len(), 2);
+        b.selected = 1;
+        frame(&mut s);
+        frame(&mut s);
+        on_screen(&s, "caller.rs");
         fs::remove_dir_all(&dir).unwrap();
     }
 

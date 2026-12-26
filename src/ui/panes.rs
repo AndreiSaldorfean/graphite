@@ -146,8 +146,8 @@ impl State {
         let mut order = Vec::new();
         // where code moved, over the files: it's about all of them (a
         // comparison has a tab for it)
-        if let Some(n) = self.move_count().filter(|&n| n > 0 && self.shows_map_row())
-            && widgets::file_map_row(ui, n, self.shows_map(), focused).on_hover_text("The code moved here: where each block was, and where it went").clicked()
+        if let Some(what) = self.move_summary().filter(|_| self.shows_map_row())
+            && widgets::file_map_row(ui, &what, self.shows_map(), focused).on_hover_text("Code that moved, was renamed, extracted or got another signature: before and after").clicked()
         {
             ops.push(Op::OpenFileMap);
         }
@@ -1039,7 +1039,7 @@ impl State {
                 let moved = if narrow {
                     icon_button(ui, Icon::Moved, tip)
                 } else {
-                    ui.add(egui::Button::new(RichText::new("⇄ Moved code").color(if self.moves_filter { c.accent_fg } else { c.fg })).selected(self.moves_filter)).on_hover_text(tip)
+                    ui.add(egui::Button::new(RichText::new("⇄ Code movement").color(if self.moves_filter { c.accent_fg } else { c.fg })).selected(self.moves_filter)).on_hover_text(tip)
                 };
                 if moved.clicked() {
                     self.moves_filter = !self.moves_filter;
@@ -2002,6 +2002,7 @@ impl State {
             _ if self.map_on_screen() => self.file_maps.get(&self.page).map(|(_, m)| m.status()),
             Page::Changes if self.merge_path.is_some() => None,
             Page::Review if self.review.sub == crate::review::Sub::Diff => self.review.view.as_ref().map(|(_, d)| d.status()),
+            Page::Review if self.review.sub == crate::review::Sub::Overview => self.review.overview.code.view.as_ref().filter(|_| !self.review.overview.behavior).map(|(_, d)| d.status()),
             Page::Review if self.review.sub == crate::review::Sub::Notes => None,
             _ => self.diff.as_ref().map(|(_, d)| d.status()),
         };

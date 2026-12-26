@@ -35,6 +35,8 @@ const RULER: f32 = 14.0;
 const SCROLLOFF: f32 = 3.0;
 /// room at the left of the gutter for note markers (Branch Review)
 const NOTE_W: f32 = 18.0;
+/// and for refactoring markers, in a file that has any
+const MARK_W: f32 = 20.0;
 
 /// What the two sides are, which decides what can be edited or staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,8 @@ pub enum Request {
     AddNote { side: usize, line: usize, task: bool },
     /// show / hide the notes on a line
     ToggleNotes { side: usize, line: usize },
+    /// show this refactoring in Code movement (its marker was clicked)
+    ShowInMap(usize),
     /// show whitespace and special characters, or stop (the ¶ button)
     ToggleSpecial,
 }
@@ -98,6 +102,8 @@ struct Hunk {
 pub struct DiffView {
     /// scroll this row to the middle on the next frame
     center_row: Option<usize>,
+    /// scroll this row near the top on the next frame
+    top_row: Option<usize>,
     /// who last changed each line of the analysed text, per side
     pub blame: [Option<crate::blame::FileBlame>; 2],
     /// what to blame per side, once worked out (reset with the analysis)
@@ -224,6 +230,7 @@ impl DiffView {
         let new = worktree.unwrap_or_else(|| Buffer::read_only(lines_of(&view.new_lines)));
         let mut v = Self {
             center_row: None,
+            top_row: None,
             blame: [None, None],
             blame_keys: None,
             show_blame: false,
@@ -280,7 +287,7 @@ impl DiffView {
     }
 
     fn view(&self) -> &FileView {
-        // the diff without moves (the File map shows those)
+        // the diff without moves (Code movement shows those)
         &self.views.files[self.idx]
     }
 
@@ -468,6 +475,13 @@ impl DiffView {
         self.center_row = Some(row);
     }
 
+    /// Puts the cursor on a line and scrolls it near the top, with the
+    /// keyboard left where it is (it may be typing in a filter).
+    pub fn show_line(&mut self, side: usize, line: usize) {
+        self.goto_line(side, line);
+        self.top_row = self.center_row.take();
+    }
+
     /// Selects `n` lines from the cursor's (screenshots).
     pub fn select_lines(&mut self, n: usize) {
         let side = self.side;
@@ -550,7 +564,8 @@ impl DiffView {
         );
         let m = Metrics {
             pane_w: ((body.width() - GAP) / 2.0).max(50.0),
-            gutter: (self.digits() as f32 + 1.0) * cw + 24.0 + if self.commentable { NOTE_W } else { 0.0 },
+            gutter: (self.digits() as f32 + 1.0) * cw + 24.0 + if self.commentable { NOTE_W } else { 0.0 }
+                + if self.has_marks() { MARK_W } else { 0.0 },
             font,
             cw,
             rh,
@@ -564,6 +579,10 @@ impl DiffView {
             self.top = (row as f32 * rh - body.height() / 2.0).max(0.0);
             self.follow_cursor = false;
             resp.request_focus();
+        }
+        if let Some(row) = self.top_row.take() {
+            self.top = (row as f32 - SCROLLOFF) * rh;
+            self.follow_cursor = false;
         }
         if !self.queued.is_empty() {
             resp.request_focus();
@@ -618,7 +637,16 @@ impl DiffView {
             Some((h, b)) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
             None => self.hovered_blame.and_then(|(side, line)| self.blame_of(side, line)).map(|o| crate::blame::details(&o, now_secs())),
         } };
-        if let Some(tip) = tip {
+        let mark_tip = resp.hover_pos().and_then(|p| self.mark_at(p, &m)).map(|i| {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let c = &self.views.map.changes[i];
+            let what = match (&c.old_what, &c.what) {
+                (Some(a), Some(b)) if a != b => format!("{a} → {b}"),
+                (a, b) => b.as_ref().or(a.as_ref()).cloned().unwrap_or_default(),
+            };
+            format!("{}: {what}\nClick to compare before and after in Code movement", c.kind.title())
+        });
+        if let Some(tip) = mark_tip.or(tip) {
             resp.on_hover_text_at_pointer(tip);
         }
     }
@@ -717,6 +745,23 @@ impl DiffView {
         let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
         let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
         Some((side, if side == OLD { r.o } else { r.n }?))
+    }
+
+    /// Whether refactorings are marked in this file.
+    fn has_marks(&self) -> bool {
+        self.analysed && self.views.marks[self.idx].iter().any(|m| !m.is_empty())
+    }
+
+    fn mark_x(&self, side: usize, m: &Metrics) -> f32 {
+        m.pane_x(side) + if self.commentable { NOTE_W } else { 0.0 }
+    }
+
+    /// The refactoring whose marker is under `p`.
+    fn mark_at(&self, p: Pos2, m: &Metrics) -> Option<usize> {
+        if !self.has_marks() { return None; }
+        let (side, line) = self.gutter_line_at(p, m)?;
+        if !(0.0..MARK_W).contains(&(p.x - self.mark_x(side, m))) { return None; }
+        self.views.marks[self.idx][side].get(&line).copied()
     }
 
     /// The note button at the left of the gutter under `p`.
@@ -1083,6 +1128,10 @@ impl DiffView {
     /// Clicks a gap button, or puts the cursor where clicked. Returns
     /// whether the cursor was placed.
     fn click(&mut self, p: Pos2, m: &Metrics) -> bool {
+        if let Some(i) = self.mark_at(p, m) {
+            self.requests.push(Request::ShowInMap(i));
+            return false;
+        }
         if let Some((side, line)) = self.add_at(p, m) {
             let has = self.notes.iter().any(|n| n.side == side && n.line == line);
             self.requests.push(if has { Request::ToggleNotes { side, line } } else { Request::AddNote { side, line, task: false } });
@@ -1403,6 +1452,14 @@ impl DiffView {
                     tp.rect_filled(Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1, y + m.rh)), 0.0, color);
                 }
                 gutter(&pp, m, row_rect, &(line + 1).to_string(), sign, if is_cursor_line { pal.fg } else { pal.line_no }, pal);
+
+                if self.has_marks() && self.views.marks[self.idx][side].contains_key(&line) {
+                    let center = Pos2::new(self.mark_x(side, m) + MARK_W / 2.0, row_rect.center().y);
+                    let badge = Rect::from_center_size(center, Vec2::new(16., (m.rh - 2.).min(17.)));
+                    pp.rect_filled(badge, 4., pal.mov_border.gamma_multiply(0.20));
+                    pp.rect_stroke(badge, 4., Stroke::new(1., pal.mov_border), StrokeKind::Inside);
+                    pp.text(center, Align2::CENTER_CENTER, "⇄", FontId::proportional(11.), pal.fg);
+                }
 
                 // the analysed highlighting while the line is as analysed, plain text once edited
                 let analysed = self.seg_line[side].get(line).copied().flatten();
@@ -2190,6 +2247,43 @@ mod tests {
 
     fn row(o: Option<usize>, n: Option<usize>, k: Kind) -> Row {
         Row { o, n, k, block: 0, change: None }
+    }
+
+    #[test]
+    fn refactoring_markers_lead_to_code_movement() {
+        let v = Arc::new(crate::diff::analysis::tests::views_of(
+            &[("a.rs", "fn original(x:i32)->i32 { x + 1 }\n")],
+            &[("a.rs", "fn renamed(x:i32)->i32 { x + 1 }\n")],
+        ));
+        let mut d = DiffView::new(v.clone(), 0, DiffKind::Staged, None);
+        d.commentable = true; // notes have an independent gutter in Review
+        let ctx = egui::Context::default();
+        let render = |d: &mut DiffView, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200., 720.))),
+                events, ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| d.ui(ui));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let buttons = render(&mut d, vec![]);
+        let markers: Vec<_> = buttons.iter().filter(|(t, _)| t == "⇄").collect();
+        assert_eq!(markers.len(), 2);
+        let pos = markers[0].1 + Vec2::new(3., 5.);
+        for pressed in [true, false] {
+            render(&mut d, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(d.take_requests(), vec![Request::ShowInMap(0)]);
+        assert_eq!(d.rows, rows::build(&v.files[0]));
+        assert_eq!(d.hunks.len(), 1);
+        assert_eq!(d.hunks[0].o, [0,1]);
+        assert_eq!(d.hunks[0].n, [0,1]);
     }
 
     /// Functions reordered in a file: the diff is a line diff (no move

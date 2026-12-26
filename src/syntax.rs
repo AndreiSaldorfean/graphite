@@ -81,6 +81,10 @@ pub fn language(path: &str) -> Option<&'static str> {
     lang_for(path).map(|l| l.name)
 }
 
+pub(crate) fn grammar(path: &str) -> Option<tree_sitter::Language> {
+    Some((lang_for(path)?.language)())
+}
+
 /// The names of the outermost definitions (functions, types…) in `text`,
 /// parsed on its own (a fragment of a file will do), in order.
 pub fn entities(path: &str, text: &str) -> Vec<String> {

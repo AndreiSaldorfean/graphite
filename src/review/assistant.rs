@@ -5,7 +5,7 @@
 //! in the repository's working tree, with read-only tools: it reads the
 //! diff itself with git. Claude Code keeps the conversation through its
 //! session id; other assistants get the conversation so far in each prompt.
-//! The assistant can put inline notes on the diff by ending its answer with
+//! The assistant can suggest inline notes for approval by ending its answer with
 //! a `graphite-notes` JSON block, which is taken out of the shown text.
 
 use std::path::{Path, PathBuf};
@@ -101,6 +101,7 @@ pub enum Role {
 
 #[derive(Clone, Debug)]
 pub struct Message {
+    pub evidence: Vec<super::overview::Location>,
     pub role: Role,
     pub text: String,
 }
@@ -122,6 +123,16 @@ fn new_side() -> String {
 }
 
 impl Suggested {
+    /// Validate against the exact side before allowing any persisted note.
+    pub fn anchor(&self, v: &crate::diff::analysis::Views) -> Option<(String, String)> {
+        if !matches!(self.side.as_str(), "old" | "new") || self.text.trim().is_empty() {return None;}
+        let mut files = v.files.iter().filter(|f| [f.old_path.as_ref(),f.new_path.as_ref()][self.side()] == Some(&self.path));
+        let f = files.next()?;
+        if files.next().is_some() {return None;}
+        let line = [&f.old_lines,&f.new_lines][self.side()].get(self.line.checked_sub(1)?)?;
+        Some((f.new_path.clone().or_else(||f.old_path.clone())?,line.iter().map(|s|s.0.as_str()).collect()))
+    }
+
     pub fn side(&self) -> usize {
         if self.side == "old" { 0 } else { 1 }
     }
@@ -137,6 +148,8 @@ struct Answer {
 
 #[derive(Default)]
 pub struct Chat {
+    pub evidence: Vec<super::overview::Location>,
+    pub suggestions: Vec<Suggested>,
     pub messages: Vec<Message>,
     pub input: String,
     /// Claude Code's session, to continue the conversation
@@ -184,7 +197,7 @@ impl Chat {
             p.push_str(&format!("\n## Reviewer's message\n\n{}\n", text.trim()));
             p
         };
-        self.messages.push(Message { role: Role::You, text: text.trim().to_string() });
+        self.messages.push(Message { evidence: vec![], role: Role::You, text: text.trim().to_string() });
         let (tx, rx) = channel();
         let (config, session) = (config.clone(), self.session.clone());
         std::thread::spawn(move || {
@@ -205,11 +218,12 @@ impl Chat {
                     self.session = a.session;
                 }
                 let (text, notes) = split_notes(&a.text);
-                self.messages.push(Message { role: Role::Assistant, text });
+                self.messages.push(Message { evidence: std::mem::take(&mut self.evidence), role: Role::Assistant, text });
                 notes
             }
             Err(e) => {
-                self.messages.push(Message { role: Role::Error, text: e });
+                self.evidence.clear();
+                self.messages.push(Message { evidence: vec![], role: Role::Error, text: e });
                 Vec::new()
             }
         }
@@ -261,7 +275,7 @@ fn context_prompt(ctx: &Context) -> String {
     p.push('\n');
     p.push_str(&notes_section(ctx.notes));
     p.push_str(&format!(
-        "\n## Leaving inline notes\n\nYou can put notes on specific lines of the diff. To do that, end your answer with one fenced block \
+        "\n## Leaving inline notes\n\nYou can suggest notes on specific lines of the diff. To do that, end your answer with one fenced block \
          tagged `{NOTES_FENCE}` holding a JSON array, for example:\n\n```{NOTES_FENCE}\n\
          [{{\"path\": \"src/main.rs\", \"line\": 42, \"side\": \"new\", \"kind\": \"task\", \"text\": \"This unwrap panics on empty input.\"}}]\n```\n\n\
          `line` is the 1-based line number in the file on that side (`new`: the branch, `old`: the merge base). `kind` is `task` for something \
@@ -280,7 +294,7 @@ pub fn split_notes(answer: &str) -> (String, Vec<Suggested>) {
         Some(end) => (&after[..end], &after[end + 3..]),
         None => (after, ""),
     };
-    let notes: Vec<Suggested> = serde_json::from_str(json.trim()).unwrap_or_default();
+    let Ok(notes) = serde_json::from_str::<Vec<Suggested>>(json.trim()) else {return (answer.trim().to_string(),Vec::new())};
     let text = format!("{}{}", &answer[..start], rest).trim().to_string();
     (text, notes)
 }
@@ -386,5 +400,30 @@ mod tests {
         let config = Config { kind: Kind::Custom, command: "cat >/dev/null; echo reviewed".into() };
         let a = run(&config, &std::env::temp_dir(), "prompt", None).unwrap();
         assert_eq!(a.text.trim(), "reviewed");
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    use crate::diff::analysis::tests::views_of;
+
+    #[test]
+    fn anchors_require_exact_side_and_positive_line() {
+        let v = views_of(&[("old.rs", "fn thing() {}\n")], &[("new.rs", "fn thing() {}\n")]);
+        let mut s = Suggested { path: "old.rs".into(), line: 1, side: "old".into(), kind: "task".into(), text: "Check".into() };
+        assert_eq!(s.anchor(&v), Some(("new.rs".into(), "fn thing() {}".into())));
+        for (path, side, line) in [("old.rs","new",1),("new.rs","bad",1),("new.rs","new",0),("new.rs","new",2),("rs","new",1)] {
+            s.path = path.into();
+            s.side = side.into();
+            s.line = line;
+            assert!(s.anchor(&v).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_suggestions_remain_in_chat() {
+        let text = "findings\n```graphite-notes\n[broken]\n```";
+        assert_eq!(split_notes(text), (text.into(), vec![]));
     }
 }

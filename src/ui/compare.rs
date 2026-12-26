@@ -114,7 +114,7 @@ impl State {
         let tabs = [
             (CompareTab::Commits, format!("Commits  {}", self.compare_total), "The commits To has and From doesn't"),
             (CompareTab::Diff, format!("Diff  {}", self.compare_files.len()), "Every file that differs, side by side"),
-            (CompareTab::Moves, moves, "Where code moved between the two"),
+            (CompareTab::Moves, moves, "Where code moved between the two, and what was renamed, extracted or got another signature"),
             (CompareTab::Raw, "Raw diff".into(), "The whole difference as one patch, as git diff prints it"),
         ];
         for (tab, label, tip) in tabs {
