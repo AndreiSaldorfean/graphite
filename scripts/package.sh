@@ -18,6 +18,7 @@ cp assets/icon-256.png "$stage/share/icons/hicolor/256x256/apps/graphite.png"
 cp assets/icon.png "$stage/share/icons/hicolor/512x512/apps/graphite.png"
 cp README.md CHANGELOG.md LICENSE "$stage/"
 cp assets/seti/LICENSE.txt "$stage/LICENSE-seti.txt"
+cp assets/inter/LICENSE.txt "$stage/LICENSE-inter.txt"
 cp packaging/install.sh "$stage/"
 chmod +x "$stage/install.sh" "$stage/bin/graphite"
 

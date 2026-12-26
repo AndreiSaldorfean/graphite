@@ -6,8 +6,34 @@ All notable changes to graphite are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Pages instead of docked panes.** A bar at the top names them: Changes,
+  History, Review, Compare, Stashes, Search and Settings (Ctrl+1 to Ctrl+7).
+  Each has all its task needs on one screen and keeps what it showed while
+  you're on another. There are no tabs to open, close, drag or stack any more;
+  drag the gap between two panels to resize them (double-click it to undo).
+  A layout saved by an earlier version is no longer used.
+- **History** shows the graph over the whole window. Pick a commit and the
+  graph moves aside for its message, files and diff; × brings it back.
+- **Compare** has its two pickers on the page instead of in a dialog, and
+  starts with the checked-out branch against its usual target.
+- **Search** opens the first match by itself, with the commit around it.
+- Commits of a review open inside the review.
+- Conflicts open in the merge editor right on the Changes page.
+- A bar over every diff names the file and steps to the previous / next one.
+  It can stage, unstage or discard the file, or mark it viewed in a review.
+- A new look: graphite greys with the logo's violet, panels as rounded cards,
+  the Inter font, author initials, a smoother graph, clearer empty pages.
+  Text colours meet WCAG AA contrast in both themes.
+
+### Fixed
+- After staging a file, the next one is selected, not the one before it.
+- The Accept buttons of the merge editor no longer show code through them.
+- A review's diff no longer names an unrelated branch that happens to sit at
+  the merge base.
+
 ### Added
-- **Branch Review** pane (activity bar): the checked-out branch against a
+- **Branch Review** (the Review page): the checked-out branch against a
   target branch you pick (local or remote), from their merge base like a
   pull request. **Commits** lists what the branch adds (hash, title,
   description, author, date; click one to open it); **Diff** has the changed

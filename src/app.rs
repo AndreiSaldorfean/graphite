@@ -1,14 +1,14 @@
-//! The window: an activity bar, dockable panes (source control, graph,
-//! stashes, diff, settings) and a status bar, like VS Code's workbench.
-//! This file holds the state and the git side; `ui::panes` draws the panes.
+//! The window: a bar with the pages (changes, history, review, compare,
+//! stashes, search, settings), the page itself, and a status bar. A page has
+//! all its task needs, so nothing has to be opened beside it.
+//! This file holds the state and the git side; `ui::pages` lays the pages
+//! out and `ui::panes` draws what's in them.
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use eframe::egui::{self, Id, WidgetText};
-use egui_dock::{DockArea, DockState, NodeIndex, NodePath, SurfaceIndex, TabViewer};
+use eframe::egui;
 use git2::Oid;
-use serde::{Deserialize, Serialize};
 
 use crate::buffer::{Buffer, Lines};
 use crate::diff::analysis::{Analyses, Source, State as Analysis};
@@ -16,7 +16,7 @@ use crate::diff::view::{DiffKind, DiffView, Request};
 use crate::graph;
 use crate::repo::{ChangedFile, Commit, LocalStatus, Ref, Repo, Stash, Version};
 use crate::settings::{FileView, Fonts, Settings, Theme};
-use crate::ui::theme;
+use crate::ui::{layout::Sizes, theme};
 
 const HISTORY_LIMIT: usize = 5000;
 /// commits listed per side of a comparison
@@ -24,22 +24,48 @@ const COMPARE_LOG: usize = 1000;
 /// re-run tree-diff this long after the last keystroke
 const REANALYSE_AFTER: Duration = Duration::from_millis(200);
 
-/// The dockable panes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
-pub enum Tab {
+/// The pages, in the order the bar shows them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Page {
+    /// staged, unstaged and conflicted files, with their diff or merge editor
     Changes,
-    /// the files of the commit (or stash) picked in the graph
-    Commit,
-    Graph,
-    Stashes,
-    Diff,
-    Settings,
-    /// the merge editor for a conflicted file
-    Merge,
-    /// text searched across the history
-    Search,
+    /// the commit graph, and the commit picked in it
+    History,
     /// the checked-out branch against a target, like a pull request
     Review,
+    /// two branches, tags or commits against each other
+    Compare,
+    Stashes,
+    /// text searched across the history
+    Search,
+    Settings,
+}
+
+impl Page {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "changes" => Page::Changes,
+            "history" => Page::History,
+            "review" => Page::Review,
+            "compare" => Page::Compare,
+            "stashes" => Page::Stashes,
+            "search" => Page::Search,
+            "settings" => Page::Settings,
+            _ => return None,
+        })
+    }
+}
+
+/// What a page was showing when it was left, to find it that way again.
+#[derive(Default)]
+struct Place {
+    commit: Option<Oid>,
+    files: Vec<ChangedFile>,
+    file: Option<FileSel>,
+    order: Vec<FileSel>,
+    picked: HashSet<FileSel>,
+    /// the diff's cursor: (side, line)
+    cursor: Option<(usize, usize)>,
 }
 
 /// Something risky waiting for the user's OK.
@@ -73,12 +99,6 @@ pub struct Comparison {
     pub since_base: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Selection {
-    Local,
-    Commit(Oid),
-}
-
 /// A file of the selection, and which diff of it to show.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FileSel {
@@ -94,18 +114,21 @@ pub struct State {
     pub refs: HashMap<Oid, Vec<Ref>>,
     pub stashes: Vec<Stash>,
     pub status: LocalStatus,
-    /// what the graph highlights
-    pub selected: Option<Selection>,
-    /// the commit or stash the Commit pane shows (stays when local changes
-    /// are picked again)
+    pub page: Page,
+    /// the other pages, as they were left
+    places: HashMap<Page, Place>,
+    /// panel sizes the user dragged
+    pub sizes: Sizes,
+    /// the logo, once it's on the GPU
+    pub logo: Option<egui::TextureHandle>,
+    /// this page's commit or stash (its files are in `files`)
     pub commit: Option<Oid>,
-    /// the Commit pane's files in the order shown
-    pub commit_order: Vec<FileSel>,
-    /// the Commit pane compares two revisions instead
+    /// what the Compare page compares
     pub compare: Option<Comparison>,
-    /// the compare dialog: its fields (base, compare), open?, base mode
+    /// refs may have moved since: compare again when the page is opened
+    compare_stale: bool,
+    /// the Compare page's pickers (base, compare), and its base mode
     pub compare_inputs: [String; 2],
-    pub compare_open: bool,
     pub compare_since_base: bool,
     /// a commit picked with "Select for Compare"
     pub compare_mark: Option<Oid>,
@@ -116,7 +139,7 @@ pub struct State {
     pub compare_open_commits: HashMap<Oid, Vec<ChangedFile>>,
     /// merge editors of conflicted files (kept while switching files)
     pub merges: HashMap<String, crate::merge::editor::MergeEditor>,
-    /// the file the merge editor shows
+    /// the conflicted file the Changes page shows, in the merge editor
     pub merge_path: Option<String>,
     /// a merge / rebase / cherry-pick / revert in progress
     pub operation: Option<crate::repo::Operation>,
@@ -125,7 +148,7 @@ pub struct State {
     /// commits replayed after it, already pushed), read once when it opens:
     /// walking the history every frame froze the window on big repos
     pub remove_info: Option<(Oid, String, usize, bool)>,
-    /// files of the selected commit
+    /// files of this page's commit, stash or comparison
     pub files: Vec<ChangedFile>,
     pub file: Option<FileSel>,
     pub analyses: Analyses,
@@ -155,9 +178,8 @@ pub struct State {
     pub focus_notice: Option<String>,
     /// open the picker on the first frame (screenshots)
     pub open_picker: bool,
-    /// a pane to bring to the front after this frame
-    pub show: Option<Tab>,
-    pub reset_layout: bool,
+    /// scroll the graph to the picked commit (its rows changed height)
+    pub reveal_commit: bool,
     window_focused: bool,
     shot: Option<crate::devshot::Shot>,
     pub blames: crate::blame::Blames,
@@ -178,45 +200,20 @@ pub struct State {
 }
 
 pub struct App {
-    dock: DockState<Tab>,
     state: State,
     /// settings the fonts / theme were last set up for
     applied: Option<Settings>,
-    saved_layout: String,
-    layout_checked: Instant,
+    saved_sizes: Sizes,
     /// don't touch the user's config (screenshots)
     ephemeral: bool,
 }
 
-/// Splits a pane to put new tabs beside it.
-type SplitFn = fn(&mut egui_dock::Tree<Tab>, NodeIndex, Vec<Tab>) -> [NodeIndex; 2];
-
-fn tab_named(name: &str) -> Option<Tab> {
-    Some(match name {
-        "changes" => Tab::Changes,
-        "commit" => Tab::Commit,
-        "graph" => Tab::Graph,
-        "stashes" => Tab::Stashes,
-        "diff" => Tab::Diff,
-        "settings" => Tab::Settings,
-        "merge" => Tab::Merge,
-        "search" => Tab::Search,
-        "review" => Tab::Review,
-        _ => return None,
-    })
+/// The old side of a pull request's diff.
+pub fn merge_base_label(base: Oid, target: &str) -> String {
+    format!("{} · where it left {target}", &base.to_string()[..8])
 }
 
-fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Diff]);
-    let surface = dock.main_surface_mut();
-    // fractions are the share of the left / top pane
-    let [diff, side] = surface.split_left(NodeIndex::root(), 0.24, vec![Tab::Changes]);
-    // local changes on top, the picked commit's files below, then stashes
-    let [_, commit] = surface.split_below(side, 0.48, vec![Tab::Commit]);
-    surface.split_below(commit, 0.68, vec![Tab::Stashes]);
-    surface.split_above(diff, 0.32, vec![Tab::Graph]);
-    dock
-}
+const SIZES_FILE: &str = "panels.json";
 
 impl App {
     pub fn new(repo: Repo) -> Self {
@@ -257,7 +254,7 @@ impl App {
             settings.subpixel_positioning = t.contains("subpixel");
             settings.text_contrast = !t.contains("flat");
         }
-        let dock = if ephemeral { None } else { crate::settings::load_json::<DockState<Tab>>("layout.json") }.unwrap_or_else(default_layout);
+        let sizes: Sizes = if ephemeral { None } else { crate::settings::load_json(SIZES_FILE) }.unwrap_or_default();
         let analyses = Analyses::new(repo.git_dir());
         let review = crate::review::Review::new(repo.git_dir());
         let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
@@ -269,12 +266,14 @@ impl App {
             refs: HashMap::new(),
             stashes: Vec::new(),
             status: LocalStatus::default(),
-            selected: None,
+            page: Page::History,
+            places: HashMap::new(),
+            sizes: sizes.clone(),
+            logo: None,
             commit: None,
-            commit_order: Vec::new(),
             compare: None,
+            compare_stale: false,
             compare_inputs: [String::new(), String::new()],
-            compare_open: false,
             compare_since_base: true,
             compare_mark: None,
             compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
@@ -302,8 +301,7 @@ impl App {
             focus_query: String::new(),
             focus_notice: None,
             open_picker: false,
-            show: env("GRAPHITE_SHOW").and_then(|t| tab_named(&t)),
-            reset_layout: false,
+            reveal_commit: false,
             window_focused: true,
             shot,
             blames: crate::blame::Blames::new(repo_workdir),
@@ -322,9 +320,11 @@ impl App {
             state.open_picker = true;
         }
         state.reload();
-        state.select_from_env();
+        state.refresh_local();
+        let page = env("GRAPHITE_SHOW").and_then(|p| Page::named(&p));
+        state.open_first_page(page);
         // screenshots: ask to remove these files from the shown commit
-        if let (Some(paths), Some(Selection::Commit(id))) = (env("GRAPHITE_REMOVE"), state.selected) {
+        if let (Some(paths), Some(id)) = (env("GRAPHITE_REMOVE"), state.commit) {
             state.confirm = Some(Confirm::RemoveFromCommit { target: id, removals: paths.split(',').map(|p| crate::repo::Removal::File(p.to_string())).collect() });
         }
         // screenshots: open the merge editor / a comparison
@@ -372,6 +372,7 @@ impl App {
         }
         // screenshots: the Branch Review's "commits" or "diff" tab, the AI chat
         if let Some(sub) = env("GRAPHITE_REVIEW") {
+            state.go(Page::Review);
             state.review.sub = match sub.as_str() {
                 "commits" => crate::review::Sub::Commits,
                 "notes" => crate::review::Sub::Notes,
@@ -387,10 +388,6 @@ impl App {
                 state.review.jump_to(id);
             }
         }
-        if env("GRAPHITE_COMPARE_DIALOG").is_some() {
-            state.compare_open = true;
-            state.compare_inputs = ["main".into(), "feat".into()];
-        }
         // screenshots: ask to amend the staged changes into this commit
         if let Some(rev) = env("GRAPHITE_AMEND")
             && let Ok(id) = state.repo.resolve(&rev)
@@ -403,15 +400,7 @@ impl App {
             state.picked = files.iter().cloned().collect();
             state.confirm_discard = Some(files);
         }
-        // screenshots: start with some panes closed
-        let mut dock = dock;
-        for name in env("GRAPHITE_CLOSE").unwrap_or_default().split(',') {
-            if let Some(path) = tab_named(name).and_then(|t| dock.find_tab(&t)) {
-                dock.remove_tab(path);
-            }
-        }
-        let saved_layout = serde_json::to_string(&dock).unwrap_or_default();
-        Self { dock, state, applied: None, saved_layout, layout_checked: Instant::now(), ephemeral }
+        Self { state, applied: None, saved_sizes: sizes, ephemeral }
     }
 
     /// Fonts, theme and widget spacing, when the settings changed.
@@ -433,8 +422,9 @@ impl App {
         }
         ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-            style.spacing.button_padding = egui::vec2(8.0, 3.0);
-            style.spacing.interact_size.y = 24.0;
+            style.spacing.button_padding = egui::vec2(10.0, 4.0);
+            style.spacing.interact_size.y = 26.0;
+            style.spacing.window_margin = egui::Margin::same(18);
         });
         ctx.set_theme(match s.theme {
             Theme::Dark => egui::ThemePreference::Dark,
@@ -447,61 +437,12 @@ impl App {
         self.applied = Some(s.clone());
     }
 
-    /// Saves the pane layout when it changed (checked every few seconds).
-    fn save_layout(&mut self) {
-        if self.ephemeral || self.layout_checked.elapsed() < Duration::from_secs(2) {
-            return;
+    /// Saves the panel sizes once a drag is over.
+    fn save_sizes(&mut self, ctx: &egui::Context) {
+        if !self.ephemeral && self.state.sizes != self.saved_sizes && !ctx.input(|i| i.pointer.any_down()) {
+            self.saved_sizes = self.state.sizes.clone();
+            crate::settings::save_json(SIZES_FILE, &self.saved_sizes);
         }
-        self.layout_checked = Instant::now();
-        if let Ok(text) = serde_json::to_string(&self.dock)
-            && text != self.saved_layout
-        {
-            crate::settings::save_json("layout.json", &self.dock);
-            self.saved_layout = text;
-        }
-    }
-
-    /// Brings `tab` to the front, opening it again if it was closed: next to
-    /// its kind of pane if one is open, else where the default layout has it.
-    fn show_tab(&mut self, tab: Tab) {
-        if let Some(path) = self.dock.find_tab(&tab) {
-            let _ = self.dock.set_active_tab(path);
-            self.dock.set_focused_node_and_surface(path.node_path());
-            return;
-        }
-        let main = SurfaceIndex::main();
-        let find = |dock: &DockState<Tab>, tabs: &[Tab]| tabs.iter().find_map(|t| dock.find_tab(t).filter(|p| p.surface == main));
-        let (siblings, anchor, split): (&[Tab], &[Tab], SplitFn) = match tab {
-            // editors: stack with the other editor, else below the graph
-            Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review => (&[Tab::Diff, Tab::Merge, Tab::Review, Tab::Settings], &[Tab::Graph], |t, n, tabs| t.split_below(n, 0.32, tabs)),
-            Tab::Changes | Tab::Stashes | Tab::Search => (&[Tab::Changes, Tab::Search, Tab::Stashes], &[], |t, n, tabs| t.split_left(n, 0.24, tabs)),
-            // never stacked over local changes: below them, so both show
-            Tab::Commit => (&[], &[Tab::Changes, Tab::Stashes], |t, n, tabs| t.split_below(n, 0.5, tabs)),
-            Tab::Graph => (&[], &[Tab::Diff, Tab::Settings], |t, n, tabs| t.split_above(n, 0.32, tabs)),
-        };
-        if let Some(path) = find(&self.dock, siblings) {
-            self.dock.set_focused_node_and_surface(path.node_path());
-            self.dock.push_to_focused_leaf(tab);
-            return;
-        }
-        if self.dock.main_surface().tabs().next().is_none() {
-            self.dock.push_to_first_leaf(tab);
-            return;
-        }
-        let node = find(&self.dock, anchor).map(|p| p.node);
-        let surface = self.dock.main_surface_mut();
-        let [_, new] = match node {
-            Some(n) => split(surface, n, vec![tab]),
-            // nothing to sit next to: a column on the right (editors, graph) or left
-            None if matches!(tab, Tab::Changes | Tab::Stashes | Tab::Commit | Tab::Search) => surface.split_left(NodeIndex::root(), 0.24, vec![tab]),
-            None => surface.split_right(NodeIndex::root(), 0.3, vec![tab]),
-        };
-        self.dock.set_focused_node_and_surface(NodePath { surface: main, node: new });
-    }
-
-    /// Panes in front in their group.
-    fn visible_tabs(&self) -> Vec<Tab> {
-        self.dock.iter_leaves().filter_map(|(_, leaf)| leaf.tabs().get(leaf.active.0).copied()).collect()
     }
 }
 
@@ -532,71 +473,139 @@ impl State {
         self.error = result.err().map(|e| e.to_string());
     }
 
-    fn select_from_env(&mut self) {
-        let Some((commit, file)) = self.shot.as_ref().map(|s| (s.commit.clone(), s.file.clone())) else {
-            // start where the work is: local changes if there are any
-            if !self.status.staged.is_empty() || !self.status.unstaged.is_empty() {
-                self.select(Selection::Local);
-            } else if let Some(c) = self.commits.first() {
-                self.select(Selection::Commit(c.id));
+    /// The page to start on: where the work is, or what a screenshot asks for.
+    fn open_first_page(&mut self, wanted: Option<Page>) {
+        let dirty = !(self.status.staged.is_empty() && self.status.unstaged.is_empty() && self.status.conflicted.is_empty());
+        let shot = self.shot.as_ref().map(|s| (s.commit.clone(), s.file.clone()));
+        let (commit, file) = shot.unwrap_or_default();
+        self.go(wanted.unwrap_or(if commit.as_deref() == Some("local") || (commit.is_none() && dirty) { Page::Changes } else { Page::History }));
+        match commit.as_deref() {
+            Some("local") => {
+                if let Some(f) = file {
+                    let (source, path) = match f.strip_prefix("staged:") {
+                        Some(p) => (Source::Staged, p.to_string()),
+                        None => (Source::Unstaged, f),
+                    };
+                    self.file = Some(FileSel { source, path });
+                }
             }
-            return;
-        };
-        if commit == "local" {
-            self.select(Selection::Local);
-            if let Some(f) = file {
-                let (source, path) = match f.strip_prefix("staged:") {
-                    Some(p) => (Source::Staged, p.to_string()),
-                    None => (Source::Unstaged, f),
-                };
-                self.file = Some(FileSel { source, path });
-            }
-        } else {
-            match self.repo.resolve(&commit) {
+            Some(rev) => match self.repo.resolve(rev) {
                 Ok(id) => {
-                    self.select(Selection::Commit(id));
+                    self.pick_commit(id);
                     if let Some(path) = file {
                         self.file = Some(FileSel { source: Source::Commit(id), path });
                     }
                 }
                 Err(e) => self.error = Some(e.to_string()),
-            }
+            },
+            None => {}
         }
     }
 
-    pub fn select(&mut self, sel: Selection) {
-        if self.selected == Some(sel) {
+    /// Turns to a page, which shows what it did when it was left.
+    pub fn go(&mut self, page: Page) {
+        if page != self.page {
+            let cursor = self.diff.as_ref().map(|(_, d)| d.cursor());
+            self.close_diff();
+            let left = Place {
+                commit: self.commit.take(),
+                files: std::mem::take(&mut self.files),
+                file: self.file.take(),
+                order: std::mem::take(&mut self.order),
+                picked: std::mem::take(&mut self.picked),
+                cursor,
+            };
+            self.places.insert(self.page, left);
+            let back = self.places.remove(&page).unwrap_or_default();
+            self.commit = back.commit;
+            self.files = back.files;
+            self.file = back.file;
+            self.order = back.order;
+            self.picked = back.picked;
+            self.pending_goto = self.file.as_ref().zip(back.cursor).map(|(f, (side, line))| (f.path.clone(), side, line));
+            self.page = page;
+            self.reveal_commit = true;
+        }
+        match page {
+            Page::Changes if self.file.is_none() && self.merge_path.is_none() => self.first_change(),
+            Page::Compare => {
+                if self.compare_inputs.iter().all(String::is_empty) {
+                    // what this branch has over the usual one to merge into
+                    self.compare_inputs = [crate::review::Review::default_target(&self.repo, &self.branch), self.branch.clone()];
+                    self.compare_picked();
+                } else if std::mem::take(&mut self.compare_stale)
+                    && let Some(c) = self.compare.clone()
+                {
+                    self.compare_revs(&c.old_name, &c.new_name, c.since_base);
+                }
+            }
+            Page::Stashes => self.check_stash(),
+            _ => {}
+        }
+    }
+
+    /// Shows the first conflicted or changed file.
+    fn first_change(&mut self) {
+        if let Some(f) = self.status.conflicted.first() {
+            let path = f.path.clone();
+            self.open_merge(&path);
             return;
         }
-        self.selected = Some(sel);
-        match sel {
-            Selection::Local => {
-                self.refresh_local();
-                let first = self.status.unstaged.first().map(|f| (Source::Unstaged, f)).or(self.status.staged.first().map(|f| (Source::Staged, f)));
-                self.file = first.map(|(source, f)| FileSel { source, path: f.path.clone() });
-            }
-            Selection::Commit(id) => self.select_commit_files(id),
+        let first = self.status.unstaged.first().map(|f| (Source::Unstaged, f)).or(self.status.staged.first().map(|f| (Source::Staged, f)));
+        self.file = first.map(|(source, f)| FileSel { source, path: f.path.clone() });
+    }
+
+    /// The Stashes page always has a stash open, if there is one: the first
+    /// one, unless the one shown is still there.
+    fn check_stash(&mut self) {
+        if self.commit.is_some_and(|id| self.stashes.iter().any(|s| s.id == id)) {
+            return;
         }
+        self.close_commit();
+        if let Some(s) = self.stashes.first() {
+            self.pick_commit(s.id);
+        }
+    }
+
+    /// Opens a commit on the History page.
+    pub fn show_in_history(&mut self, id: Oid) {
+        self.go(Page::History);
+        if self.graph_focus.is_some() && !self.commits.iter().any(|c| c.id == id) {
+            self.focus_graph(None);
+        }
+        self.pick_commit(id);
+        self.reveal_commit = true;
+    }
+
+    /// Back to the page's list alone.
+    pub fn close_commit(&mut self) {
+        self.close_diff();
+        self.commit = None;
+        self.files.clear();
+        self.file = None;
+        self.picked.clear();
+        self.reveal_commit = true;
     }
 
     /// Opens a commit's diff of `path` with the cursor on `line` of `side`
     /// (0: before, 1: after), e.g. from a search result.
     pub fn open_at(&mut self, id: Oid, path: &str, side: usize, line: usize) {
-        self.select(Selection::Commit(id));
-        if self.commit != Some(id) {
-            self.select_commit_files(id);
-        }
+        self.pick_commit(id);
         self.file = Some(FileSel { source: Source::Commit(id), path: path.to_string() });
         self.pending_goto = Some((path.to_string(), side, line));
-        self.show = Some(Tab::Diff);
     }
 
-    /// The Commit pane shows `id`'s files (leaving any comparison).
-    pub fn select_commit_files(&mut self, id: Oid) {
+    /// This page shows commit (or stash) `id`: its files, the first one open.
+    pub fn pick_commit(&mut self, id: Oid) {
+        if self.commit == Some(id) {
+            return;
+        }
         match self.repo.changed_files(id) {
             Ok(files) => {
+                // the list makes room for the commit
+                self.reveal_commit |= self.commit.is_none();
                 self.commit = Some(id);
-                self.compare = None;
+                self.picked.clear();
                 self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
                 self.files = files;
             }
@@ -604,10 +613,12 @@ impl State {
         }
     }
 
-    /// Opens a file's diff (and brings the diff pane to the front).
+    /// Opens a file's diff.
     pub fn open(&mut self, sel: FileSel) {
+        if self.page == Page::Changes {
+            self.merge_path = None;
+        }
         self.file = Some(sel);
-        self.show = Some(Tab::Diff);
     }
 
     /// Unsaved working-tree text, for analyses of local changes.
@@ -669,8 +680,20 @@ impl State {
         self.refresh_local();
     }
 
-    /// Shows the comparison in the Commit pane.
+    /// Compares the two picked revisions, once both name one.
+    pub fn compare_picked(&mut self) {
+        let [a, b] = self.compare_inputs.clone();
+        if !a.is_empty() && !b.is_empty() {
+            self.compare_revs(&a, &b, self.compare_since_base);
+        }
+    }
+
+    /// Shows a comparison on the Compare page.
     pub fn start_compare(&mut self, c: Comparison) {
+        self.compare_inputs = [c.old_name.clone(), c.new_name.clone()];
+        self.compare_since_base = c.since_base;
+        self.compare_stale = false;
+        self.go(Page::Compare);
         // git log both ways between the two tips (not the merge base)
         let old_tip = self.repo.resolve(&c.old_name).unwrap_or(c.old);
         let log = |a: Oid, b: Oid| self.repo.log_between(a, b, COMPARE_LOG).unwrap_or_default();
@@ -680,10 +703,14 @@ impl State {
         }
         match self.repo.compare_files(c.old, c.new) {
             Ok(files) => {
-                self.file = files.first().map(|f| FileSel { source: Source::Compare(c.old, c.new), path: f.path.clone() });
+                let source = Source::Compare(c.old, c.new);
+                // comparing again keeps the open file
+                let same = self.file.as_ref().is_some_and(|s| s.source == source && files.iter().any(|f| f.path == s.path));
+                if !same {
+                    self.file = files.first().map(|f| FileSel { source, path: f.path.clone() });
+                }
                 self.files = files;
                 self.compare = Some(c);
-                self.show = Some(Tab::Commit);
             }
             Err(e) => self.error = Some(format!("comparing: {e:#}")),
         }
@@ -726,7 +753,10 @@ impl State {
             }
         }
         self.merge_path = Some(path.to_string());
-        self.show = Some(Tab::Merge);
+        self.go(Page::Changes);
+        self.close_diff();
+        self.file = None;
+        self.picked.clear();
     }
 
     fn save_merge(&mut self, path: &str) -> anyhow::Result<()> {
@@ -755,7 +785,7 @@ impl State {
             Some(n) => self.open_merge(&n),
             None => {
                 self.merge_path = None;
-                self.show = Some(Tab::Changes);
+                self.first_change();
             }
         }
     }
@@ -763,8 +793,6 @@ impl State {
     /// The merge editor pane.
     pub fn merge_ui(&mut self, ui: &mut egui::Ui) {
         let Some(path) = self.merge_path.clone() else {
-            let text = if self.status.conflicted.is_empty() { "No conflicts. When a merge, rebase or cherry-pick stops on conflicts, open a conflicted file from Source Control to resolve it here." } else { "Pick a conflicted file in Source Control (MERGE CHANGES)." };
-            crate::ui::panes::placeholder(ui, text);
             return;
         };
         let Some(m) = self.merges.get_mut(&path) else {
@@ -842,7 +870,7 @@ impl State {
                 match result {
                     Ok(false) => self.error = None,
                     Ok(true) => {
-                        self.show = Some(Tab::Changes);
+                        self.go(Page::Changes);
                         if let Some(first) = self.status.conflicted.first().map(|f| f.path.clone()) {
                             self.open_merge(&first);
                         }
@@ -866,9 +894,11 @@ impl State {
             Ok(new) => {
                 self.error = None;
                 self.reload_all();
-                self.selected = Some(Selection::Commit(new));
-                self.select_commit_files(new);
-                self.show = Some(Tab::Commit);
+                // the comparison lists the commit too: show it by itself
+                if self.page == Page::Compare {
+                    self.go(Page::History);
+                }
+                self.pick_commit(new);
             }
             Err(e) => self.error = Some(format!("removing from the commit: {e:#}")),
         }
@@ -897,14 +927,22 @@ impl State {
     pub fn amend(&mut self, plan: &crate::repo::AmendPlan) {
         let result = self.repo.amend_into(plan);
         self.error = result.err().map(|e| format!("amending: {e:#}"));
-        let was_local = self.commit.is_none();
+        let shown = self.commit.is_some();
         self.reload_all();
         // the commit got a new id: show it (it's HEAD, or as many below it)
-        if self.error.is_none() && !was_local
+        if self.error.is_none() && shown
             && let Ok(id) = self.repo.resolve(&format!("HEAD~{}", plan.rewrites))
         {
-            self.select(Selection::Commit(id));
+            self.pick_commit(id);
         }
+    }
+
+    /// Stages files, then shows the one that moves up into row `at`.
+    pub fn stage_and_advance(&mut self, paths: &[String], at: Option<usize>) {
+        let before = self.status.staged.len();
+        self.stage_files(paths);
+        // staged files are listed first, so the rows below them shift
+        self.pending_row = at.map(|i| i + self.status.staged.len().saturating_sub(before));
     }
 
     pub fn unstage_files(&mut self, paths: &[String]) {
@@ -985,7 +1023,7 @@ impl State {
     /// unsaved edits once typing pauses.
     pub fn diff_ui(&mut self, ui: &mut egui::Ui) {
         let Some(sel) = self.file.clone() else {
-            crate::ui::panes::placeholder(ui, "Select a commit, a stash or local changes");
+            crate::ui::panes::placeholder(ui, "Pick a file to see its changes.");
             return;
         };
         if self.diff.as_ref().is_some_and(|(s, _)| *s != sel) {
@@ -1022,6 +1060,11 @@ impl State {
             let mut view = DiffView::new(views, idx, kind, worktree);
             if let Source::Commit(id) = sel.source {
                 view.removable = !self.stashes.iter().any(|s| s.id == id) && self.repo.in_head_history(id);
+            }
+            if let Source::Compare(..) = sel.source
+                && let Some(c) = &self.compare
+            {
+                view.labels = Some([if c.since_base { merge_base_label(c.old, &c.old_name) } else { c.old_name.clone() }, c.new_name.clone()]);
             }
             self.diff = Some((sel.clone(), view));
         }
@@ -1110,6 +1153,10 @@ impl State {
             }
             self.refresh_local();
         }
+        self.compare_stale = true;
+        if self.page == Page::Stashes {
+            self.check_stash();
+        }
     }
 
     /// Shows only the history of `rev` in the graph (None: all branches).
@@ -1127,86 +1174,17 @@ impl State {
         self.analyses.clear();
         self.reload();
         self.refresh_local();
-        // the shown commit again (it may have been rewritten away)
-        if let Some(c) = self.compare.clone() {
-            self.start_compare(c);
-        } else if let Some(id) = self.commit
-            && let Ok(files) = self.repo.changed_files(id)
+        // branches may have moved: compare again, now or when the page opens
+        if self.page == Page::Compare
+            && let Some(c) = self.compare.clone()
         {
-            self.files = files;
+            self.compare_revs(&c.old_name, &c.new_name, c.since_base);
+        } else {
+            self.compare_stale = true;
         }
-    }
-}
-
-impl TabViewer for State {
-    type Tab = Tab;
-
-    fn id(&mut self, tab: &mut Tab) -> Id {
-        Id::unique(("graphite-tab", *tab))
-    }
-
-    fn title(&mut self, tab: &mut Tab) -> WidgetText {
-        match tab {
-            Tab::Changes => "Source Control".into(),
-            Tab::Commit if self.compare.is_some() => "Compare".into(),
-            Tab::Commit => match self.commit {
-                Some(id) if self.stashes.iter().any(|s| s.id == id) => "Stash".into(),
-                Some(id) => format!("Commit {}", &id.to_string()[..7]).into(),
-                None => "Commit".into(),
-            },
-            Tab::Graph => "Graph".into(),
-            Tab::Stashes => "Stashes".into(),
-            Tab::Diff => match &self.diff {
-                // the file type icon, then the title in the tab's own colour
-                Some((sel, d)) => {
-                    use eframe::egui::text::{LayoutJob, TextFormat};
-                    let icon = crate::ui::file_icons::for_path(&sel.path, self.settings.theme != Theme::Light);
-                    let mut job = LayoutJob::default();
-                    let text_font = egui::FontId::proportional(self.settings.ui_font_size);
-                    let icon_format = TextFormat { font_id: crate::ui::file_icons::font(self.settings.ui_font_size + 5.0), color: icon.color.unwrap_or(egui::Color32::PLACEHOLDER), valign: egui::Align::Center, ..Default::default() };
-                    job.append(&icon.glyph.to_string(), 0.0, icon_format);
-                    let text_format = TextFormat { font_id: text_font, color: egui::Color32::PLACEHOLDER, valign: egui::Align::Center, ..Default::default() };
-                    job.append(&d.title(), 4.0, text_format);
-                    job.into()
-                }
-                None => "Diff".into(),
-            },
-            Tab::Settings => "Settings".into(),
-            Tab::Search => "Search History".into(),
-            Tab::Review => match self.review.open_tasks() {
-                0 => "Branch Review".into(),
-                n => format!("Branch Review · {n} task{}", if n == 1 { "" } else { "s" }).into(),
-            },
-            Tab::Merge => match self.merge_path.as_ref().and_then(|p| self.merges.get(p)) {
-                Some(m) => m.title().into(),
-                None => "Merge".into(),
-            },
+        if self.page == Page::Stashes {
+            self.check_stash();
         }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
-        let c = theme::Colors::of(ui);
-        let bg = if matches!(tab, Tab::Diff | Tab::Settings | Tab::Merge | Tab::Review) { c.editor_bg } else { c.sidebar_bg };
-        ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
-        match tab {
-            Tab::Changes => self.changes_ui(ui),
-            Tab::Commit => self.commit_ui(ui),
-            Tab::Graph => self.graph_ui(ui),
-            Tab::Stashes => self.stashes_ui(ui),
-            Tab::Diff => self.diff_ui(ui),
-            Tab::Settings => self.settings_ui(ui),
-            Tab::Merge => self.merge_ui(ui),
-            Tab::Search => self.search_ui(ui),
-            Tab::Review => self.review_ui(ui),
-        }
-    }
-
-    fn is_closeable(&self, _tab: &Tab) -> bool {
-        true
-    }
-
-    fn scroll_bars(&self, _tab: &Tab) -> [bool; 2] {
-        [false, false]
     }
 }
 
@@ -1237,34 +1215,139 @@ impl eframe::App for App {
             s.reload_all();
         }
 
-        let visible = self.visible_tabs();
-        let mut clicked = None;
-        egui::Panel::bottom("status").exact_size(22.0).resizable(false).frame(egui::Frame::NONE).show(ui, |ui| self.state.status_bar(ui));
-        egui::Panel::left("activity").exact_size(48.0).resizable(false).frame(egui::Frame::NONE).show(ui, |ui| {
-            clicked = crate::ui::panes::activity_bar(ui, &visible);
-        });
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            DockArea::new(&mut self.dock)
-                .id(Id::unique("graphite-dock"))
-                .style(theme::dock_style(ui.style()))
-                .show_leaf_collapse_buttons(false)
-                .show_leaf_close_all_buttons(false)
-                .show_inside(ui, &mut self.state);
-        });
+        // Ctrl+1 … Ctrl+7, before the diff view sees the keys
+        for (i, &(page, ..)) in crate::ui::pages::PAGES.iter().enumerate() {
+            let key = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7][i];
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
+                s.go(page);
+            }
+        }
+        s.window_ui(ui);
 
         self.state.confirm_discard_ui(&ctx);
         self.state.confirm_amend_ui(&ctx);
         self.state.confirm_ui(&ctx);
-        self.state.compare_dialog(&ctx);
-        if let Some(tab) = clicked.or(self.state.show.take()) {
-            self.show_tab(tab);
-        }
-        if std::mem::take(&mut self.state.reset_layout) {
-            self.dock = default_layout();
-        }
+        let busy = self.state.analyses.busy();
         if let Some(shot) = &mut self.state.shot {
-            shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d));
+            shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }
-        self.save_layout();
+        self.save_sizes(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let ok = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A repository with two commits, a branch, a stash and a local change.
+    fn sample(name: &str) -> (std::path::PathBuf, State) {
+        let dir = std::env::temp_dir().join(format!("graphite-pages-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        for (text, message) in [("one\n", "first"), ("two\n", "second")] {
+            fs::write(dir.join("a.txt"), text).unwrap();
+            fs::write(dir.join("b.txt"), text).unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", message]);
+        }
+        git(&dir, &["branch", "old", "HEAD~1"]);
+        fs::write(dir.join("a.txt"), "stashed\n").unwrap();
+        git(&dir, &["stash", "-q"]);
+        fs::write(dir.join("b.txt"), "local\n").unwrap();
+        let state = App::new(Repo::open(dir.to_str().unwrap()).unwrap()).state;
+        (dir, state)
+    }
+
+    #[test]
+    fn pages_keep_what_they_showed() {
+        let (dir, mut s) = sample("keep");
+        // local changes: that's where the work is
+        assert_eq!(s.page, Page::Changes);
+        let local = FileSel { source: Source::Unstaged, path: "b.txt".into() };
+        assert_eq!(s.file.as_ref(), Some(&local));
+
+        // a commit's second file, then away and back
+        s.go(Page::History);
+        assert!(s.commit.is_none() && s.file.is_none());
+        let head = s.repo.resolve("HEAD").unwrap();
+        s.pick_commit(head);
+        let picked = FileSel { source: Source::Commit(head), path: "b.txt".into() };
+        s.open(picked.clone());
+        s.go(Page::Changes);
+        assert_eq!(s.file.as_ref(), Some(&local));
+        s.go(Page::History);
+        assert_eq!((s.commit, s.file.as_ref(), s.files.len()), (Some(head), Some(&picked), 2));
+
+        // the first stash opens by itself, and leaves the history alone
+        s.go(Page::Stashes);
+        assert_eq!(s.commit, Some(s.stashes[0].id));
+        assert_eq!(s.files.len(), 1);
+        s.go(Page::History);
+        assert_eq!(s.commit, Some(head));
+        s.close_commit();
+        assert!(s.commit.is_none() && s.file.is_none() && s.files.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staging_moves_on_to_the_next_file() {
+        let (dir, mut s) = sample("stage");
+        for f in ["c.txt", "d.txt"] {
+            fs::write(dir.join(f), "new\n").unwrap();
+        }
+        s.refresh_local();
+        // rows: b, c, d; staging c leaves d in its place, a row further down
+        s.stage_and_advance(&["c.txt".into()], Some(1));
+        let rows: Vec<&str> = s.status.staged.iter().chain(&s.status.unstaged).map(|f| f.path.as_str()).collect();
+        assert_eq!(rows, ["c.txt", "b.txt", "d.txt"]);
+        assert_eq!(s.pending_row.map(|i| rows[i]), Some("d.txt"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn comparing_opens_its_page() {
+        let (dir, mut s) = sample("compare");
+        s.go(Page::History);
+        let head = s.repo.resolve("HEAD").unwrap();
+        s.pick_commit(head);
+        s.compare_revs("old", "main", true);
+        assert_eq!(s.page, Page::Compare);
+        assert_eq!(s.compare_inputs, ["old", "main"]);
+        assert_eq!(s.files.len(), 2);
+        // another file stays open when the refs are read again
+        let second = FileSel { path: "b.txt".into(), ..s.file.clone().unwrap() };
+        s.open(second.clone());
+        s.reload_all();
+        assert_eq!(s.file.as_ref(), Some(&second));
+        // a compared commit opens on the History page
+        s.show_in_history(s.repo.resolve("old").unwrap());
+        assert_eq!((s.page, s.commit), (Page::History, s.repo.resolve("old").ok()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conflicts_open_in_the_merge_editor() {
+        let (dir, _) = sample("conflict");
+        git(&dir, &["checkout", "-q", "-f", "-b", "side", "old"]);
+        fs::write(dir.join("a.txt"), "side\n").unwrap();
+        git(&dir, &["commit", "-qam", "side"]);
+        git(&dir, &["checkout", "-q", "main"]);
+        let mut s = App::new(Repo::open(dir.to_str().unwrap()).unwrap()).state;
+        s.go(Page::History);
+        s.confirmed(Confirm::MergeBranch("side".into()));
+        assert_eq!((s.page, s.merge_path.as_deref()), (Page::Changes, Some("a.txt")));
+        // resolved: the page moves on to what's left to look at
+        s.resolve_merge("a.txt");
+        assert!(s.merge_path.is_none());
+        assert_eq!(s.file.as_ref().map(|f| f.source), Some(Source::Staged));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

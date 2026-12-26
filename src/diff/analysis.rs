@@ -138,6 +138,11 @@ impl Analyses {
         updated
     }
 
+    /// Whether an analysis is under way.
+    pub fn busy(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.ready.clear();
         self.failed.clear();

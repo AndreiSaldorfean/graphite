@@ -19,6 +19,18 @@ pub struct Commit {
     pub parents: Vec<Oid>,
 }
 
+impl Commit {
+    fn of(c: &git2::Commit) -> Self {
+        Self {
+            id: c.id(),
+            summary: c.summary().ok().flatten().unwrap_or("").to_owned(),
+            author: c.author().name().unwrap_or("").to_owned(),
+            time: c.time().seconds(),
+            parents: c.parent_ids().collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RefKind {
     /// the checked-out branch
@@ -160,13 +172,7 @@ impl Repo {
         let mut out = Vec::new();
         for id in walk.take(limit) {
             let c = self.git.find_commit(id?)?;
-            out.push(Commit {
-                id: c.id(),
-                summary: c.summary().ok().flatten().unwrap_or("").to_owned(),
-                author: c.author().name().unwrap_or("").to_owned(),
-                time: c.time().seconds(),
-                parents: c.parent_ids().collect(),
-            });
+            out.push(Commit::of(&c));
         }
         Ok(out)
     }
@@ -174,6 +180,11 @@ impl Repo {
     /// A commit's first line.
     pub fn summary(&self, id: Oid) -> Option<String> {
         self.git.find_commit(id).ok()?.summary().ok().flatten().map(str::to_string)
+    }
+
+    /// One commit, if it's there.
+    pub fn commit(&self, id: Oid) -> Option<Commit> {
+        self.git.find_commit(id).ok().map(|c| Commit::of(&c))
     }
 
     /// The checked-out branch (or a short commit id when detached).
@@ -721,13 +732,7 @@ impl Repo {
             total += 1;
             if out.len() < limit {
                 let c = self.git.find_commit(id)?;
-                out.push(Commit {
-                    id,
-                    summary: c.summary().ok().flatten().unwrap_or("").to_owned(),
-                    author: c.author().name().unwrap_or("").to_owned(),
-                    time: c.time().seconds(),
-                    parents: c.parent_ids().collect(),
-                });
+                out.push(Commit::of(&c));
             }
         }
         Ok((out, total))

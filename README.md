@@ -30,6 +30,18 @@ staging, unstaging, discarding, editing and amending.
 
 ## 🚀 Features
 
+Everything is on a page of its own, named in the bar at the top. A page has all
+its task needs on one screen, and is as you left it when you come back:
+
+| Page | What's on it |
+| --- | --- |
+| **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them |
+| **History** | the commit graph; pick a commit for its message, files and diff |
+| **Review** | this branch against the one it would merge into: commits, diff, notes, AI chat |
+| **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
+| **Stashes** | the stashes, each with its files and diff |
+| **Search** | text in the history's changes and messages, each match in its commit |
+
 - Commit graph of all branches; click a commit or a stash to see its changes
 - Side-by-side diffs from tree-diff: moves across and within files, token-level
   highlights, whitespace-only and re-flowed lines marked as such
@@ -45,8 +57,8 @@ staging, unstaging, discarding, editing and amending.
   staged changes into any commit (Shift+A), like lazygit
 - Select several files, stage or **discard** them together (with a
   confirmation)
-- A VS Code-like look: dark and light themes, list or tree views with file
-  type icons, panes you can move, split and close, and a settings pane
+- Dark and light themes, and list or tree views with file type icons. Drag the
+  gap between two panels to resize them
 
 - **Merge editor** for conflicts from a merge, rebase, cherry-pick or revert:
   Incoming and Current side by side, the editable Result below, one-click
@@ -54,7 +66,7 @@ staging, unstaging, discarding, editing and amending.
   Merge (or Continue / Abort). Start a merge from the graph's menu too.
 - **Remove from a commit**: a file or a single change, kept as a local change
   or deleted for good; later commits are replayed on top
-- **Compare** any two branches, tags or commits (Graph → Compare…, or a
+- **Compare** any two branches, tags or commits (the Compare page, or a
   commit's menu), either since they diverged like GitHub or tree against tree
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
@@ -70,7 +82,7 @@ staging, unstaging, discarding, editing and amending.
   leave its own inline notes.
 - Moved code shown as moved whatever the language, within a file or across
   files, also when it changed a little on the way; **⇄ Moved Code** in the
-  graph lists only the commits that move code
+  History lists only the commits that move code
 
 Planned: more lazygit favourites. See the
 [changelog](CHANGELOG.md) for what's in each release.
@@ -86,7 +98,7 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
-| Anywhere | `F5` reload |
+| Anywhere | `Ctrl+1` … `Ctrl+7` go to a page, `F5` reload |
 
 ---
 
@@ -131,4 +143,6 @@ cargo install --path .          # puts `graphite` on your PATH
 
 MIT, see [LICENSE](LICENSE). File type icons are VS Code's
 [Seti](https://github.com/jesseweed/seti-ui) icon theme (MIT, see
-[assets/seti/LICENSE.txt](assets/seti/LICENSE.txt)).
+[assets/seti/LICENSE.txt](assets/seti/LICENSE.txt)). The interface font is
+[Inter](https://rsms.me/inter/) (OFL, see
+[assets/inter/LICENSE.txt](assets/inter/LICENSE.txt)).
