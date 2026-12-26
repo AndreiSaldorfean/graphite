@@ -169,7 +169,14 @@ fn build(dir: &Path, ids: [Oid; 2], views: &Views, wide: bool, cancel: &AtomicBo
         wide,
         ..Default::default()
     };
-    let mut sources = partition(&repo, &trees, views, cancel, &mut result)?;
+    let mut cache = HashMap::new();
+    let mut sources = partition(views, cancel, &mut result, |_, side, path| {
+        let e = trees[side].get_path(Path::new(path)).ok()?;
+        cache
+            .entry((e.id(), crate::syntax::language(path)))
+            .or_insert_with(|| load(&repo, e.id(), path))
+            .clone()
+    })?;
     let mut edges = vec![vec![]; result.items.len()];
     if wide {
         let changed = sources.iter().map(|s| s.path.clone()).collect();
@@ -181,15 +188,42 @@ fn build(dir: &Path, ids: [Oid; 2], views: &Views, wide: bool, cancel: &AtomicBo
     Ok(result)
 }
 
+/// Use the actual diff inputs here. Resolving HEAD or reading the worktree
+/// again would miss index-only changes and unsaved buffers.
+pub(crate) fn raid(views: &Views) -> (Vec<crate::diff::raid::Change>, usize) {
+    let mut result = Overview::default();
+    if !views.files.iter().any(|f| f.language.is_some()) {
+        return (vec![], 0);
+    }
+    let mut budget = 32 * 1024 * 1024;
+    let mut entries = 0;
+    let sources = partition(views, &AtomicBool::new(false), &mut result, |fi, side, path| {
+        let text = crate::diff::raid::snapshot(&views.files[fi], side, MAX_BLOB.min(budget))?;
+        budget -= text.len();
+        if entries >= 250_000 {
+            return None;
+        }
+        let fs = symbols::parse(path, text.as_bytes())?;
+        entries += fs.iter().map(|f| 1 + f.calls.len() + f.accesses.len()).sum::<usize>();
+        if entries > 250_000 {
+            return None;
+        }
+        Some(Arc::new(fs))
+    })
+    .expect("synchronous partition has no cancellation");
+    let mut edges = vec![vec![]; result.items.len()];
+    graph::index(&sources, &mut result, &mut edges);
+    let changes = refactor::classify(&sources, views, &mut result, &mut edges);
+    (changes, result.skipped)
+}
+
 fn partition(
-    repo: &Repository,
-    trees: &[git2::Tree<'_>; 2],
     views: &Views,
     cancel: &AtomicBool,
     result: &mut Overview,
+    mut read: impl FnMut(usize, usize, &str) -> Option<Functions>,
 ) -> anyhow::Result<Vec<Source>> {
     let mut sources = Vec::new();
-    let mut cache = HashMap::new();
 
     for m in &views.map.changes {
         let kind = match m.identical {
@@ -222,12 +256,7 @@ fn partition(
 
             let mut funcs: Functions = Arc::default();
             if symbols::supported(path) {
-                let parsed = trees[side].get_path(Path::new(path)).ok().and_then(|e| {
-                    cache
-                        .entry((e.id(), crate::syntax::language(path)))
-                        .or_insert_with(|| load(repo, e.id(), path))
-                        .clone()
-                });
+                let parsed = read(fi, side, path);
                 if let Some(fs) = parsed {
                     funcs = fs;
                 } else {

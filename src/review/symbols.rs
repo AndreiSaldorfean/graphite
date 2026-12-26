@@ -5,6 +5,7 @@ use tree_sitter::{Node, Parser};
 pub struct Function {
     pub name: String,
     pub qualified: String,
+    pub superclass: Option<String>,
     pub signature: String,
     pub start: usize,
     pub end: usize,
@@ -23,7 +24,7 @@ pub struct Function {
 }
 
 pub fn supported(path: &str) -> bool {
-    matches!(crate::syntax::language(path), Some("rust" | "c"))
+    crate::syntax::language(path).is_some()
 }
 
 fn field<'a>(node: Node<'a>, name: &str, src: &'a [u8]) -> Option<&'a str> {
@@ -32,7 +33,23 @@ fn field<'a>(node: Node<'a>, name: &str, src: &'a [u8]) -> Option<&'a str> {
 
 fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     let name_node = match node.kind() {
-        "function_item" | "const_item" | "static_item" => node.child_by_field_name("name")?,
+        "function_item"
+        | "const_item"
+        | "static_item"
+        | "method_declaration"
+        | "method_definition"
+        | "function_declaration"
+        | "constructor_declaration"
+        | "generator_function_declaration" => node.child_by_field_name("name")?,
+        "function_definition" if node.child_by_field_name("name").is_some() => node.child_by_field_name("name")?,
+        "variable_declarator"
+            if matches!(
+                node.child_by_field_name("value")?.kind(),
+                "arrow_function" | "function_expression"
+            ) =>
+        {
+            node.child_by_field_name("name")?
+        }
         "declaration" if node.parent()?.kind() == "translation_unit" => {
             let mut cursor = node.walk();
             let mut ds = node.children_by_field_name("declarator", &mut cursor);
@@ -70,6 +87,8 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     }
     let body = if global {
         node
+    } else if node.kind() == "variable_declarator" {
+        node.child_by_field_name("value")?.child_by_field_name("body")?
     } else {
         node.child_by_field_name("body")?
     };
@@ -93,10 +112,36 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
         None
     };
     let mut names = vec![name];
+    if let Some(receiver) = field(node, "receiver", src)
+        && let Some(ty) = receiver.trim_matches(['(', ')']).split_whitespace().next_back()
+    {
+        names.push(ty.trim_start_matches('*'));
+    }
+    let mut superclass = None;
     let mut parent = node.parent();
     while let Some(p) = parent {
+        if p.kind() == "class_declaration" && names.len() == 1 {
+            let mut cursor = p.walk();
+            let extends = p
+                .named_children(&mut cursor)
+                .find(|n| matches!(n.kind(), "superclass" | "class_heritage"));
+            superclass = extends
+                .and_then(|n| n.utf8_text(src).ok())
+                .and_then(|s| s.strip_prefix("extends "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c == '_' || c.is_alphanumeric()))
+                .map(str::to_owned);
+        }
         let scope = match p.kind() {
-            "mod_item" | "trait_item" | "function_item" => field(p, "name", src),
+            "mod_item"
+            | "trait_item"
+            | "function_item"
+            | "class_declaration"
+            | "class_definition"
+            | "interface_declaration"
+            | "function_definition"
+            | "function_declaration"
+            | "record_declaration" => field(p, "name", src),
             "impl_item" => field(p, "type", src),
             _ => None,
         };
@@ -114,6 +159,7 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     Some(Function {
         name: name.into(),
         qualified: names.join("::"),
+        superclass,
         signature: std::str::from_utf8(&src[node.start_byte()..body.start_byte()])
             .ok()?
             .trim()
@@ -191,11 +237,7 @@ impl Function {
 }
 
 pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
-    let lang = match crate::syntax::language(path)? {
-        "rust" => tree_sitter_rust::LANGUAGE.into(),
-        "c" => tree_sitter_c::LANGUAGE.into(),
-        _ => return None,
-    };
+    let lang = crate::syntax::grammar(path)?;
     std::str::from_utf8(src).ok()?;
     let mut parser = Parser::new();
     parser.set_language(&lang).ok()?;
@@ -237,14 +279,23 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
                     || parent.kind() == "update_expression";
                 fun.accesses.push((name.into(), node.start_position().row, write));
             }
-        } else if node.kind() == "call_expression"
+        } else if node.kind() == "method_invocation"
+            && let Some(i) = owner
+            && let Some(callee) = node.child_by_field_name("name")
+        {
+            functions[i]
+                .calls
+                .push((callee.utf8_text(src).ok()?.into(), callee.start_position().row));
+        } else if matches!(node.kind(), "call_expression" | "call")
             && let Some(i) = owner
             && let Some(callee) = node.child_by_field_name("function")
         {
             let name = match callee.kind() {
                 "identifier" => callee.utf8_text(src).ok(),
                 "scoped_identifier" => callee.utf8_text(src).ok(),
-                "field_expression" => field(callee, "field", src),
+                "field_expression" | "selector_expression" => field(callee, "field", src),
+                "member_expression" => field(callee, "property", src),
+                "attribute" => field(callee, "attribute", src),
                 _ => None,
             };
             if let Some(n) = name {

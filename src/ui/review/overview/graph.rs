@@ -17,7 +17,7 @@ pub(super) fn show(
 ) {
     let g = &d.graph;
     let Some(&root) = b.history.last() else {
-        ui.label("Choose a Rust or C definition to explore its dependencies.");
+        ui.label("Choose a parsed definition to explore its dependencies.");
         return;
     };
     ui.horizontal_wrapped(|ui| {

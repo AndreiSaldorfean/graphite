@@ -103,7 +103,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
             let mut wide = data.wide;
             if ui
                 .checkbox(&mut wide, "Search unchanged callers")
-                .on_hover_text("Also scan unchanged Rust and C files at the branch head")
+                .on_hover_text("Also scan unchanged files with supported syntax at the branch head")
                 .changed()
             {
                 rescan = Some(wide);

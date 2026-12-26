@@ -1,9 +1,16 @@
 //! Pair only unique candidates. The original source ranges remain separate
 //! so even a wrong hypothesis can be inspected or ignored.
 use super::{Location, Overview, Source, Views};
+use crate::diff::raid::Change;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview, edges: &mut [Vec<usize>]) {
+pub(super) fn classify(
+    sources: &[Source],
+    views: &Views,
+    result: &mut Overview,
+    edges: &mut [Vec<usize>],
+) -> Vec<Change> {
+    let mut operations = Vec::new();
     let items = &mut result.items;
     for m in &views.map.changes {
         items[m.id].mechanical = m.identical == Some(true);
@@ -27,13 +34,19 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
     let mut paired = HashSet::new();
     let mut pairs = Vec::new();
     for [a, b] in exact.values() {
-        let ([(sa, fa, Some(x), u)], [(sb, fb, Some(y), v)]) = (a.as_slice(), b.as_slice()) else {
+        let ([(sa, fa, x, u)], [(sb, fb, y, v)]) = (a.as_slice(), b.as_slice()) else {
             continue;
         };
         if fa.qualified == fb.qualified && sa.path == sb.path {
             continue;
         }
-        if x != y && (items[*x].signatures[1].is_some() || items[*y].signatures[0].is_some()) {
+        // Git may align an unchanged method and show only edits to
+        // surrounding class boundaries. Still index the scope transfer.
+        if let (Some(x), Some(y)) = (*x, *y) {
+            if x != y && (items[x].signatures[1].is_some() || items[y].signatures[0].is_some()) {
+                continue;
+            }
+        } else if sa.path != sb.path || fa.name != fb.name || fa.qualified == fb.qualified {
             continue;
         }
         let clean = fa.declaration.is_some() && fa.declaration == fb.declaration;
@@ -54,6 +67,12 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
             && graph.roots[x].len() == 2
             && let Some(label) = funcs[*a].binding_rename(funcs[*b])
         {
+            operations.push(Change::pair(
+                label.clone(),
+                &graph.nodes[*a].site,
+                &graph.nodes[*b].site,
+                true,
+            ));
             items[x].refactoring = Some(label);
             items[x].mechanical = true;
         }
@@ -83,17 +102,66 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
             }
         }
     }
+    // If both signatures survive except for the declared name, similar
+    // bodies can identify a move with edits even without a visible caller.
+    // Only compare unique candidates, and never hide these edits.
+    for &(a, b, _) in &pairs {
+        paired.extend([a, b]);
+    }
+    let mut signatures = HashMap::<_, [Vec<usize>; 2]>::new();
+    for (i, f) in funcs.iter().enumerate() {
+        let n = &graph.nodes[i];
+        let side = n.site.side;
+        if paired.contains(&i)
+            || f.global
+            || !(24..=8192).contains(&f.body.len())
+            || !n
+                .item
+                .is_some_and(|id| items[id].kind == ["Removed definition", "New definition"][side])
+        {
+            continue;
+        }
+        let Some((before, _)) = &f.declaration else { continue };
+        let Some(suffix) = f.signature.get(before.trim_start().len() + f.name.len()..) else {
+            continue;
+        };
+        signatures
+            .entry((crate::syntax::language(&n.site.path), before.trim_start(), suffix))
+            .or_default()[side]
+            .push(i);
+    }
+    for [old, new] in signatures.values() {
+        if let ([a], [b]) = (old.as_slice(), new.as_slice())
+            && funcs[*a].body != funcs[*b].body
+            && similar::TextDiff::configure()
+                .timeout(std::time::Duration::from_millis(3))
+                .diff_words(&funcs[*a].body, &funcs[*b].body)
+                .ratio()
+                >= 0.8
+        {
+            pairs.push((*a, *b, false));
+        }
+    }
     pairs.sort_unstable();
     for (u, v, clean) in pairs {
         let (a, b) = (&graph.nodes[u], &graph.nodes[v]);
-        let (Some(x), Some(y)) = (a.item, b.item) else { continue };
-        let action = match (a.name != b.name, a.site.path != b.site.path, clean) {
+        let owner = |i: usize| funcs[i].qualified.rsplit("::").nth(1);
+        let moved = a.site.path != b.site.path || owner(u) != owner(v);
+        let action = match (funcs[u].name != funcs[v].name, moved, clean) {
+            (false, true, true) if owner(v).is_some() && funcs[u].superclass.as_deref() == owner(v) => {
+                "Possible pull up"
+            }
+            (false, true, true) if owner(u).is_some() && funcs[v].superclass.as_deref() == owner(u) => {
+                "Possible push down"
+            }
             (true, true, true) => "Move and rename",
             (true, false, true) => "Rename",
             (false, _, true) => "Move",
             _ => "Possible replacement with edits",
         };
         let label = format!("{action} · {} → {}", a.name, b.name);
+        operations.push(Change::pair(label.clone(), &a.site, &b.site, clean));
+        let (Some(x), Some(y)) = (a.item, b.item) else { continue };
         let changes = if clean {
             Vec::new()
         } else {
@@ -145,13 +213,22 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
             }
             let target = &graph.nodes[link.to];
             let Some(t) = target.item else { continue };
-            if items[t].kind != ["Removed definition", "New definition"][side] || items[t].refactoring.is_some() {
+            let introduced = items[t].kind == ["Removed definition", "New definition"][side]
+                || (items[t].movement.is_some()
+                    && places
+                        .get(&(crate::syntax::language(&target.site.path), &target.name))
+                        .is_some_and(|p| p[1 - side].is_empty() && p[side].len() == 1));
+            if !introduced || items[t].refactoring.is_some() {
                 continue;
             }
             for m in &views.map.changes {
                 let (fragment, body) = if side == 1 { (&m.old, &m.new) } else { (&m.new, &m.old) };
                 if fragment.file != other.site.path
-                    || fragment.start <= other.site.start
+                    || fragment.start < other.site.start
+                    // A simultaneous signature edit can grow a Git move
+                    // over the declaration. Require interior lines as well.
+                    || (fragment.start==other.site.start &&
+                        (fragment.end<=fragment.start+1 || body.end<=target.site.start+1))
                     || fragment.end > other.site.end
                     || body.file != target.site.path
                     || body.start < target.site.start
@@ -161,13 +238,21 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
                 }
                 let kind = ["Possible inline", "Possible extraction"][side];
                 items[t].kind = kind;
-                items[t].refactoring = Some(format!("{kind} · {} in {}", target.name, caller.name));
+                let label = format!("{kind} · {} in {}", target.name, caller.name);
+                let mut op = if side == 1 {
+                    Change::pair(label.clone(), &other.site, &caller.site, false)
+                } else {
+                    Change::pair(label.clone(), &caller.site, &other.site, false)
+                };
+                op.companion = Some(target.site.clone());
+                operations.push(op);
+                items[t].refactoring = Some(label);
                 items[t].related.push((
                     "Transferred fragment".into(),
                     Location {
                         path: fragment.file.clone(),
                         side: 1 - side,
-                        start: fragment.start,
+                        start: fragment.start.max(other.site.start + 1),
                         end: fragment.end,
                     },
                 ));
@@ -177,6 +262,22 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
             }
         }
     }
+    for (i, item) in items.iter().enumerate() {
+        if item.kind != "Signature changed" || item.refactoring.is_some() {
+            continue;
+        }
+        let roots = &graph.roots[i];
+        let site = |side| roots.iter().map(|&id| &graph.nodes[id].site).find(|s| s.side == side);
+        if let (Some(old), Some(new)) = (site(0), site(1)) {
+            operations.push(Change::pair(
+                format!("Change signature · {}", item.title),
+                old,
+                new,
+                false,
+            ));
+        }
+    }
+    operations
 }
 
 // Align definitions after masking only the function name. Keep the original
