@@ -96,7 +96,10 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     };
     let start = node.start_byte() - node.start_position().column;
     // Stop at the next non-whitespace byte on packed/minified lines.
-    let declaration = if !global && src[start..node.start_byte()].iter().all(u8::is_ascii_whitespace) {
+    // Where the grammar lost its way, or bytes weren't UTF-8, texts that look
+    // the same may not be: such a function never counts as only renamed.
+    let exact = !node.has_error() && !node.utf8_text(src).ok()?.contains('\u{fffd}');
+    let declaration = if exact && !global && src[start..node.start_byte()].iter().all(u8::is_ascii_whitespace) {
         let tail = &src[node.end_byte()..];
         let len = tail
             .iter()
@@ -112,6 +115,11 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     } else {
         None
     };
+    // A macro call without its semicolon is taken for the start of the type
+    // under it: the function begins after the last blank line instead.
+    let head = &src[node.start_byte()..name_node.start_byte()];
+    let glued = if exact { 0 } else { head.windows(2).rposition(|w| w == b"\n\n").map_or(0, |i| i + 2) };
+    let first_row = node.start_position().row + head[..glued].iter().filter(|&&b| b == b'\n').count();
     let mut names = vec![name];
     if let Some(receiver) = field(node, "receiver", src)
         && let Some(ty) = receiver.trim_matches(['(', ')']).split_whitespace().next_back()
@@ -161,11 +169,11 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
         name: name.into(),
         qualified: names.join("::"),
         superclass,
-        signature: std::str::from_utf8(&src[node.start_byte()..body.start_byte()])
+        signature: std::str::from_utf8(&src[node.start_byte() + glued..body.start_byte()])
             .ok()?
             .trim()
             .into(),
-        start: node.start_position().row,
+        start: first_row,
         end: node.end_position().row + 1,
         test,
         method: node
@@ -235,15 +243,17 @@ impl Function {
     }
 }
 
+/// The functions and shared values of a file, or None if nothing could be
+/// read from it.
 pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
     let lang = crate::syntax::grammar(path)?;
     std::str::from_utf8(src).ok()?;
     let mut parser = Parser::new();
     parser.set_language(&lang).ok()?;
     let tree = parser.parse(src, None)?;
-    if tree.root_node().has_error() {
-        return None;
-    }
+    // A grammar can't expand macros, so ordinary C has places it can't make
+    // sense of. Skip those, not the whole file.
+    let broken = tree.root_node().has_error();
     let mut functions = Vec::new();
     let mut stack = vec![(tree.root_node(), None)];
     while let Some((node, mut owner)) = stack.pop() {
@@ -331,7 +341,7 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
         f.locals = Default::default();
     }
     functions.sort_by_key(|f| f.start);
-    Some(functions)
+    (!broken || !functions.is_empty()).then_some(functions)
 }
 
 #[cfg(test)]
@@ -350,5 +360,17 @@ mod tests {
         let c = parse("foo.c", b"static int *get(int x) { return find(x); }").unwrap();
         assert_eq!(c[0].name, "get");
         assert_eq!(c[0].calls[0].0, "find");
+    }
+
+    #[test]
+    fn code_the_grammar_cannot_read_hides_only_itself() {
+        let src = "MODULE_LICENSE(\"GPL\")\nDEFINE_MUTEX(lock)\n\nint first(int x)\n{\n\treturn x;\n}\n\n\
+                   static int __init probe(struct dev *d)\n{\n\tlist_for_each_entry(p, &d->list, node)\n\t\tfirst(p);\n\treturn 0;\n}\n";
+        let f = parse("dev.c", src.as_bytes()).unwrap();
+        let found: Vec<_> = f.iter().filter(|f| !f.global).map(|f| (f.name.as_str(), f.start, f.end)).collect();
+        assert_eq!(found, [("first", 3, 7), ("probe", 8, 14)]);
+        assert!(f.iter().any(|f| f.name == "probe" && f.calls.iter().any(|c| c.0 == "first")));
+        assert!(f.iter().all(|f| f.declaration.is_none()), "can't be told to be unchanged");
+        assert_eq!(f.iter().find(|f| f.name == "first").unwrap().signature, "int first(int x)");
     }
 }

@@ -207,10 +207,10 @@ impl State {
                 let r = &mut self.review;
                 let notes = r.saved.notes.len();
                 let tabs = [
+                    (Sub::Overview, "Overview".to_owned(), "Who uses the functions this branch changes, and what tests showed"),
                     (Sub::Commits, format!("Commits  {}", r.total_commits), "What the branch adds, commit by commit"),
                     (Sub::Diff, format!("Diff  {}", r.files.len()), "Everything it changes, file by file"),
                     (Sub::Moves, moves, "Where code moved, and what was renamed, extracted or got another signature, over the whole branch as one squashed commit"),
-                    (Sub::Overview, "Overview".to_owned(), "Who uses the functions this branch changes, and what tests showed"),
                     (Sub::Notes, format!("Notes  {notes}"), "Every comment and task"),
                 ];
                 for (sub, label, tip) in tabs {
