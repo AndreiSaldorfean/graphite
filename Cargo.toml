@@ -22,6 +22,7 @@ tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
 
 [profile.release]
 lto = "thin"

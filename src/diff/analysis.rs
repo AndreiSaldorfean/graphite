@@ -1,6 +1,6 @@
 //! Diffs changesets on background threads so the window stays responsive.
 //!
-//! Tree-sitter colours the hunks (see `highlight`). Moved code is git's
+//! Tree-sitter colours the files (see `highlight`). Moved code is git's
 //! `--color-moved`, across the whole changeset at once (that is how moves
 //! between files are found), see `map`. The views of all its files are kept, so switching files is
 //! instant. Commits never change; local changes are re-analysed on request
@@ -236,7 +236,7 @@ fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) 
 }
 
 /// The views of a changeset: each file's line diff (git's), its changed
-/// lines paired up and coloured, and the moves across all of them.
+/// lines paired up, its code coloured, and the moves across all of them.
 pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
     use rayon::prelude::*;
     let map = super::map::FileMap::of(&cs.files, &cs.moves);
@@ -245,7 +245,7 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
         .par_iter()
         .map(|f| {
             let mut diff = plain_diff(f);
-            super::highlight::hunks(&mut diff);
+            super::highlight::file(&mut diff);
             diff
         })
         .collect();
@@ -260,7 +260,7 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
 /// side stand alone (any diff marks the lines carry are dropped). No
 /// labels, no moves (Code movement has those).
 pub fn plain_diff(f: &FileView) -> FileView {
-    use super::moved::{ALIKE, Word, likeness, plain, refine, squash, tag_words, word_ops_exact};
+    use super::moved::{ALIKE, likeness, plain, refine, squash, tag_words, word_ops_exact};
     let text = |l: &Vec<Seg>| l.iter().map(|s| s.0.as_str()).collect::<String>();
     let (a, b): (Vec<String>, Vec<String>) = (f.old_lines.iter().map(text).collect(), f.new_lines.iter().map(text).collect());
     let mut old_lines: Vec<Vec<Seg>> = f.old_lines.iter().map(|l| plain(l)).collect();
@@ -299,13 +299,12 @@ pub fn plain_diff(f: &FileView) -> FileView {
             blocks.push(block("chg", o, n));
             i = j;
         }
-        // the words that differ in each pair
+        // the words that differ in each pair: replaced, or only on one side
         for r in &rows {
             if let (Some(x), Some(y)) = *r {
                 let (wa, wb) = word_ops_exact(&a[x], &b[y]);
-                let side = |r: Vec<super::moved::WordRange>, w: Word| r.into_iter().map(|(s, e, k)| (s, e, if k == Word::Rep { w } else { k })).collect::<Vec<_>>();
-                old_lines[x] = tag_words(&old_lines[x], &side(wa, Word::Del));
-                new_lines[y] = tag_words(&new_lines[y], &side(wb, Word::Ins));
+                old_lines[x] = tag_words(&old_lines[x], &wa);
+                new_lines[y] = tag_words(&new_lines[y], &wb);
             }
         }
     }
@@ -446,11 +445,10 @@ pub(crate) mod tests {
         // the function left a.c: deleted lines, nothing opposite
         let a_c = &v.files[v.find("a.c").unwrap()];
         assert!(a_c.blocks.iter().any(|b| b.k == "chg" && b.o.is_some() && b.n.is_none()));
-        // only the hunks are coloured (parsed on their own): b()'s removed
-        // lines are, keep()'s unchanged ones aren't
+        // the whole file is coloured, unchanged lines too
         let coloured = |l: &[Seg]| l.iter().any(|s| !s.2.is_empty());
         assert!(coloured(&a_c.old_lines[5]), "{:?}", a_c.old_lines[5]);
-        assert!(a_c.old_lines[..4].iter().all(|l| !coloured(l)), "{:?}", &a_c.old_lines[..4]);
+        assert!(coloured(&a_c.old_lines[0]) && coloured(&a_c.new_lines[0]), "{:?}", &a_c.old_lines[..4]);
         assert_eq!(a_c.language, Some("c"));
     }
 
@@ -495,8 +493,8 @@ pub(crate) mod tests {
         check(&p);
         assert_eq!(p.blocks.iter().map(|b| (b.k, b.o, b.n)).collect::<Vec<_>>(), [("eq", Some([0, 1]), Some([0, 1])), ("chg", Some([1, 2]), Some([1, 2])), ("eq", Some([2, 3]), Some([2, 3]))]);
         let marked = |l: &[Seg], c: &str| l.iter().filter(|s| s.1 == c).map(|s| s.0.clone()).collect::<Vec<_>>();
-        assert_eq!(marked(&p.old_lines[1], "del"), ["ENOSPC"]);
-        assert_eq!(marked(&p.new_lines[1], "ins"), ["EOVERFLOW"]);
+        assert_eq!(marked(&p.old_lines[1], "rep"), ["ENOSPC"]);
+        assert_eq!(marked(&p.new_lines[1], "rep"), ["EOVERFLOW"]);
     }
 
     #[test]

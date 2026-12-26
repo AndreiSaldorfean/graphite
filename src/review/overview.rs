@@ -159,7 +159,7 @@ fn load(repo: &Repository, oid: Oid, path: &str) -> Option<Functions> {
     if blob.is_binary() {
         return None;
     }
-    symbols::parse(path, blob.content()).map(Arc::new)
+    symbols::parse(path, String::from_utf8_lossy(blob.content()).as_bytes()).map(Arc::new)
 }
 
 fn build(dir: &Path, ids: [Oid; 2], views: &Views, wide: bool, cancel: &AtomicBool) -> anyhow::Result<Overview> {
@@ -460,7 +460,7 @@ fn unchanged_callers(
             result.skipped += 1;
             return TreeWalkResult::Ok;
         }
-        let Some(mut fs) = symbols::parse(&path, blob.content()) else {
+        let Some(mut fs) = symbols::parse(&path, String::from_utf8_lossy(blob.content()).as_bytes()) else {
             result.skipped += 1;
             return TreeWalkResult::Ok;
         };
@@ -617,6 +617,22 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, (0..data.items.len()).collect::<Vec<_>>());
         data
+    }
+
+    /// Macros the grammar can't expand used to hide every function of a file.
+    #[test]
+    fn small_edits_in_c_with_macros_are_listed() {
+        let old = "MODULE_LICENSE(\"GPL\")\n\nstatic int check(int var)\n{\n\tif(MACRO_NAME_V1 == var)\n\t\treturn 1;\n\treturn 0;\n}\n\n\
+                   static int __init probe(struct dev *d)\n{\n\tfor_each(p, d)\n\t\tcheck(p);\n\treturn 0;\n}\n";
+        let new = format!("{}\nint added(int a)\n{{\n\treturn check(a);\n}}\n", old.replace("_V1", "_V2"));
+        let d = analyze(&[("dev.c", old)], &[("dev.c", &new)], false);
+        let kind = |name: &str| d.items.iter().find(|i| i.title == name).map(|i| (i.kind, i.mechanical));
+        assert_eq!(kind("check"), Some(("Function edit", false)));
+        assert_eq!(kind("added"), Some(("New definition", false)));
+        assert_eq!(d.skipped, 0);
+        let check = d.graph.nodes.iter().find(|n| n.name == "check" && n.site.side == 1).unwrap();
+        let users: Vec<_> = check.dependents.iter().map(|l| d.graph.nodes[l.to].name.as_str()).collect();
+        assert_eq!(users, ["probe", "added"]);
     }
 
     #[test]

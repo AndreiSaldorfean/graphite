@@ -98,8 +98,10 @@ The canvas shows up to 120 functions. Stepping visits all of them.
 a definition or a fallback range. Binary files and file renames remain
 visible. The worker parses supported snapshots on both sides and reuses
 results for the same blob and language. Other languages retain text and
-Git move detection. Files over 2 MiB, invalid UTF-8 and parse failures skip
-the structural pass.
+Git move detection. Files over 2 MiB skip the structural pass. A place the
+grammar can't read, such as a C macro used like a statement, costs only what
+is in it: the file's other functions are still listed. A function with such
+a place inside is never taken for merely renamed or moved.
 
 [The visitor](../src/review/symbols.rs) identifies signatures, calls, test
 markers and simple shared values such as a C global or Rust static.
@@ -138,9 +140,11 @@ Graphite itself needs no model to find any of this.
 
 Click a returned reference such as `[E1]` below the answer to inspect the
 supplied location. The reference shows what the model cited. It cannot
-establish that the conclusion is correct. Suggestions stay in chat until
-you choose **Add comment** or **Create task**. Only tasks you create can
-block a merge. Unmatched paths and invalid lines cannot become notes.
+establish that the conclusion is correct. Remarks
+about a line are added to the diff as inline comments right away, listed under
+the answer. **Make it a task** is offered on those the model would fix first:
+only you create tasks, so only you can block a merge. Unmatched paths and
+invalid lines cannot become notes, and stay in the chat.
 Changing the comparison clears the current chat, pending suggestions,
 Overview and imported test runs. Saved notes stay with their branch.
 

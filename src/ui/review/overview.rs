@@ -132,8 +132,18 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
             if groups.is_empty() {
                 ui.add_space(24.);
                 ui.vertical_centered(|ui| {
-                    let text = if listed.is_empty() { "No function changed what it does.\nEvery change is in Diff." } else { "Nothing matches the filter." };
+                    let same = data.items.iter().enumerate().any(|(id, i)| i.mechanical && !data.graph.roots[id].is_empty());
+                    let text = match () {
+                        _ if !listed.is_empty() => "Nothing matches the filter.",
+                        _ if same => "Functions only moved or got other names.\nCode movement has them.",
+                        _ => "No function changed what it does.\nEvery change is in Diff.",
+                    };
                     ui.label(RichText::new(text).color(c.fg_dim));
+                    if data.skipped > 0 {
+                        ui.add_space(8.);
+                        let n = data.skipped;
+                        ui.label(RichText::new(format!("{n} version{} of the changed files couldn't be read for functions.", if n == 1 { "" } else { "s" })).color(c.modified));
+                    }
                 });
             }
             for (name, ids) in groups {
