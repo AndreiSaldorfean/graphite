@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
-mod overview;
+mod impact;
 
 use crate::app::{Confirm, Page, State};
 use crate::diff::analysis::State as Analysis;
@@ -80,7 +80,7 @@ impl State {
             });
         }
         match self.review.sub {
-            Sub::Overview => overview::show(self, ui, body, &c, &mut ops),
+            Sub::Impact => impact::show(self, ui, body, &c, &mut ops),
             Sub::Commits => self.review_commits(ui, body, &mut ops),
             Sub::Diff => self.review_diff(ui, body, &c, &mut ops),
             Sub::Moves => card(ui, "review-moves", body, |ui| self.file_map_ui(ui)),
@@ -106,8 +106,8 @@ impl State {
                     self.review.sub = Sub::Diff;
                 }
                 Op::Move(id) => {
-                    self.review.overview.focus_move = Some(id);
                     self.review.sub = Sub::Moves;
+                    self.show_move(id);
                 }
                 Op::Explain(prompt, evidence) => {
                     self.review.chat_open = true;
@@ -207,10 +207,10 @@ impl State {
                 let r = &mut self.review;
                 let notes = r.saved.notes.len();
                 let tabs = [
-                    (Sub::Overview, "Overview".to_owned(), "Review related changes, callers and test evidence"),
                     (Sub::Commits, format!("Commits  {}", r.total_commits), "What the branch adds, commit by commit"),
                     (Sub::Diff, format!("Diff  {}", r.files.len()), "Everything it changes, file by file"),
-                    (Sub::Moves, moves, "Where code moved, over the whole branch as one squashed commit: also from one commit to another"),
+                    (Sub::Moves, moves, "Where code moved, and what was renamed, extracted or got another signature, over the whole branch as one squashed commit"),
+                    (Sub::Impact, "Impact".to_owned(), "Who uses the functions this branch changes, and what tests showed"),
                     (Sub::Notes, format!("Notes  {notes}"), "Every comment and task"),
                 ];
                 for (sub, label, tip) in tabs {
@@ -573,10 +573,9 @@ impl State {
         view.ui(ui);
         for req in view.take_requests() {
             match req {
-                Request::RaidSource { path, side, line } => {
-                    self.review.file = Some(path);
-                    self.review.pending_jump = None;
-                    self.review.pending_line = Some((side, line));
+                Request::ShowInMap(id) => {
+                    self.show_move(id);
+                    return;
                 }
                 Request::ToggleSpecial => self.settings.special_chars = !self.settings.special_chars,
                 Request::AddNote { side, line, task } => {

@@ -84,7 +84,6 @@ fn hunk_size(header: &str) -> Option<(usize, usize)> {
 
 /// The patch from one commit to another, once it's there.
 pub struct RawDiff {
-    pub raid: super::raid_ui::Panel,
     /// (old, new)
     pub of: (Oid, Oid),
     rx: Receiver<Result<Patch, String>>,
@@ -102,7 +101,7 @@ impl RawDiff {
             let _ = tx.send(out.map(|b| Patch::parse(String::from_utf8_lossy(&b).into_owned())).map_err(|e| format!("{e:#}")));
             repaint();
         });
-        Self { raid: Default::default(), of: (old, new), rx, done: None }
+        Self { of: (old, new), rx, done: None }
     }
 
     /// The patch, or why there's none. None: git is still at it.

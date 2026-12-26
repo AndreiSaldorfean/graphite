@@ -239,7 +239,7 @@ impl Function {
         if old.get(i..)? != new.get(j..)? || unchanged.contains(x) || unchanged.contains(y) {
             return None;
         }
-        Some(format!("Possible binding rename · {x} → {y}"))
+        Some(format!("{} ({x} → {y})", self.qualified))
     }
 }
 

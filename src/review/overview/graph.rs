@@ -162,18 +162,6 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
                         .push((format!("May call {}", other.name), other.site.clone()));
                 }
             }
-            if let Some(id) = other.item
-                && n.item.is_none()
-                && n.outside
-            {
-                let role = if n.test { "test" } else { "caller" };
-                result.items[id].outside.push(format!(
-                    "Possible {role} · {}  {}\n{}",
-                    n.name,
-                    n.site.label(),
-                    n.preview
-                ));
-            }
         }
         // A shared variable may be unchanged even when both its writers
         // and readers changed. Connect these edits without a quadratic join.
@@ -201,7 +189,6 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
 
 #[derive(Default)]
 pub struct Browser {
-    pub open: bool,
     pub dependencies: bool,
     pub item: Option<usize>,
     pub history: Vec<usize>,

@@ -270,11 +270,10 @@ impl State {
         }
         // the other pages have it over their files
         if self.page == Page::Search
-            && let Some(n) = self.move_count().filter(|&n| n > 0)
+            && let Some(what) = self.move_summary()
         {
             let on = self.shows_map();
-            let label = format!("{n} move{}", if n == 1 { "" } else { "s" });
-            if tools.add(egui::Button::new(label).selected(on)).on_hover_text("The code this commit moves").clicked() {
+            if tools.add(egui::Button::new("Code movement").selected(on)).on_hover_text(what).clicked() {
                 self.map_open = !on;
             }
         }
@@ -376,6 +375,18 @@ pub fn pane_title(ui: &mut Ui, title: &str, tools: impl FnOnce(&mut Ui)) {
             ui.label(RichText::new(title).font(bold(13.5)).color(c.fg));
         });
     });
+}
+
+/// One choice of a row of them, e.g. "Before" | "After". Returns true once
+/// it's picked.
+pub fn segment<T: PartialEq>(ui: &mut Ui, value: &mut T, this: T, label: &str, tip: &str, c: &Colors) -> bool {
+    let on = *value == this;
+    let text = RichText::new(label).color(if on { c.fg } else { c.fg_dim });
+    let picked = ui.add(egui::Button::selectable(on, text)).on_hover_text(tip).clicked() && !on;
+    if picked {
+        *value = this;
+    }
+    picked
 }
 
 /// The file on show, and where it is in its list.
