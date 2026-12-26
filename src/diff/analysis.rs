@@ -1,6 +1,6 @@
 //! Diffs changesets on background threads so the window stays responsive.
 //!
-//! Tree-sitter colours the hunks (see `highlight`). Moved code is git's
+//! Tree-sitter colours the files (see `highlight`). Moved code is git's
 //! `--color-moved`, across the whole changeset at once (that is how moves
 //! between files are found), see `map`. The views of all its files are kept, so switching files is
 //! instant. Commits never change; local changes are re-analysed on request
@@ -236,7 +236,7 @@ fn unstaged(git: &Git, index: &std::path::Path, overrides: &[(String, String)]) 
 }
 
 /// The views of a changeset: each file's line diff (git's), its changed
-/// lines paired up and coloured, and the moves across all of them.
+/// lines paired up, its code coloured, and the moves across all of them.
 pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
     use rayon::prelude::*;
     let map = super::map::FileMap::of(&cs.files, &cs.moves);
@@ -245,7 +245,7 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
         .par_iter()
         .map(|f| {
             let mut diff = plain_diff(f);
-            super::highlight::hunks(&mut diff);
+            super::highlight::file(&mut diff);
             diff
         })
         .collect();
@@ -445,11 +445,10 @@ pub(crate) mod tests {
         // the function left a.c: deleted lines, nothing opposite
         let a_c = &v.files[v.find("a.c").unwrap()];
         assert!(a_c.blocks.iter().any(|b| b.k == "chg" && b.o.is_some() && b.n.is_none()));
-        // only the hunks are coloured (parsed on their own): b()'s removed
-        // lines are, keep()'s unchanged ones aren't
+        // the whole file is coloured, unchanged lines too
         let coloured = |l: &[Seg]| l.iter().any(|s| !s.2.is_empty());
         assert!(coloured(&a_c.old_lines[5]), "{:?}", a_c.old_lines[5]);
-        assert!(a_c.old_lines[..4].iter().all(|l| !coloured(l)), "{:?}", &a_c.old_lines[..4]);
+        assert!(coloured(&a_c.old_lines[0]) && coloured(&a_c.new_lines[0]), "{:?}", &a_c.old_lines[..4]);
         assert_eq!(a_c.language, Some("c"));
     }
 

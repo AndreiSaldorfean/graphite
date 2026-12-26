@@ -1,89 +1,54 @@
-//! Syntax colours, from tree-sitter, for the code that changed. Only a
-//! hunk's own lines are parsed, never a whole file: unchanged lines stay
-//! plain. Tree-sitter copes with a fragment (an `if` without its
-//! function, half a struct): what it can't place it leaves uncoloured.
-//! What changed and what moved is found on lines (see `analysis`).
+//! Syntax colours, from tree-sitter, for whole files: a line's colours can
+//! depend on code far above it (a comment's start, a struct's name), so
+//! each side is parsed in one piece. What it can't place it leaves
+//! uncoloured. What changed and what moved is found on lines (see
+//! `analysis`).
 
 use super::model::{FileView, Seg};
 
-/// Colours the changed lines of a file's diff: each run of changed lines
-/// on each side is parsed on its own, and its colours laid under the diff
-/// marks the lines already carry.
-pub fn hunks(v: &mut FileView) {
-    for side in [0, 1] {
-        let Some(path) = (if side == 0 { v.old_path.clone() } else { v.new_path.clone() }) else { continue };
-        if language(&path).is_none() {
+/// Longer files (generated code, mostly) stay plain: colouring them would
+/// hold the diff up.
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Colours both sides of a file's diff, under the diff marks its lines
+/// already carry.
+pub fn file(v: &mut FileView) {
+    for (path, lines) in [(&v.old_path, &mut v.old_lines), (&v.new_path, &mut v.new_lines)] {
+        let Some(path) = path.as_deref().filter(|p| language(p).is_some()) else { continue };
+        if lines.iter().flatten().map(|s| s.0.len()).sum::<usize>() > MAX_BYTES {
             continue;
         }
-        let runs = changed_runs(v, side);
-        let lines = if side == 0 { &mut v.old_lines } else { &mut v.new_lines };
-        for [from, to] in runs {
-            let to = to.min(lines.len());
-            if from >= to {
-                continue;
-            }
-            let text: String = lines[from..to].iter().map(|l| l.iter().map(|s| s.0.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
-            for (line, colours) in lines[from..to].iter_mut().zip(self::lines(&path, &text)) {
-                *line = under(line, &colours);
-            }
+        let text = lines.iter().map(|l| l.iter().map(|s| s.0.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        for (line, colours) in lines.iter_mut().zip(self::lines(path, &text)) {
+            *line = under(line, &colours);
         }
     }
-}
-
-/// The runs of changed lines of a side (0 old, 1 new) of a file's diff:
-/// its hunks, as that side has them (0-based, end exclusive).
-pub fn changed_runs(v: &FileView, side: usize) -> Vec<[usize; 2]> {
-    let mut runs: Vec<[usize; 2]> = Vec::new();
-    for b in v.blocks.iter().filter(|b| b.k != "eq") {
-        if let Some(r) = if side == 0 { b.o } else { b.n } {
-            match runs.last_mut() {
-                Some(last) if last[1] == r[0] => last[1] = r[1],
-                _ => runs.push(r),
-            }
-        }
-    }
-    runs
 }
 
 /// `marked`'s segments with the syntax classes of `colours` (the same
 /// text) under them; `marked` as it is if the texts differ.
 fn under(marked: &[Seg], colours: &[Seg]) -> Vec<Seg> {
-    let text = |l: &[Seg]| l.iter().map(|s| s.0.as_str()).collect::<String>();
-    if text(marked) != text(colours) {
+    if !marked.iter().flat_map(|s| s.0.bytes()).eq(colours.iter().flat_map(|s| s.0.bytes())) {
         return marked.to_vec();
     }
-    // byte offsets where either side starts a segment
-    let full = text(marked);
-    let mut cuts: Vec<usize> = vec![full.len()];
-    for l in [marked, colours] {
-        let mut at = 0;
-        for s in l {
-            cuts.push(at);
-            at += s.0.len();
-        }
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
-    let class_at = |l: &[Seg], pos: usize, pick: fn(&Seg) -> &'static str| {
-        let mut start = 0;
-        for s in l {
-            if pos < start + s.0.len() {
-                return pick(s);
-            }
-            start += s.0.len();
-        }
-        ""
-    };
     let mut out: Vec<Seg> = Vec::new();
-    for w in cuts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if a == b {
-            continue;
-        }
-        let (diff, syn) = (class_at(marked, a, |s| s.1), class_at(colours, a, |s| s.2));
-        match out.last_mut() {
-            Some(last) if last.1 == diff && last.2 == syn => last.0.push_str(&full[a..b]),
-            _ => out.push((full[a..b].to_string(), diff, syn)),
+    let mut syntax = colours.iter().filter(|s| !s.0.is_empty());
+    // what's left of the colour segment being laid down
+    let (mut left, mut class) = (0, "");
+    for (text, diff, _) in marked {
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            if left == 0 {
+                let Some(s) = syntax.next() else { break };
+                (left, class) = (s.0.len(), s.2);
+            }
+            let (piece, after) = rest.split_at(left.min(rest.len()));
+            match out.last_mut() {
+                Some(last) if last.1 == *diff && last.2 == class => last.0.push_str(piece),
+                _ => out.push((piece.to_string(), diff, class)),
+            }
+            left -= piece.len();
+            rest = after;
         }
     }
     out
@@ -114,6 +79,15 @@ mod tests {
 
     fn text(l: &[Seg]) -> String {
         l.iter().map(|s| s.0.as_str()).collect()
+    }
+
+    #[test]
+    fn colours_go_under_the_diff_marks() {
+        let s = |t: &str, d: &'static str, c: &'static str| (t.to_string(), d, c);
+        let marked = [s("if (é", "eq", ""), s("_V1", "rep", ""), s(")", "eq", "")];
+        let colours = [s("if", "eq", "ctl"), s(" (", "eq", ""), s("é_V1", "eq", "var"), s(")", "eq", "")];
+        assert_eq!(under(&marked, &colours), [s("if", "eq", "ctl"), s(" (", "eq", ""), s("é", "eq", "var"), s("_V1", "rep", "var"), s(")", "eq", "")]);
+        assert_eq!(under(&marked, &[s("other", "eq", "var")]), marked);
     }
 
     #[test]

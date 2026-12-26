@@ -8,7 +8,6 @@
 //! from the top panes; diff3 against the base matches those panes'
 //! conflicts to the ones in the result.
 
-use std::ops::Range;
 
 use eframe::egui::{self, Align2, Color32, EventFilter, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use crate::diff::model::Seg;
@@ -66,22 +65,17 @@ pub struct MergeEditor {
     queued: Vec<Key>,
 }
 
-/// A side's lines, plain except the changed ranges (`changed`), which
-/// tree-sitter colours, each parsed on its own (never the whole file).
-fn highlight(path: &str, lines: &[String], changed: impl Iterator<Item = Range<usize>>) -> Vec<Vec<Seg>> {
-    let mut out: Vec<Vec<Seg>> = lines.iter().map(|l| if l.is_empty() { Vec::new() } else { vec![(l.clone(), "eq", "")] }).collect();
-    for r in changed {
-        let r = r.start.min(lines.len())..r.end.min(lines.len());
-        if r.is_empty() {
-            continue;
-        }
-        let colours = crate::diff::highlight::lines(path, &lines[r.clone()].join("\n"));
-        for (line, c) in out[r].iter_mut().zip(colours) {
-            if !c.is_empty() {
-                *line = c;
-            }
-        }
+/// Longer texts stay plain: the result is coloured again after each edit,
+/// between two frames.
+const MAX_COLOURED: usize = 1024 * 1024;
+
+/// A side's lines, coloured by tree-sitter.
+fn highlight(path: &str, lines: &[String]) -> Vec<Vec<Seg>> {
+    if lines.iter().map(String::len).sum::<usize>() > MAX_COLOURED {
+        return lines.iter().map(|l| if l.is_empty() { Vec::new() } else { vec![(l.clone(), "eq", "")] }).collect();
     }
+    let mut out = crate::diff::highlight::lines(path, &lines.join("\n"));
+    out.resize_with(lines.len(), Vec::new);
     out
 }
 
@@ -92,8 +86,7 @@ impl MergeEditor {
         let lines = |t: &Option<String>| t.as_deref().map(|t| Lines::split(t).lines).unwrap_or_default();
         let (base, current, incoming) = (lines(&versions[0]), lines(&versions[1]), lines(&versions[2]));
         let chunks = diff3(&base, &current, &incoming);
-        let changed = |side: fn(&Chunk) -> Range<usize>| chunks.iter().filter(|c| c.kind != ChunkKind::Stable).map(side).collect::<Vec<_>>();
-        let side_segs = [highlight(path, &incoming, changed(|c| c.incoming.clone()).into_iter()), highlight(path, &current, changed(|c| c.current.clone()).into_iter())];
+        let side_segs = [highlight(path, &incoming), highlight(path, &current)];
         let buf = Buffer::new(Lines::split(worktree), false);
         let mut me = Self {
             refactorings: super::refactorings::Between::new(path, versions[2].clone(), versions[1].clone()),
@@ -353,9 +346,7 @@ impl MergeEditor {
         }
         self.reindex();
         if self.segs_at != self.buf.version && !ui.input(|i| i.pointer.any_down()) && !self.vim.is_insert() {
-            // the conflicts still in the result
-            let open: Vec<Range<usize>> = self.regions.iter().map(|r| r.lines.clone()).collect();
-            self.result_segs = highlight(&self.path, &self.buf.lines, open.into_iter());
+            self.result_segs = highlight(&self.path, &self.buf.lines);
             self.segs_at = self.buf.version;
         }
 
