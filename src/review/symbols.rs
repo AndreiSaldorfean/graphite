@@ -10,6 +10,9 @@ pub struct Function {
     pub start: usize,
     pub end: usize,
     pub test: bool,
+    /// Rust: takes self, so `x.name()` can be a call to it
+    pub method: bool,
+    /// what it calls, and where; `.name` for a call on a value (`x.name()`)
     pub calls: Vec<(String, usize)>,
     pub global: bool,
     pub accesses: Vec<(String, usize, bool)>,
@@ -167,6 +170,10 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
         start: node.start_position().row,
         end: node.end_position().row + 1,
         test,
+        method: node
+            .child_by_field_name("parameters")
+            .and_then(|p| p.named_child(0))
+            .is_some_and(|p| p.kind() == "self_parameter"),
         calls: vec![],
         global,
         accesses: vec![],
@@ -314,6 +321,9 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
                     owner.map_or_else(|| method.to_string(), |ty| format!("{ty}::{method}"))
                 } else if let Some(scope) = short.filter(|s| s.chars().next().is_some_and(char::is_uppercase)) {
                     format!("{scope}::{method}")
+                } else if callee.kind() == "field_expression" {
+                    // in Rust and C never a call to the free function `name`
+                    format!(".{method}")
                 } else {
                     method.to_string()
                 };

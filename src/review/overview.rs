@@ -668,6 +668,20 @@ mod tests {
     }
 
     #[test]
+    fn calls_on_a_value_reach_methods_only() {
+        let d = analyze(
+            &[],
+            &[(
+                "x.rs",
+                "fn map(){}\nstruct X;\nimpl X { fn step(&self){} }\nfn a(v:Vec<u8>){ v.iter().map(f); }\nfn b(x:X){ x.step(); }\n",
+            )],
+            false,
+        );
+        let callers = |name: &str| d.graph.nodes.iter().find(|n| n.name == name).unwrap().dependents.len();
+        assert_eq!((callers("map"), callers("X::step")), (0, 1));
+    }
+
+    #[test]
     fn extraction_needs_a_body_move_and_a_new_call() {
         let body = "    let scaled = value * 10;\n    let checksum = scaled + value;\n    consume(checksum);\n";
         let d = analyze(
