@@ -57,6 +57,7 @@ pub type WordRange = (usize, usize, Word);
 /// counterpart on the other side is `Rep` (on both sides); one that doesn't
 /// is `Del` (old side) or `Ins` (new side). Whitespace-only runs are
 /// ignored, and ranges don't start or end on whitespace.
+#[cfg(test)]
 pub fn word_ops(a: &str, b: &str) -> (Vec<WordRange>, Vec<WordRange>) {
     word_ops_with(a, b, false)
 }

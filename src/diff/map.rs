@@ -39,6 +39,8 @@ pub struct MapChange {
     pub new: Span,
     /// share of the moved code that's the same at both ends
     pub similarity: f64,
+    /// None when decoding the patch could have lost bytes.
+    pub identical: Option<bool>,
     /// the functions, types… the block holds, by tree-sitter on the
     /// block's own lines ("link_send, link_stats"); None if it found none
     /// (a few lines out of a function, a language it doesn't know)
@@ -167,6 +169,14 @@ impl FileMap {
                     old: Span { file: path(of, true), name: name_of(&ot, m.old[0], m.old[1]), start: m.old[0], end: m.old[1] },
                     new: Span { file: new_path.clone(), name: name_of(&nt, m.new[0], m.new[1]), start: m.new[0], end: m.new[1] },
                     similarity: m.similarity,
+                    identical: {
+                        let a = &ot[m.old[0]..m.old[1]];
+                        let b = &nt[m.new[0]..m.new[1]];
+                        let reliable = !a.iter().chain(b).any(|s| s.contains(['\u{fffd}', '\x1b']));
+                        let same_end = (of.no_lf[0] && m.old[1] == ot.len()) == (nf.no_lf[1] && m.new[1] == nt.len());
+                        reliable.then(|| a == b && same_end
+                            && of.cr[0][m.old[0]..m.old[1]] == nf.cr[1][m.new[0]..m.new[1]])
+                    },
                     what: what_of(&new_path, &nt, m.new[0], m.new[1]),
                     old_what: what_of(&path(of, true), &ot, m.old[0], m.old[1]),
                 }
@@ -217,7 +227,7 @@ impl FileMap {
 
     /// The code changed on the way (not only its place).
     pub fn is_edited(&self, id: usize) -> bool {
-        self.change(id).is_some_and(|c| c.similarity < 0.999)
+        self.change(id).is_some_and(|c| c.identical != Some(true))
     }
 }
 
@@ -233,6 +243,16 @@ pub(crate) mod tests {
     /// The moves of `old` -> `new` (path, text), from git.
     pub(crate) fn map(old: &[(&str, &str)], new: &[(&str, &str)]) -> FileMap {
         crate::diff::analysis::tests::views_of(old, new).map.clone()
+    }
+
+    #[test]
+    fn one_edit_in_a_thousand_lines_is_still_an_edit() {
+        let block: String = (0..1000).map(|i| format!("    send_message(buffer, {i});\n")).collect();
+        let other = block.replace("buffer, 500", "buffer, 9999");
+        let v = crate::diff::analysis::tests::views_of(&[("a.c", &block)], &[("a.c", &other)]);
+        let m = Moved { old_file: 0, new_file: 0, old: [0,1000], new: [0,1000], similarity: 0.999 };
+        let map = FileMap::of(&v.files, &[m]);
+        assert!(map.is_edited(0));
     }
 
     #[test]

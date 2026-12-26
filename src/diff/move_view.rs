@@ -15,13 +15,13 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stro
 use super::model::Seg;
 
 use super::analysis::Views;
-use super::moved::{ALIKE, Word, WordRange, likeness, pair_lines, plain, refine, squash, tag_words, word_ops};
+use super::moved::{ALIKE, Word, WordRange, likeness, pair_lines, plain, refine, tag_words, word_ops_exact};
 use super::view::{Palette, Words, hatch, seg_job_with};
 
 /// How a row of the move view relates its two lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RowKind {
-    /// the same at both ends (whitespace aside)
+    /// the same at both ends, including whitespace
     Same,
     /// changed on the way: the words that differ are marked
     Changed,
@@ -194,7 +194,7 @@ impl MoveView {
         let ob = [o.start.min(old_lines.len()), o.end.min(old_lines.len())];
         let nb = [n.start.min(new_lines.len()), n.end.min(new_lines.len())];
 
-        let (rows, counts) = Self::pair(old_lines, new_lines, ob, nb);
+        let (rows, counts) = Self::pair(old_view, new_view, ob, nb);
 
         // every move between these two files, marked on both
         let mut files: [Vec<Vec<Seg>>; 2] = [old_lines.iter().map(|l| plain(l)).collect(), new_lines.iter().map(|l| plain(l)).collect()];
@@ -206,7 +206,7 @@ impl MoveView {
             }
             let mb = [m.old.start.min(old_lines.len()), m.old.end.min(old_lines.len())];
             let nb2 = [m.new.start.min(new_lines.len()), m.new.end.min(new_lines.len())];
-            let (rs, _) = Self::pair(old_lines, new_lines, mb, nb2);
+            let (rs, _) = Self::pair(old_view, new_view, mb, nb2);
             for r in rs {
                 let kind = (r.kind != RowKind::Same).then_some(r.kind);
                 if let Some((l, segs)) = r.old {
@@ -338,7 +338,12 @@ impl MoveView {
 
     /// The lines of a move's two blocks paired like a diff would pair them,
     /// and what changed on the way.
-    fn pair(old_lines: &[Vec<Seg>], new_lines: &[Vec<Seg>], ob: [usize; 2], nb: [usize; 2]) -> (Vec<MoveRow>, Counts) {
+    fn pair(old: &super::model::FileView, new: &super::model::FileView, ob: [usize; 2], nb: [usize; 2]) -> (Vec<MoveRow>, Counts) {
+        let (old_lines, new_lines) = (&old.old_lines, &new.new_lines);
+        let same_ending = |x: usize, y: usize| {
+            old.cr[0][x] == new.cr[1][y]
+                && (old.no_lf[0] && x+1 == old_lines.len()) == (new.no_lf[1] && y+1 == new_lines.len())
+        };
         // pair the two blocks' lines like a diff would: same lines, then the
         // changed ones by how alike they are; unlike ones stand alone
         let (a, b): (Vec<String>, Vec<String>) = (old_lines[ob[0]..ob[1]].iter().map(|l| text(l)).collect(), new_lines[nb[0]..nb[1]].iter().map(|l| text(l)).collect());
@@ -348,11 +353,11 @@ impl MoveView {
         let mut rows = Vec::new();
         for (x, y) in pairs {
             let row = match (x, y) {
-                (Some(x), Some(y)) if squash(&a[x]) == squash(&b[y]) => {
+                (Some(x), Some(y)) if a[x] == b[y] && same_ending(ob[0]+x, nb[0]+y) => {
                     MoveRow { old: Some((ob[0] + x, plain(&old_lines[ob[0] + x]))), new: Some((nb[0] + y, plain(&new_lines[nb[0] + y]))), kind: RowKind::Same }
                 }
                 (Some(x), Some(y)) if likeness(&a[x], &b[y]) >= ALIKE => {
-                    let (ra, rb) = word_ops(&a[x], &b[y]);
+                    let (ra, rb) = word_ops_exact(&a[x], &b[y]);
                     counts.replaced += count(&ra, Word::Rep);
                     counts.removed += count(&ra, Word::Del);
                     counts.added += count(&rb, Word::Ins);
@@ -691,7 +696,7 @@ impl MoveView {
         let c = self.counts;
         let parts = [(c.added, "added", pal.sign_ins), (c.removed, "removed", pal.sign_del), (c.replaced, "replaced", pal.rep_strand)];
         let parts: Vec<_> = parts.into_iter().filter(|(n, _, _)| *n > 0).collect();
-        let summary = if parts.is_empty() { vec![(c.moved, "lines, unchanged", pal.line_no)] } else { parts };
+        let summary = if parts.is_empty() { vec![(c.moved, if self.edited { "lines, check endings or encoding" } else { "lines, unchanged" }, pal.line_no)] } else { parts };
         let last = summary.len() - 1;
         for (i, (n, word, color)) in summary.into_iter().enumerate() {
             if rx - route.right() < 90.0 {
@@ -732,6 +737,16 @@ mod tests {
 
     fn kinds(m: &MoveView) -> Vec<RowKind> {
         m.rows.iter().map(|r| r.kind).collect()
+    }
+
+    #[test]
+    fn literal_spaces_indentation_and_endings_are_visible() {
+        let a = B.replace("scaled += 0x1021;", "send_message(\"a b\");");
+        for b in [a.replace("a b", "ab"), a.replace("    send", "  send"), a.replace(";\n", ";\r\n"), a.trim_end().to_owned()] {
+            let v = views_of(&[("a.c", &a)], &[("a.c", &b)]);
+            let (rows, _) = MoveView::pair(&v.files[0], &v.files[0], [0,6], [0,6]);
+            assert!(rows.iter().any(|r| r.kind != RowKind::Same), "{b:?}");
+        }
     }
 
     #[test]

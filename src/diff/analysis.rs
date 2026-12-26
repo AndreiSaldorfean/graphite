@@ -294,6 +294,7 @@ pub fn plain_diff(f: &FileView) -> FileView {
         new_lines,
         blocks,
         annotations: Vec::new(),
+        no_lf: f.no_lf,
         cr: f.cr.clone(),
     }
 }
