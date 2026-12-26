@@ -28,7 +28,7 @@
 - **core:** Show file titles as a bold name and a dimmer folder #16 (2160a240)
 - **core:** Title the file map's cards as a bold name and a dimmer folder #16 (8048cb57)
 - **core:** Give every task its own page instead of docked panes (#20) (e73705a4)
-- **core:** Stash search and rename, commit box, reorder commits in the History (#22) #21 #21 #21 (191147fa)
+- **core:** Stash search and rename, commit box, reorder commits in the History (#22) #21 (191147fa)
 - **core:** Lay the Compare page out like the Review page (#23) (0a46ca32)
 
 ### Fixes and improvements
