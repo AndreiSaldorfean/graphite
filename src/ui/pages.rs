@@ -342,7 +342,21 @@ impl State {
             let unsaved = sel.source == Source::Unstaged && self.overrides().iter().any(|(p, _)| *p == sel.path);
             let bar = FileBar { path: &sel.path, status: status.unwrap_or(' '), unsaved, at, of: self.order.len() };
             let (mut stage, mut unstage, mut discard) = (false, false, false);
+            let mut along = None;
             let step = file_bar(ui, bar, |ui| {
+                if !self.trail.is_empty() {
+                    let now = self.spot();
+                    ui.add_space(6.0);
+                    for (back, icon, word, key) in [(false, Icon::Forward, "Forward", "→"), (true, Icon::Back, "Back", "←")] {
+                        let to = self.trail.next(now.as_ref(), back);
+                        let tip = to.map_or(String::new(), |s| format!("{word} to {} (Alt+{key})", s.label()));
+                        ui.add_enabled_ui(to.is_some(), |ui| {
+                            if icon_button(ui, icon, &tip).clicked() {
+                                along = Some(back);
+                            }
+                        });
+                    }
+                }
                 if status.is_none() {
                     return;
                 }
@@ -355,6 +369,10 @@ impl State {
                     _ => {}
                 }
             });
+            if let Some(back) = along {
+                self.step_trail(back);
+                return;
+            }
             let paths = [sel.path.clone()];
             // either way the next file moves up into its place
             if stage {

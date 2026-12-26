@@ -17,6 +17,7 @@ mod review;
 mod search;
 mod settings;
 mod syntax;
+mod trail;
 mod ui;
 mod vim;
 

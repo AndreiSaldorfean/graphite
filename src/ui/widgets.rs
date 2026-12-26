@@ -21,6 +21,9 @@ pub enum Icon {
     Moved,
     External,
     ChevronLeft,
+    /// arrows: to where a line was blamed from, and forward again
+    Back,
+    Forward,
     Settings,
     List,
     Tree,
@@ -107,6 +110,16 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line((10.0, 14.0), (19.0, 5.0));
             line((12.5, 5.0), (19.0, 5.0));
             line((19.0, 5.0), (19.0, 11.5));
+        }
+        Icon::Back => {
+            line((19.0, 12.0), (5.0, 12.0));
+            line((5.0, 12.0), (11.0, 6.0));
+            line((5.0, 12.0), (11.0, 18.0));
+        }
+        Icon::Forward => {
+            line((5.0, 12.0), (19.0, 12.0));
+            line((19.0, 12.0), (13.0, 6.0));
+            line((19.0, 12.0), (13.0, 18.0));
         }
         Icon::ChevronLeft => {
             line((15.0, 6.0), (9.0, 12.0));

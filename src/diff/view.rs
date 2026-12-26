@@ -11,6 +11,8 @@
 //! (`dp`, `do`) or the buttons between the panes; the git side of that is
 //! done by the app from the [`Request`]s this view emits.
 
+mod blame_card;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -67,8 +69,9 @@ pub enum Request {
     ToggleNotes { side: usize, line: usize },
     /// show this refactoring in Code movement (its marker was clicked)
     ShowInMap(usize),
-    /// show this commit in the History (from a line's blame)
-    ShowCommit(git2::Oid),
+    /// open the commit a line's blame leads to, at the line it was there;
+    /// `from`: the side and line that was blamed
+    OpenBlame { from: (usize, usize), commit: git2::Oid, path: String, line: usize },
     /// show whitespace and special characters, or stop (the ¶ button)
     ToggleSpecial,
 }
@@ -117,8 +120,14 @@ pub struct DiffView {
     blame_rect: [Option<(Rect, usize)>; 2],
     /// the pull requests of the commits in `blamed`
     pub blame_prs: std::collections::HashMap<git2::Oid, crate::forge::Link>,
-    /// who changed the line the menu was opened on
-    menu_blame: Option<Arc<crate::blame::Origin>>,
+    /// the line the menu was opened on, if it has a blame
+    menu_blame: Option<(usize, usize)>,
+    /// more about a line's blame, over it
+    card: Option<blame_card::Card>,
+    /// the commit on show, if it's one
+    pub commit: Option<git2::Oid>,
+    /// scroll to this row on the next frame, where the view was once before
+    pub restore_rows: Option<f32>,
     views: Arc<Views>,
     idx: usize,
     path: String,
@@ -244,6 +253,9 @@ impl DiffView {
             blame_rect: [None, None],
             blame_prs: Default::default(),
             menu_blame: None,
+            card: None,
+            commit: None,
+            restore_rows: None,
             views: views.clone(),
             idx,
             path,
@@ -432,6 +444,11 @@ impl DiffView {
         (self.side, self.cur[self.side].line)
     }
 
+    /// The first row on screen, for `restore_rows`.
+    pub fn scroll_rows(&self) -> Option<f32> {
+        self.geometry.map(|g| self.top / g.rh)
+    }
+
     pub fn status(&self) -> Status {
         let c = self.cur[self.side];
         let row = self.cursor_row();
@@ -592,6 +609,9 @@ impl DiffView {
             self.top = (row as f32 - SCROLLOFF) * rh;
             self.follow_cursor = false;
         }
+        if let Some(rows) = self.restore_rows.take() {
+            self.top = rows * rh;
+        }
         if !self.queued.is_empty() {
             resp.request_focus();
             for key in std::mem::take(&mut self.queued) {
@@ -607,9 +627,23 @@ impl DiffView {
         self.draw_header(&painter, &m, rect, &pal);
         self.special_toggle(ui, &painter, &m, rect, &pal);
         self.blame_rect = self.draw_rows(&painter, &m, &pal, focused);
-        for (r, line, side) in self.blame_rect.iter().enumerate().filter_map(|(s, b)| b.map(|(r, l)| (r, l, s))) {
+        for side in [OLD, NEW] {
+            let Some((r, line)) = self.blame_rect[side] else { continue };
+            let mut text = r;
             if let Some((id, pr)) = self.blame_of(side, line).and_then(|o| self.blame_pr(&o)) {
-                crate::ui::widgets::pr_chip(ui, &painter.with_clip_rect(m.body), r.left_center(), pr, id);
+                text.min.x += crate::ui::widgets::pr_chip(ui, &painter.with_clip_rect(m.body), r.left_center(), pr, id);
+            }
+            // the rest of it: more on hover, its commit on a click
+            let resp = ui.interact(text.intersect(m.body), id.with(("blame", side)), Sense::click());
+            if resp.hovered() {
+                self.hovered_blame = Some((side, line));
+                if self.blame_target(side, line).is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    painter.with_clip_rect(m.body).hline(text.left() + 6.0..=text.right(), text.bottom(), Stroke::new(1.0, pal.blame));
+                }
+            }
+            if resp.clicked() {
+                self.open_blame(side, line);
             }
         }
         self.draw_notes(&painter, &m, &pal);
@@ -639,7 +673,7 @@ impl DiffView {
             self.menu_hunk = resp.interact_pointer_pos().and_then(|p| self.hunk_at(p, &m)).map(|h| self.hunks[h].clone());
             self.menu_line = resp.interact_pointer_pos().filter(|_| self.commentable).and_then(|p| self.line_at(p, &m));
             let line = resp.interact_pointer_pos().filter(|_| self.show_blame).and_then(|p| self.line_at(p, &m));
-            self.menu_blame = line.and_then(|(side, line)| self.blame_of(side, line)).filter(|o| !o.uncommitted());
+            self.menu_blame = line.filter(|&(side, line)| self.blame_of(side, line).is_some_and(|o| !o.uncommitted()) || self.blame_target(side, line).is_some());
         }
         if self.menu_hunk.is_some() || self.menu_line.is_some() || self.menu_blame.is_some() {
             resp.context_menu(|ui| self.hunk_menu(ui));
@@ -650,10 +684,7 @@ impl DiffView {
         });
         let tip = if note_tip.is_some() { note_tip } else { match self.hovered_button {
             Some((h, b)) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
-            None => self.hovered_blame.and_then(|(side, line)| self.blame_of(side, line)).map(|o| {
-                let pr = self.blame_pr(&o).map(|(_, pr)| format!("\n\nPull request #{}{}\nRight-click the line to open it", pr.number, pr.title.as_ref().map_or(String::new(), |t| format!(": {t}"))));
-                crate::blame::details(&o, now_secs()) + &pr.unwrap_or_default()
-            }),
+            None => None,
         } };
         let mark_tip = resp.hover_pos().and_then(|p| self.mark_at(p, &m)).map(|i| {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -664,7 +695,9 @@ impl DiffView {
             };
             format!("{}: {what}\nClick to compare before and after in Code movement", c.kind.title())
         });
-        if let Some(tip) = mark_tip.or(tip) {
+        let tip = mark_tip.or(tip);
+        self.blame_card(ui, &m, tip.is_none() && !blocked);
+        if let Some(tip) = tip {
             resp.on_hover_text_at_pointer(tip);
         }
     }
@@ -724,16 +757,14 @@ impl DiffView {
     /// Who last changed a buffer line; lines edited since the analysis are
     /// the user's own, not committed yet.
     fn blame_of(&self, side: usize, line: usize) -> Option<Arc<crate::blame::Origin>> {
+        self.blame_line(side, line).map(|l| l.origin)
+    }
+
+    fn blame_line(&self, side: usize, line: usize) -> Option<crate::blame::Line> {
         let b = self.blame[side].as_ref()?;
         match self.seg_line[side].get(line).copied().flatten() {
             Some(l) => b.get(l).cloned(),
-            None if line < self.buf[side].lines.len() => Some(Arc::new(crate::blame::Origin {
-                id: "0".repeat(40),
-                author: String::new(),
-                email: String::new(),
-                time: 0,
-                summary: String::new(),
-            })),
+            None if line < self.buf[side].lines.len() => Some(crate::blame::Line::mine()),
             None => None,
         }
     }
@@ -744,8 +775,8 @@ impl DiffView {
         if !self.show_blame {
             return Vec::new();
         }
-        let lines = [Some((self.side, self.cur[self.side].line)), self.hovered_blame];
-        lines.into_iter().flatten().filter_map(|(s, l)| self.blame_of(s, l)).chain(self.menu_blame.clone()).collect()
+        let lines = [Some(self.cursor()), self.hovered_blame, self.card_line(), self.menu_blame];
+        lines.into_iter().flatten().filter_map(|(s, l)| self.blame_of(s, l)).collect()
     }
 
     fn blame_pr(&self, o: &crate::blame::Origin) -> Option<(git2::Oid, &crate::forge::Link)> {
@@ -844,7 +875,9 @@ impl DiffView {
     }
 
     fn hunk_menu(&mut self, ui: &mut Ui) {
-        if let Some(o) = self.menu_blame.clone() {
+        if let Some((side, line)) = self.menu_blame
+            && let Some(o) = self.blame_of(side, line)
+        {
             ui.label(RichText::new(crate::blame::inline(&o, now_secs())).small().weak());
             if let Some((_, pr)) = self.blame_pr(&o)
                 && ui.button(format!("Open Pull Request #{} on {}", pr.number, pr.site)).clicked()
@@ -852,10 +885,10 @@ impl DiffView {
                 pr.open(ui.ctx());
                 ui.close();
             }
-            if let Ok(id) = git2::Oid::from_str(&o.id)
-                && ui.button(format!("Show Commit {} in the History", &o.id[..8])).clicked()
+            if let Some(t) = self.blame_target(side, line)
+                && ui.button(Self::open_label(&t)).clicked()
             {
-                self.requests.push(Request::ShowCommit(id));
+                self.open_blame(side, line);
                 ui.close();
             }
             if self.menu_hunk.is_some() || self.menu_line.is_some() {
@@ -1042,6 +1075,10 @@ impl DiffView {
             // Vim: `do` takes the other window's version into this one, `dp` puts this one there
             Some(Action::DiffObtain) => self.diff_command(self.side == NEW),
             Some(Action::DiffPut) => self.diff_command(self.side == OLD),
+            Some(Action::Blame) => {
+                let (side, line) = self.cursor();
+                self.open_blame(side, line);
+            }
             Some(Action::Ex(cmd)) => self.ex(&cmd),
             Some(Action::ReadOnly) => {
                 self.message = Some(

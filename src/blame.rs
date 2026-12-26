@@ -26,8 +26,24 @@ impl Origin {
     }
 }
 
-/// Blame of one file: an origin per line (None past the end of what was blamed).
-pub type FileBlame = Arc<Vec<Arc<Origin>>>;
+/// A line's blame: the commit, and which line of which file it was there.
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub origin: Arc<Origin>,
+    pub path: Arc<str>,
+    /// 0-based
+    pub line: usize,
+}
+
+impl Line {
+    /// Not in any commit yet.
+    pub fn mine() -> Self {
+        Self { origin: Arc::new(Origin { id: "0".repeat(40), author: String::new(), email: String::new(), time: 0, summary: String::new() }), path: "".into(), line: 0 }
+    }
+}
+
+/// Blame of one file, line by line.
+pub type FileBlame = Arc<Vec<Line>>;
 
 /// Which version of a file to blame.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -96,7 +112,7 @@ impl Blames {
     }
 }
 
-fn run(dir: &PathBuf, key: &Key, contents: Option<String>) -> Option<Vec<Arc<Origin>>> {
+fn run(dir: &PathBuf, key: &Key, contents: Option<String>) -> Option<Vec<Line>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).args(["blame", "--porcelain"]);
     match &key.rev {
@@ -121,36 +137,42 @@ fn run(dir: &PathBuf, key: &Key, contents: Option<String>) -> Option<Vec<Arc<Ori
     let _ = writer.join();
     if !out.status.success() {
         // a file git doesn't know yet: all of it is the user's own
-        let mine = Arc::new(Origin { id: "0".repeat(40), author: String::new(), email: String::new(), time: 0, summary: String::new() });
-        return lines.map(|n| vec![mine; n]);
+        return lines.map(|n| vec![Line::mine(); n]);
     }
     Some(parse(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Parses `git blame --porcelain`: a header per line group, commit details
 /// the first time a commit shows up, then the line itself after a tab.
-pub fn parse(text: &str) -> Vec<Arc<Origin>> {
+pub fn parse(text: &str) -> Vec<Line> {
     #[derive(Default)]
     struct Partial {
         author: String,
         email: String,
         time: i64,
         summary: String,
+        /// the file's name there, as last told: git repeats it when it changes
+        path: Arc<str>,
     }
     let mut details: HashMap<String, Partial> = HashMap::new();
     let mut origins: HashMap<String, Arc<Origin>> = HashMap::new();
-    let mut lines: Vec<(usize, String)> = Vec::new(); // (final line, commit)
+    // (final line, commit, its path there, its line there)
+    let mut lines: Vec<(usize, String, Arc<str>, usize)> = Vec::new();
     let mut current: Option<String> = None;
     for line in text.lines() {
         if line.starts_with('\t') {
+            // the line's header is over: the path is known now
+            if let (Some(l), Some(d)) = (lines.last_mut(), current.as_ref().and_then(|c| details.get(c))) {
+                l.2 = d.path.clone();
+            }
             continue;
         }
         let mut words = line.split(' ');
         let first = words.next().unwrap_or("");
         if first.len() == 40 && first.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let _orig = words.next();
+            let orig = words.next().and_then(|w| w.parse::<usize>().ok()).unwrap_or(1);
             let Some(fin) = words.next().and_then(|w| w.parse::<usize>().ok()) else { continue };
-            lines.push((fin, first.to_string()));
+            lines.push((fin, first.to_string(), "".into(), orig.saturating_sub(1)));
             details.entry(first.to_string()).or_default();
             current = Some(first.to_string());
             continue;
@@ -162,14 +184,14 @@ pub fn parse(text: &str) -> Vec<Arc<Origin>> {
             "author-mail" => d.email = rest.trim_matches(['<', '>']).to_string(),
             "author-time" => d.time = rest.parse().unwrap_or(0),
             "summary" => d.summary = rest.to_string(),
+            "filename" => d.path = rest.into(),
             _ => {}
         }
     }
     let count = lines.iter().map(|l| l.0).max().unwrap_or(0);
-    let unknown = Arc::new(Origin { id: "0".repeat(40), author: String::new(), email: String::new(), time: 0, summary: String::new() });
-    let mut out = vec![unknown; count];
-    for (fin, id) in lines {
-        let o = origins
+    let mut out = vec![Line::mine(); count];
+    for (fin, id, path, line) in lines {
+        let origin = origins
             .entry(id.clone())
             .or_insert_with(|| {
                 let d = details.remove(&id).unwrap_or_default();
@@ -177,7 +199,7 @@ pub fn parse(text: &str) -> Vec<Arc<Origin>> {
             })
             .clone();
         if fin >= 1 {
-            out[fin - 1] = o;
+            out[fin - 1] = Line { origin, path, line };
         }
     }
     out
@@ -198,22 +220,6 @@ pub fn inline(o: &Origin, now: i64) -> String {
     format!("{}, {} • {}", o.author, crate::ui::widgets::format_time(o.time, now), o.summary)
 }
 
-/// The hover text: commit, author, absolute and relative date, summary.
-pub fn details(o: &Origin, now: i64) -> String {
-    if o.uncommitted() {
-        return "Not committed yet".into();
-    }
-    format!(
-        "{}  {} <{}>\n{} ({})\n\n{}",
-        &o.id[..10],
-        o.author,
-        o.email,
-        crate::ui::widgets::format_date(o.time),
-        crate::ui::widgets::format_time(o.time, now),
-        o.summary
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,10 +229,11 @@ mod tests {
         let a = "a".repeat(40);
         let b = "b".repeat(40);
         let text = format!(
-            "{a} 1 1 2\nauthor Ann\nauthor-mail <ann@x>\nauthor-time 100\nsummary First\nfilename f\n\tone\n{a} 2 2\n\ttwo\n{b} 5 3 1\nauthor Bob\nauthor-mail <bob@x>\nauthor-time 200\nsummary Second\nfilename f\n\tthree\n"
+            "{a} 1 1 2\nauthor Ann\nauthor-mail <ann@x>\nauthor-time 100\nsummary First\nfilename f\n\tone\n{a} 2 2\n\ttwo\n{b} 5 3 1\nauthor Bob\nauthor-mail <bob@x>\nauthor-time 200\nsummary Second\nfilename f\n\tthree\n{a} 9 4 1\nfilename old name\n\tfour\n"
         );
         let v = parse(&text);
-        assert_eq!(v.len(), 3);
+        assert_eq!(v.iter().map(|l| (&*l.path, l.line)).collect::<Vec<_>>(), [("f", 0), ("f", 1), ("f", 4), ("old name", 8)]);
+        let v: Vec<_> = v.into_iter().map(|l| l.origin).collect();
         assert_eq!((v[0].author.as_str(), v[1].summary.as_str(), v[2].author.as_str(), v[2].time), ("Ann", "First", "Bob", 200));
         assert!(Arc::ptr_eq(&v[0], &v[1]));
     }
