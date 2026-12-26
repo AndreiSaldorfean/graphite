@@ -21,8 +21,9 @@ line diffs that read like VS Code's, and moved code has its own place, the
 and went to, and under it the file it left and the file it reached side by
 side, the moved block framed in each and joined by a ribbon, instead of an
 unrelated deletion and insertion. Diffs are plain `git diff` (histogram) and moves are git's own
-`--color-moved`, so they work for any language or text file; tree-sitter
-only colours the hunks (and never parses whole files).
+`--color-moved`, so they work for any language or text file. The normal diff
+highlights just its hunks. Branch Review can also analyze full Rust and C
+files with Tree-sitter on demand.
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -40,7 +41,7 @@ its task needs on one screen, and is as you left it when you come back:
 | --- | --- |
 | **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them, and a box under them to commit (or amend) what is staged |
 | **History** | the commit graph; pick a commit for its message, files and diff; edit a commit's message, or move it up or down the branch |
-| **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
+| **Review** | this branch against the one it would merge into: overview, commits, diff, code movement, notes, AI chat |
 | **Compare** | what differs between two branches, tags or commits: pick From and To, then see the commits, the diff file by file, code movement, or the raw diff |
 | **Stashes** | the stashes, each with its files and diff; search them, and rename one (double-click, F2 or Rename) without moving it in the list |
 | **Search** | text in the history's changes and messages, each match in its commit |
@@ -114,10 +115,15 @@ its task needs on one screen, and is as you left it when you come back:
   Its **Code movement** tab takes the whole branch as one squashed commit
   (merge base → head), so code cut in one commit and pasted in another
   shows up as a move.
+- **Review → Overview** groups edits by possible calls, keeps moved text
+  separate from edits and links each item back to the full diff. Choose
+  **Search unchanged callers** for a wider search or **Test runs** to
+  compare recorded observations. [Usage and research credits](docs/review-research.md).
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
-  leave its own inline notes.
+  suggest inline comments or tasks. Review each suggestion before saving it.
+  **Explain selection** in Overview asks about one change with source links.
 - Moved code found whatever the language, within a file or across files,
   wherever git's `--color-moved` sees it (blocks of 20 letters and digits
   or more, indentation may change), also when it changed a little on the
