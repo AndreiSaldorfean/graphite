@@ -39,13 +39,22 @@ its task needs on one screen, and is as you left it when you come back:
 | Page | What's on it |
 | --- | --- |
 | **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them, and a box under them to commit (or amend) what is staged |
-| **History** | the commit graph; pick a commit for its message, files and diff |
+| **History** | the commit graph; pick a commit for its message, files and diff; edit a commit's message, or move it up or down the branch |
 | **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
 | **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
 | **Stashes** | the stashes, each with its files and diff; search them, and rename one (double-click, F2 or Rename) without moving it in the list |
 | **Search** | text in the history's changes and messages, each match in its commit |
 
 - Commit graph of all branches; click a commit or a stash to see its changes
+- **Rewrite the branch** from the graph's menu (right-click a commit): Edit
+  Commit Message… (`R`, or Edit message over the commit), Move Up / Move Down
+  (`Alt+↑` / `Alt+↓`) to change the order, or drag a commit to its new place
+  along the branch. What can't be done says why (a merge in the way, a rebase
+  in progress, not on this branch): under the menu item, beside the pointer
+  while dragging, and over the graph if it's tried. The commits after it are made
+  again on top, in memory: the working tree and index aren't touched, and
+  nothing changes if moving it conflicts. A pushed commit asks first, as
+  the remote will need a force push
 - Side-by-side line diffs from `git diff` (histogram, like VS Code): changed lines that are
   alike sit side by side with the words that differ marked. The file's
   title is its name in bold, then its folder smaller and dimmer

@@ -316,6 +316,72 @@ impl State {
     }
 
     /// "Amend staged changes into …?" for the amend waiting on it.
+    /// Editing a commit's message: the whole message, then Save.
+    pub fn reword_ui(&mut self, ctx: &egui::Context) {
+        let Some((id, _)) = self.reword.as_ref() else { return };
+        let id = *id;
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        // looked up once per dialog: the push check walks the remote branches
+        let info_id = Id::unique(("reword-info", id));
+        let (later, pushed) = ctx.data(|d| d.get_temp::<(usize, bool)>(info_id)).unwrap_or_else(|| {
+            let later = self.repo.resolve("HEAD").ok().and_then(|h| self.repo.ahead_behind(id, h).ok()).map_or(0, |(ahead, _)| ahead);
+            let info = (later, self.repo.is_pushed(id));
+            ctx.data_mut(|d| d.insert_temp(info_id, info));
+            info
+        });
+        let short = id.to_string()[..8].to_string();
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("reword")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("Edit commit message").font(bold(16.0)).color(c.fg));
+            ui.label(RichText::new(&short).monospace().color(c.fg_dim));
+            let Some((_, text)) = self.reword.as_mut() else { return };
+            let edit = ui.add(egui::TextEdit::multiline(text).id_salt("reword-message").desired_rows(6).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+            if !edit.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                edit.request_focus();
+            }
+            let empty = text.trim().is_empty();
+            let after = match later {
+                0 => "It's the latest commit.".to_string(),
+                1 => "The 1 commit after it is made again on top, unchanged.".to_string(),
+                n => format!("The {n} commits after it are made again on top, unchanged."),
+            };
+            ui.label(RichText::new(format!("{after} Files and local changes stay as they are.")).color(c.fg_dim));
+            if pushed {
+                ui.label(RichText::new("It's already pushed: the remote branch will need a force push.").color(c.danger));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!empty, egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(c.focus)).on_disabled_hover_text("A commit needs a message").clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Ctrl+Enter / Esc").small().color(c.fg_dim));
+            });
+            if !empty && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                decided = Some(true);
+            }
+        });
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        if decided.is_some() {
+            ctx.data_mut(|d| d.remove_temp::<(usize, bool)>(info_id));
+        }
+        match decided {
+            Some(true) => {
+                if let Some((id, text)) = self.reword.take() {
+                    self.reword_commit(id, &text);
+                }
+            }
+            Some(false) => self.reword = None,
+            None => {}
+        }
+    }
+
     pub fn confirm_amend_ui(&mut self, ctx: &egui::Context) {
         let Some(plan) = self.confirm_amend.clone() else { return };
         let c = Colors::new(ctx.global_style().visuals.dark_mode);
@@ -881,6 +947,17 @@ impl State {
             }
             Confirm::RemoveFromCommit { .. } => return, // its own dialog
             Confirm::MergeReview { .. } => return, // its own dialog
+            Confirm::MoveCommit { id, by } => {
+                let summary = self.repo.summary(*id).unwrap_or_default();
+                let n = by.unsigned_abs();
+                let places = if n == 1 { "1 place".to_string() } else { format!("{n} places") };
+                (
+                    format!("Move \"{summary}\" {} {places}?", if *by > 0 { "up" } else { "down" }),
+                    format!("It's already pushed: the remote's {} will need a force push (git push --force-with-lease) to take the new order, and anyone who pulled it will have to rebase.", self.branch),
+                    "Move It",
+                    true,
+                )
+            }
             Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files open on the Changes page to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
         };
         let mut decided = None;
@@ -1083,6 +1160,24 @@ impl State {
             });
         });
 
+        // why the last move or reword didn't happen, until dismissed
+        if let Some(notice) = self.history_notice.clone() {
+            let mut close = false;
+            egui::Frame::NONE.fill(c.deleted.gamma_multiply(0.12)).stroke(Stroke::new(1.0, c.deleted.gamma_multiply(0.6))).inner_margin(Margin::symmetric(10, 6)).outer_margin(Margin { left: 10, right: 10, top: 0, bottom: 8 }).corner_radius(6).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = icon_button(ui, Icon::Close, "Dismiss").clicked();
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(notice).color(c.fg)).wrap());
+                        });
+                    });
+                });
+            });
+            if close {
+                self.history_notice = None;
+            }
+        }
+
         // only commits that move code: scanned in the background, newest first
         let filter = self.moves_filter;
         let mut visible: Vec<usize> = (0..self.commits.len()).collect();
@@ -1174,10 +1269,18 @@ impl State {
 
         let mut clicked = None;
         let mut amend_into = None;
+        let mut reword = None;
+        let mut move_commit = None;
         let mut compare: Option<(String, String)> = None;
         let mut compare_base: Option<(String, String)> = None;
         let mut mark_for_compare = None;
-        let mut merge_branch = None;
+        // dragging a commit along the branch: where each of the branch's
+        // commits sits on it (newest 0), following first parents from HEAD
+        let chain: std::collections::HashMap<git2::Oid, usize> = if self.dragging.is_some() { self.head_chain() } else { Default::default() };
+        let mut drop_at: Option<(Rect, isize)> = None;
+        let mut drag_started = None;
+        let mut drag_stopped = false;
+        let pointer = ui.ctx().pointer_interact_pos();
         let move_info = |id: &git2::Oid| self.move_scan.as_ref().filter(|_| filter).and_then(|(s, ..)| s.found.get(id).copied());
         let mut scroll = egui::ScrollArea::vertical().id_salt((if filter { "graph-moves-scroll" } else { "graph-scroll" }, narrow)).auto_shrink(false);
         if std::mem::take(&mut self.reveal_commit)
@@ -1188,9 +1291,23 @@ impl State {
         scroll.show_rows(ui, row_h, visible.len(), |ui, range| {
             for i in range.map(|k| visible[k]) {
                 let (commit, row) = (&self.commits[i], &self.rows[i]);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), if filter { Sense::click() } else { Sense::click_and_drag() });
                 let selected = self.commit == Some(commit.id);
-                row_bg(ui, rect, selected, resp.hovered());
+                let dragged = self.dragging == Some(commit.id);
+                row_bg(ui, rect, selected || dragged, resp.hovered() && self.dragging.is_none());
+                if resp.drag_started() {
+                    drag_started = Some(commit.id);
+                }
+                if resp.drag_stopped() {
+                    drag_stopped = true;
+                }
+                // the row under the pointer, if it's on the branch: the drop place
+                if let (Some(d), Some(at)) = (self.dragging, pointer)
+                    && rect.contains(at)
+                    && let (Some(&from), Some(&to)) = (chain.get(&d), chain.get(&commit.id))
+                {
+                    drop_at = Some((rect, from as isize - to as isize));
+                }
                 let p = ui.painter_at(rect);
                 let (desc_x, author_x, date_x, hash_x) = cols(rect);
                 let gp = p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(rect.min, Pos2::new(desc_x - 4.0, rect.bottom()))));
@@ -1266,22 +1383,17 @@ impl State {
                 if resp.clicked() {
                     clicked = Some(commit.id);
                 }
+                if self.dragging.is_some() {
+                    continue;
+                }
                 resp.context_menu(|ui| {
-                    if ui.button("Show History of This Commit").clicked() {
-                        pick = Some(Some(commit.id.to_string()[..10].to_string()));
-                        ui.close();
-                    }
-                    for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
-                        if ui.button(format!("Show History of {}", r.name)).clicked() {
-                            pick = Some(Some(r.name.clone()));
+                    if self.graph_focus.is_some() {
+                        if ui.button("Show All Branches").clicked() {
+                            pick = Some(None);
                             ui.close();
                         }
+                        ui.separator();
                     }
-                    if self.graph_focus.is_some() && ui.button("Show All Branches").clicked() {
-                        pick = Some(None);
-                        ui.close();
-                    }
-                    ui.separator();
                     let short = commit.id.to_string()[..8].to_string();
                     let mark = self.compare_mark;
                     if let Some(m) = mark
@@ -1307,12 +1419,33 @@ impl State {
                             compare_base = Some((self.branch.clone(), r.name.clone()));
                             ui.close();
                         }
-                        if r.kind != RefKind::Tag && ui.button(format!("Merge {} into {}…", r.name, self.branch)).clicked() {
-                            merge_branch = Some(r.name.clone());
-                            ui.close();
-                        }
                     }
                     ui.separator();
+                    // what can't be done says why, under it
+                    let stash = self.stashes.iter().any(|s| s.id == commit.id);
+                    let check = |r: anyhow::Result<()>| if stash { Err("Stashes can't be rewritten".to_string()) } else { r.map_err(|e| sentence(&format!("{e:#}"))) };
+                    let item = |ui: &mut Ui, label: &str, keys: &str, why: &Result<(), String>| -> bool {
+                        let clicked = ui.add_enabled(why.is_ok(), egui::Button::new(label).shortcut_text(keys)).clicked();
+                        if let Err(w) = why {
+                            ui.add(egui::Label::new(RichText::new(w).small().color(c.fg_dim)).wrap());
+                        }
+                        clicked
+                    };
+                    if item(ui, "Edit Commit Message…", "R", &check(self.repo.reword_check(commit.id))) {
+                        reword = Some(commit.id);
+                        ui.close();
+                    }
+                    if item(ui, "Move Up (Later)", "Alt+↑", &check(self.repo.move_check(commit.id, 1))) {
+                        move_commit = Some((commit.id, 1));
+                        ui.close();
+                    }
+                    if item(ui, "Move Down (Earlier)", "Alt+↓", &check(self.repo.move_check(commit.id, -1))) {
+                        move_commit = Some((commit.id, -1));
+                        ui.close();
+                    }
+                    if !filter && check(Ok(())).is_ok() {
+                        ui.label(RichText::new("Or drag it to its new place").small().color(c.fg_dim));
+                    }
                     let staged = self.status.staged.len();
                     let amend = egui::Button::new("Amend Staged Changes into This Commit…").shortcut_text("Shift+A");
                     let r = ui.add_enabled(staged > 0, amend).on_disabled_hover_text("Stage some changes first");
@@ -1327,7 +1460,61 @@ impl State {
                     }
                 });
             }
+            // the drop place: a line where the commit goes, and what it says
+            if let Some(d) = self.dragging
+                && let Some(at) = pointer
+            {
+                let (text, ok) = match drop_at {
+                    Some((_, 0)) => ("Drop it on another commit of the branch".to_string(), true),
+                    Some((rect, by)) => {
+                        let check = self.repo.move_check(d, by);
+                        let y = if by > 0 { rect.top() } else { rect.bottom() };
+                        let color = if check.is_ok() { c.focus } else { c.deleted };
+                        ui.painter().line_segment([Pos2::new(rect.left() + 8.0, y), Pos2::new(rect.right() - 8.0, y)], Stroke::new(2.5, color));
+                        ui.painter().circle_filled(Pos2::new(rect.left() + 8.0, y), 4.0, color);
+                        match check {
+                            Ok(()) => (format!("Move {} {}", if by > 0 { "up" } else { "down" }, if by.abs() == 1 { "1 place".into() } else { format!("{} places", by.abs()) }), true),
+                            Err(e) => (sentence(&format!("{e:#}")), false),
+                        }
+                    }
+                    None => ("Only along the current branch".to_string(), false),
+                };
+                let summary = self.repo.summary(d).unwrap_or_default();
+                egui::Area::new(Id::unique("commit-drag")).order(egui::Order::Tooltip).fixed_pos(at + Vec2::new(14.0, 10.0)).interactable(false).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(summary).strong().color(c.fg));
+                        ui.label(RichText::new(text).small().color(if ok { c.fg_dim } else { c.deleted }));
+                    });
+                });
+                // near an edge, the list scrolls to more of the branch
+                let view = ui.clip_rect();
+                let edge = 36.0;
+                if at.y < view.top() + edge {
+                    ui.scroll_with_delta(Vec2::new(0.0, 10.0));
+                } else if at.y > view.bottom() - edge {
+                    ui.scroll_with_delta(Vec2::new(0.0, -10.0));
+                }
+                ui.ctx().request_repaint();
+            }
         });
+        // a drag starts a move only on a commit that can be rewritten here
+        if let Some(id) = drag_started {
+            match self.repo.reword_check(id) {
+                // not opened yet: that would narrow the graph under the pointer
+                Ok(()) if !self.stashes.iter().any(|s| s.id == id) => self.dragging = Some(id),
+                Ok(()) => {}
+                Err(e) => self.history_notice = Some(format!("Can't move {}: {}", &id.to_string()[..8], sentence(&format!("{e:#}")))),
+            }
+        }
+        if self.dragging.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging = None;
+        }
+        if (drag_stopped || (self.dragging.is_some() && !ui.input(|i| i.pointer.any_down())))
+            && let Some(id) = self.dragging.take()
+            && let Some((_, by)) = drop_at.filter(|(_, by)| *by != 0)
+        {
+            move_commit = Some((id, by));
+        }
         if let Some(id) = clicked {
             self.pick_commit(id);
         }
@@ -1339,6 +1526,26 @@ impl State {
         if let Some(id) = amend_into {
             self.request_amend(id);
         }
+        // over the graph, for the selected commit: R rewords it, Alt+↑/↓ moves it
+        let keys = ui.rect_contains_pointer(full) && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
+        if keys && let Some(id) = self.commit && self.commits.iter().any(|c| c.id == id) {
+            ui.input(|i| {
+                if i.modifiers.is_none() && i.key_pressed(egui::Key::R) {
+                    reword = Some(id);
+                }
+                for (key, by) in [(egui::Key::ArrowUp, 1), (egui::Key::ArrowDown, -1)] {
+                    if i.modifiers.alt && i.key_pressed(key) {
+                        move_commit = Some((id, by));
+                    }
+                }
+            });
+        }
+        if let Some(id) = reword {
+            self.start_reword(id);
+        }
+        if let Some((id, by)) = move_commit {
+            self.request_move(id, by);
+        }
         if let Some(id) = mark_for_compare {
             self.compare_mark = Some(id);
         }
@@ -1347,9 +1554,6 @@ impl State {
         }
         if let Some((a, b)) = compare_base {
             self.compare_revs(&a, &b, true);
-        }
-        if let Some(name) = merge_branch {
-            self.confirm = Some(Confirm::MergeBranch(name));
         }
         if let Some(rev) = pick {
             self.focus_query.clear();
@@ -2065,6 +2269,12 @@ fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stri
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
     clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
     resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
+}
+
+/// An error as a sentence: its first letter capital (git's are lower case).
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |f| f.to_uppercase().chain(chars).collect())
 }
 
 /// The stash message's edit box, while one is renamed.
