@@ -30,7 +30,7 @@ branch:
   direct_commits: false
 commit:
   format: '{type}({scope}): {subject}'
-  max_subject_length: 72
+  max_subject_length: 80
   body: required
   scopes:
   - core
