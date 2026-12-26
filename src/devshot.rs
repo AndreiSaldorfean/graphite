@@ -7,6 +7,7 @@
 //! [GRAPHITE_SPECIAL=1: whitespace and special characters shown]
 //! [GRAPHITE_REPOS=1: the repositories listed beside the page]
 //! [GRAPHITE_STASH_QUERY=text: the Stashes page searched; GRAPHITE_STASH_RENAME=text: its stash being renamed]
+//! [GRAPHITE_COMMIT_MESSAGE=text: typed in the Changes page's commit box, \n for a new line]
 
 use eframe::egui::{self, ViewportCommand};
 

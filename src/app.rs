@@ -188,6 +188,10 @@ pub struct State {
     /// the history search being typed, and the one running or shown
     pub search_query: crate::search::Query,
     pub search: Option<crate::search::Search>,
+    /// the Changes page's commit message, as typed so far
+    pub commit_message: String,
+    /// the commit goes into HEAD instead (git commit --amend)
+    pub commit_amend: bool,
     /// the Stashes page's filter text
     pub stash_query: String,
     /// the stash being renamed, and its new message as typed so far
@@ -328,6 +332,10 @@ impl App {
         state.refresh_local();
         let page = env("GRAPHITE_SHOW").and_then(|p| Page::named(&p));
         state.open_first_page(page);
+        // screenshots: a commit message typed on the Changes page
+        if let Some(m) = env("GRAPHITE_COMMIT_MESSAGE") {
+            state.commit_message = m.replace("\\n", "\n");
+        }
         // screenshots: the Stashes page searched, or its open stash renamed
         if let Some(q) = env("GRAPHITE_STASH_QUERY") {
             state.stash_query = q;
@@ -590,6 +598,8 @@ impl State {
             blames: crate::blame::Blames::new(repo_workdir),
             search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
             search: None,
+            commit_message: String::new(),
+            commit_amend: false,
             stash_query: String::new(),
             stash_rename: None,
             search_folded: HashSet::new(),
@@ -732,6 +742,33 @@ impl State {
         if let Some(s) = self.stashes.first() {
             self.pick_commit(s.id);
         }
+    }
+
+    /// Commits the staged files with the typed message (or amends HEAD).
+    pub fn commit_changes(&mut self) {
+        let amend = self.commit_amend;
+        match self.repo.commit_staged(&self.commit_message, amend) {
+            Ok(_) => {
+                self.commit_message.clear();
+                self.commit_amend = false;
+                self.error = None;
+                self.reload_all();
+            }
+            Err(e) => self.error = Some(format!("{}: {e:#}", if amend { "amending" } else { "committing" })),
+        }
+    }
+
+    /// Turns amending on or off. On, an empty message box gets HEAD's
+    /// message to edit; off, that message goes again if it wasn't changed.
+    pub fn set_commit_amend(&mut self, on: bool) {
+        let head = self.repo.resolve("HEAD").ok().map(|id| self.repo.full_message(id));
+        let has_head = head.is_some();
+        match head {
+            Some(m) if on && self.commit_message.trim().is_empty() => self.commit_message = m,
+            Some(m) if !on && self.commit_message == m => self.commit_message.clear(),
+            _ => {}
+        }
+        self.commit_amend = on && has_head;
     }
 
     /// Gives stash `id` a new message; it stays where it is in the list.

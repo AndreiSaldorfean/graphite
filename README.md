@@ -38,7 +38,7 @@ its task needs on one screen, and is as you left it when you come back:
 
 | Page | What's on it |
 | --- | --- |
-| **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them |
+| **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them, and a box under them to commit (or amend) what is staged |
 | **History** | the commit graph; pick a commit for its message, files and diff |
 | **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
 | **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
@@ -51,7 +51,9 @@ its task needs on one screen, and is as you left it when you come back:
   title is its name in bold, then its folder smaller and dimmer
   (`frame.c  src/proto`), as in Code movement's cards and files
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
-  single changes
+  single changes, then commit them: write the message under the list and
+  press Commit (or Ctrl+Enter). Amend puts them, and the message, into the
+  last commit instead. It runs `git commit`, so hooks and signing apply
 - **Vim keys** in the diff view: motions, counts, operators (`d c y`), insert
   mode, undo / redo, `:w`
 - Edit the working-tree side in place; the diff re-aligns as you type

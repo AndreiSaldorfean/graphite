@@ -1,6 +1,6 @@
 //! Access to the repository: history, stashes and changed files (read
 //! only), plus the few writes local changes need: staging and unstaging
-//! files or parts of files.
+//! files or parts of files, committing them, and renaming stashes.
 
 use std::path::{Path, PathBuf};
 
@@ -606,6 +606,22 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Commits what is staged, or with `amend` puts it (and the message) into
+    /// HEAD instead. Through git itself, so hooks, signing and the user's
+    /// identity work as on the command line. The new commit's id.
+    pub fn commit_staged(&self, message: &str, amend: bool) -> Result<Oid> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("a commit needs a message");
+        }
+        let mut args = vec!["commit", "-m", message];
+        if amend {
+            args.push("--amend");
+        }
+        self.git_cli(&args)?;
+        self.resolve("HEAD")
+    }
+
     // ------------------------------------------------------------ merging
 
     /// The merge, rebase, cherry-pick or revert in progress, if any.
@@ -836,6 +852,11 @@ impl Repo {
     /// A commit's message after its summary line (empty if there's none).
     pub fn body(&self, id: Oid) -> String {
         self.git.find_commit(id).ok().and_then(|c| c.body().ok().flatten().map(|b| b.trim().to_string())).unwrap_or_default()
+    }
+
+    /// A commit's whole message, summary and body, without the end's blank lines.
+    pub fn full_message(&self, id: Oid) -> String {
+        self.git.find_commit(id).ok().map(|c| String::from_utf8_lossy(c.message_bytes()).trim_end().to_string()).unwrap_or_default()
     }
 
     pub fn merge_base(&self, a: Oid, b: Oid) -> Result<Oid> {
@@ -1100,6 +1121,41 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").status().unwrap().success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn commits_only_what_is_staged() {
+        let dir = std::env::temp_dir().join(format!("graphite-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "user.email", "t@t"]);
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "first"]);
+        fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        repo.stage_file("b.txt").unwrap();
+
+        assert!(repo.commit_staged("  \n ", false).is_err());
+        let id = repo.commit_staged("\nAdd b\n\nwith a body\n", false).unwrap();
+        assert_eq!(repo.summary(id).as_deref(), Some("Add b"));
+        assert_eq!(repo.body(id).trim(), "with a body");
+        assert_eq!(repo.changed_files(id).unwrap().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+
+        // amending: a new message, and the staged change goes in too
+        repo.stage_file("a.txt").unwrap();
+        let amended = repo.commit_staged("Add b, change a", true).unwrap();
+        assert_ne!(amended, id);
+        assert_eq!(repo.first_parent(amended), repo.first_parent(id));
+        assert_eq!(repo.changed_files(amended).unwrap().len(), 2);
+        assert!(repo.status().unwrap().unstaged.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -155,7 +155,11 @@ impl State {
         {
             ops.push(Op::OpenFileMap);
         }
-        egui::ScrollArea::vertical().id_salt("files-scroll").auto_shrink(false).show(ui, |ui| {
+        // the commit box sits under the list: leave it the room it took last time
+        let commit_box = local && self.operation.is_none();
+        let box_id = Id::unique("commit-box-height");
+        let box_h = if commit_box { ui.data(|d| d.get_temp::<f32>(box_id)).unwrap_or(150.0) } else { 0.0 };
+        egui::ScrollArea::vertical().id_salt("files-scroll").auto_shrink(false).max_height((ui.available_height() - box_h).max(60.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.commit {
                 _ if local => self.local_lists(ui, focused, &mut ops, &mut order),
@@ -165,6 +169,12 @@ impl State {
             }
             ui.add_space(8.0);
         });
+        if commit_box {
+            let top = ui.cursor().top();
+            self.commit_box(ui);
+            let h = ui.min_rect().bottom() - top;
+            ui.data_mut(|d| d.insert_temp(box_id, h));
+        }
         self.order = order;
         if local
             && let Some(i) = self.pending_row.take()
@@ -524,6 +534,59 @@ impl State {
     }
 
     /// The merge / rebase in progress: what it is, Continue and Abort.
+    /// Under the local changes: the message, and the button that commits
+    /// what is staged (or amends the last commit). Ctrl+Enter commits too.
+    fn commit_box(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        let staged = self.status.staged.len();
+        let unsaved = !self.overrides().is_empty();
+        super::layout::rule(ui);
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let hint = if self.commit_amend { "The last commit's message" } else { "Commit message" };
+            let edit = ui.add(egui::TextEdit::multiline(&mut self.commit_message).id_salt("commit-message").hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
+            let ctrl_enter = edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+
+            let empty = self.commit_message.trim().is_empty();
+            let why = if empty {
+                Some("Write a message first")
+            } else if staged == 0 && !self.commit_amend {
+                Some("Stage the files to commit first")
+            } else {
+                None
+            };
+            let mut amend = self.commit_amend;
+            let mut go = false;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut amend, "Amend").on_hover_text("Put the staged changes and this message into the last commit instead (git commit --amend)");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let files = match staged {
+                        0 => String::new(),
+                        1 => " 1 file".into(),
+                        n => format!(" {n} files"),
+                    };
+                    let label = if self.commit_amend { format!("Amend{files}") } else { format!("Commit{files} to {}", self.branch) };
+                    let button = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(c.focus);
+                    let r = ui.add_enabled(why.is_none(), button);
+                    let r = match why {
+                        Some(w) => r.on_disabled_hover_text(w),
+                        None => r.on_hover_text("Ctrl+Enter in the message"),
+                    };
+                    go = r.clicked();
+                });
+            });
+            if unsaved {
+                ui.label(RichText::new("Unsaved edits in the editor aren't part of it until they're saved and staged.").small().color(c.fg_dim));
+            }
+            if amend != self.commit_amend {
+                self.set_commit_amend(amend);
+            }
+            if (go || ctrl_enter) && why.is_none() {
+                self.commit_changes();
+            }
+        });
+    }
+
     fn operation_banner(&self, ui: &mut Ui, ops: &mut Vec<Op>) {
         let Some(op) = &self.operation else { return };
         let c = Colors::of(ui);
