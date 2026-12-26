@@ -260,7 +260,7 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
 /// side stand alone (any diff marks the lines carry are dropped). No
 /// labels, no moves (Code movement has those).
 pub fn plain_diff(f: &FileView) -> FileView {
-    use super::moved::{ALIKE, Word, likeness, plain, refine, squash, tag_words, word_ops_exact};
+    use super::moved::{ALIKE, likeness, plain, refine, squash, tag_words, word_ops_exact};
     let text = |l: &Vec<Seg>| l.iter().map(|s| s.0.as_str()).collect::<String>();
     let (a, b): (Vec<String>, Vec<String>) = (f.old_lines.iter().map(text).collect(), f.new_lines.iter().map(text).collect());
     let mut old_lines: Vec<Vec<Seg>> = f.old_lines.iter().map(|l| plain(l)).collect();
@@ -299,13 +299,12 @@ pub fn plain_diff(f: &FileView) -> FileView {
             blocks.push(block("chg", o, n));
             i = j;
         }
-        // the words that differ in each pair
+        // the words that differ in each pair: replaced, or only on one side
         for r in &rows {
             if let (Some(x), Some(y)) = *r {
                 let (wa, wb) = word_ops_exact(&a[x], &b[y]);
-                let side = |r: Vec<super::moved::WordRange>, w: Word| r.into_iter().map(|(s, e, k)| (s, e, if k == Word::Rep { w } else { k })).collect::<Vec<_>>();
-                old_lines[x] = tag_words(&old_lines[x], &side(wa, Word::Del));
-                new_lines[y] = tag_words(&new_lines[y], &side(wb, Word::Ins));
+                old_lines[x] = tag_words(&old_lines[x], &wa);
+                new_lines[y] = tag_words(&new_lines[y], &wb);
             }
         }
     }
@@ -495,8 +494,8 @@ pub(crate) mod tests {
         check(&p);
         assert_eq!(p.blocks.iter().map(|b| (b.k, b.o, b.n)).collect::<Vec<_>>(), [("eq", Some([0, 1]), Some([0, 1])), ("chg", Some([1, 2]), Some([1, 2])), ("eq", Some([2, 3]), Some([2, 3]))]);
         let marked = |l: &[Seg], c: &str| l.iter().filter(|s| s.1 == c).map(|s| s.0.clone()).collect::<Vec<_>>();
-        assert_eq!(marked(&p.old_lines[1], "del"), ["ENOSPC"]);
-        assert_eq!(marked(&p.new_lines[1], "ins"), ["EOVERFLOW"]);
+        assert_eq!(marked(&p.old_lines[1], "rep"), ["ENOSPC"]);
+        assert_eq!(marked(&p.new_lines[1], "rep"), ["EOVERFLOW"]);
     }
 
     #[test]

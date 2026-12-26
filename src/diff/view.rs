@@ -1783,7 +1783,7 @@ pub(crate) fn seg_job(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, itali
 /// How a line's word classes are painted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Words {
-    /// the diff view: del / ins / mov backgrounds
+    /// the diff view: del / ins backgrounds, as light as its lines'
     Diff,
     /// the File map's move view: stronger del / ins, to read on the red and
     /// green line backgrounds
@@ -1876,8 +1876,8 @@ fn whitespace() -> Whitespace {
     }
 }
 
-/// [`seg_job`], painting "del" / "ins" for `words`; "rep" (a word replaced
-/// inside a move) is blue either way. Whitespace shows as the setting says
+/// [`seg_job`], painting "del" / "ins" for `words`; "rep" (a word that
+/// was another one before) is blue either way. Whitespace shows as the setting says
 /// (marks take the place of the spaces, so columns don't move).
 pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words) -> LayoutJob {
     seg_job_marked(segs, font, rh, pal, italic, words, Show { whitespace: whitespace(), special: special() })

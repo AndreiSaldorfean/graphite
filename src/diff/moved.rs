@@ -69,6 +69,38 @@ pub fn word_ops_exact(a: &str, b: &str) -> (Vec<WordRange>, Vec<WordRange>) {
     word_ops_with(a, b, true)
 }
 
+/// The parts of a name: `MACRO_NAME_V1` is MACRO _ NAME _ V1, `getHTTPPort`
+/// is get HTTP Port.
+fn name_parts(s: &str) -> Vec<&str> {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 1..chars.len() {
+        let (prev, (at, c)) = (chars[i - 1].1, chars[i]);
+        let next_lower = chars.get(i + 1).is_some_and(|n| n.1.is_lowercase());
+        if (prev == '_') != (c == '_') || (c.is_uppercase() && (prev.is_lowercase() || (prev.is_uppercase() && next_lower))) {
+            out.push(&s[start..at]);
+            start = at;
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// How many characters two names have in common at their start and at their
+/// end, in whole parts (`_` alone doesn't count). Numbers have no parts.
+fn shared_parts(a: &str, b: &str) -> (usize, usize) {
+    if [a, b].iter().any(|s| s.starts_with(|c: char| c.is_ascii_digit())) {
+        return (0, 0);
+    }
+    let (pa, pb) = (name_parts(a), name_parts(b));
+    let count = |parts: &[&str]| if parts.iter().all(|p| p.starts_with('_')) { 0 } else { parts.iter().map(|p| p.chars().count()).sum() };
+    let head = pa.iter().zip(&pb).take_while(|(x, y)| x == y).count();
+    let left = pa.len().min(pb.len()) - head;
+    let tail = pa.iter().rev().zip(pb.iter().rev()).take(left).take_while(|(x, y)| x == y).count();
+    (count(&pa[..head]), count(&pa[pa.len() - tail..]))
+}
+
 fn word_ops_with(a: &str, b: &str, exact: bool) -> (Vec<WordRange>, Vec<WordRange>) {
     use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
     let (ta, tb) = (split_tokens(a, exact), split_tokens(b, exact));
@@ -111,8 +143,17 @@ fn word_ops_with(a: &str, b: &str, exact: bool) -> (Vec<WordRange>, Vec<WordRang
             // removal or addition
             DiffTag::Replace => match (wa, wb) {
                 (Some((x, y)), Some((u, v))) => {
-                    ra.push((x, y, Word::Rep));
-                    rb.push((u, v, Word::Rep));
+                    // one name for another: only the parts of it that differ
+                    let (head, tail) = if oa.len() == 1 && ob.len() == 1 { shared_parts(ta[oa.start], tb[ob.start]) } else { (0, 0) };
+                    let (x, y, u, v) = (x + head, y - tail, u + head, v - tail);
+                    match (x < y, u < v) {
+                        (true, true) => {
+                            ra.push((x, y, Word::Rep));
+                            rb.push((u, v, Word::Rep));
+                        }
+                        (true, false) => ra.push((x, y, Word::Del)),
+                        (false, _) => rb.push((u, v, Word::Ins)),
+                    }
                 }
                 (Some((x, y)), None) => ra.push((x, y, Word::Del)),
                 (None, Some((u, v))) => rb.push((u, v, Word::Ins)),
@@ -271,6 +312,27 @@ mod tests {
         assert_eq!(w("function f()", "export function f()"), (vec![], vec![(0, 6, Word::Ins)]));
         assert_eq!(w("    return x;", "\treturn  x;"), (vec![], vec![]), "whitespace only: nothing");
         assert_eq!(w("a", "a"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_changed_name_marks_only_the_part_that_differs() {
+        let part = |a: &str, b: &str| {
+            let (old, new) = word_ops_exact(a, b);
+            let cut = |s: &str, r: &[WordRange]| r.iter().map(|&(f, t, w)| (s.chars().skip(f).take(t - f).collect::<String>(), w)).collect::<Vec<_>>();
+            (cut(a, &old), cut(b, &new))
+        };
+        let rep = |a: &str, b: &str| (vec![(a.to_string(), Word::Rep)], vec![(b.to_string(), Word::Rep)]);
+        assert_eq!(part("if(MACRO_NAME_V1 == var)", "if(MACRO_NAME_V2 == var)"), rep("V1", "V2"));
+        assert_eq!(part("old_port;", "new_port;"), rep("old", "new"));
+        assert_eq!(part("getOldPort()", "getNewPort()"), rep("Old", "New"));
+        assert_eq!(part("getHTTPPort()", "getUDPPort()"), rep("HTTP", "UDP"));
+        assert_eq!(part("ENOSPC", "EOVERFLOW"), rep("ENOSPC", "EOVERFLOW"));
+        assert_eq!(part("a_b", "c_d"), rep("a_b", "c_d"));
+        assert_eq!(part("0x1021", "0x1022"), rep("0x1021", "0x1022"));
+        assert_eq!(part("naïve_é1", "naïve_é2"), rep("é1", "é2"));
+        // a part added or removed has no other form: green / red
+        assert_eq!(part("count(p)", "count_all(p)"), (vec![], vec![("_all".into(), Word::Ins)]));
+        assert_eq!(part("a_a", "a_a_a").0, vec![]);
     }
 
     #[test]
