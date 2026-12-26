@@ -87,6 +87,8 @@ pub enum Confirm {
     RemoveFromCommit { target: Oid, removals: Vec<crate::repo::Removal> },
     /// check out `target` and merge the reviewed `branch` into it
     MergeReview { branch: String, target: String },
+    /// move a commit a remote already has `by` places (up when positive)
+    MoveCommit { id: Oid, by: isize },
 }
 
 /// Comparing two revisions.
@@ -188,6 +190,20 @@ pub struct State {
     /// the history search being typed, and the one running or shown
     pub search_query: crate::search::Query,
     pub search: Option<crate::search::Search>,
+    /// the Changes page's commit message, as typed so far
+    pub commit_message: String,
+    /// the commit goes into HEAD instead (git commit --amend)
+    pub commit_amend: bool,
+    /// why the last history rewrite (move, reword) didn't happen, over the graph
+    pub history_notice: Option<String>,
+    /// the commit being dragged to a new place in the graph
+    pub dragging: Option<Oid>,
+    /// the commit whose message is being edited, and the message so far
+    pub reword: Option<(Oid, String)>,
+    /// the Stashes page's filter text
+    pub stash_query: String,
+    /// the stash being renamed, and its new message as typed so far
+    pub stash_rename: Option<(Oid, String)>,
     /// result commits folded shut
     pub search_folded: HashSet<Oid>,
     /// put the cursor here once the diff of this file is open: (path, side, line)
@@ -324,6 +340,23 @@ impl App {
         state.refresh_local();
         let page = env("GRAPHITE_SHOW").and_then(|p| Page::named(&p));
         state.open_first_page(page);
+        // screenshots: a commit message typed on the Changes page
+        if let Some(m) = env("GRAPHITE_COMMIT_MESSAGE") {
+            state.commit_message = m.replace("\\n", "\n");
+        }
+        // screenshots: the shown commit's message being edited
+        if env("GRAPHITE_REWORD").is_some()
+            && let Some(id) = state.commit
+        {
+            state.start_reword(id);
+        }
+        // screenshots: the Stashes page searched, or its open stash renamed
+        if let Some(q) = env("GRAPHITE_STASH_QUERY") {
+            state.stash_query = q;
+        }
+        if let (Some(text), Some(id)) = (env("GRAPHITE_STASH_RENAME"), state.commit) {
+            state.stash_rename = Some((id, text));
+        }
         // screenshots: ask to remove these files from the shown commit
         if let (Some(paths), Some(id)) = (env("GRAPHITE_REMOVE"), state.commit) {
             state.confirm = Some(Confirm::RemoveFromCommit { target: id, removals: paths.split(',').map(|p| crate::repo::Removal::File(p.to_string())).collect() });
@@ -579,6 +612,13 @@ impl State {
             blames: crate::blame::Blames::new(repo_workdir),
             search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
             search: None,
+            commit_message: String::new(),
+            commit_amend: false,
+            reword: None,
+            history_notice: None,
+            dragging: None,
+            stash_query: String::new(),
+            stash_rename: None,
             search_folded: HashSet::new(),
             pending_goto: None,
             moves_filter: false,
@@ -718,6 +758,112 @@ impl State {
         self.close_commit();
         if let Some(s) = self.stashes.first() {
             self.pick_commit(s.id);
+        }
+    }
+
+    /// Commits the staged files with the typed message (or amends HEAD).
+    pub fn commit_changes(&mut self) {
+        let amend = self.commit_amend;
+        match self.repo.commit_staged(&self.commit_message, amend) {
+            Ok(_) => {
+                self.commit_message.clear();
+                self.commit_amend = false;
+                self.error = None;
+                self.reload_all();
+            }
+            Err(e) => self.error = Some(format!("{}: {e:#}", if amend { "amending" } else { "committing" })),
+        }
+    }
+
+    /// Turns amending on or off. On, an empty message box gets HEAD's
+    /// message to edit; off, that message goes again if it wasn't changed.
+    pub fn set_commit_amend(&mut self, on: bool) {
+        let head = self.repo.resolve("HEAD").ok().map(|id| self.repo.full_message(id));
+        let has_head = head.is_some();
+        match head {
+            Some(m) if on && self.commit_message.trim().is_empty() => self.commit_message = m,
+            Some(m) if !on && self.commit_message == m => self.commit_message.clear(),
+            _ => {}
+        }
+        self.commit_amend = on && has_head;
+    }
+
+    /// Whether commit `id`'s history can be rewritten here: it's in the
+    /// current branch's history, and not a stash.
+    pub fn can_rewrite(&self, id: Oid) -> bool {
+        !self.stashes.iter().any(|s| s.id == id) && self.repo.in_head_history(id)
+    }
+
+    /// Opens the message of commit `id` for editing.
+    pub fn start_reword(&mut self, id: Oid) {
+        if self.can_rewrite(id) {
+            self.reword = Some((id, self.repo.full_message(id)));
+        }
+    }
+
+    /// Gives commit `id` a new message, then shows it.
+    pub fn reword_commit(&mut self, id: Oid, message: &str) {
+        let result = self.repo.reword_commit(id, message);
+        self.after_rewrite(result, "Can't edit the message");
+    }
+
+    /// Moves commit `id` `by` places, up (later) when positive; asks first
+    /// if a remote has what it rewrites. Why not, if it can't be moved.
+    pub fn request_move(&mut self, id: Oid, by: isize) {
+        if let Err(e) = self.repo.move_check(id, by) {
+            self.history_notice = Some(format!("Can't move {} {}: {e:#}", &id.to_string()[..8], self.repo.summary(id).unwrap_or_default()));
+            return;
+        }
+        if self.repo.move_is_pushed(id, by) {
+            self.confirm = Some(Confirm::MoveCommit { id, by });
+        } else {
+            self.move_commit(id, by);
+        }
+    }
+
+    pub fn move_commit(&mut self, id: Oid, by: isize) {
+        let result = self.repo.move_commit(id, by);
+        self.after_rewrite(result, "Can't move the commit");
+    }
+
+    /// The current branch's commits among those listed, following first
+    /// parents from HEAD: each one's place on it, newest 0.
+    pub fn head_chain(&self) -> HashMap<Oid, usize> {
+        let index: HashMap<Oid, usize> = self.commits.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        let mut out = HashMap::new();
+        let mut at = self.repo.resolve("HEAD").ok();
+        while let Some(id) = at
+            && let Some(&i) = index.get(&id)
+        {
+            out.insert(id, out.len());
+            at = self.commits[i].parents.first().copied();
+        }
+        out
+    }
+
+    /// After history was rewritten: everything again, the commit (new id) shown.
+    fn after_rewrite(&mut self, result: anyhow::Result<Oid>, what: &str) {
+        self.reload_all();
+        match result {
+            Ok(id) => {
+                self.error = None;
+                self.history_notice = None;
+                if self.page == Page::History {
+                    self.pick_commit(id);
+                    self.reveal_commit = true;
+                }
+            }
+            // over the graph, where it's seen (the status bar is easy to miss)
+            Err(e) => self.history_notice = Some(format!("{what}: {e:#}")),
+        }
+    }
+
+    /// Gives stash `id` a new message; it stays where it is in the list.
+    pub fn rename_stash(&mut self, id: Oid, message: &str) {
+        let Some(index) = self.stashes.iter().find(|s| s.id == id).map(|s| s.index) else { return };
+        match self.repo.rename_stash(index, message) {
+            Ok(()) => self.reload(),
+            Err(e) => self.error = Some(format!("renaming stash@{{{index}}}: {e:#}")),
         }
     }
 
@@ -1024,6 +1170,7 @@ impl State {
             }
             // decided in the dialog itself (two choices)
             Confirm::RemoveFromCommit { .. } => {}
+            Confirm::MoveCommit { id, by } => self.move_commit(id, by),
             Confirm::MergeReview { branch, target } => self.merge_review(&branch, &target, crate::review::MergeMethod::Merge),
             Confirm::MergeBranch(name) => {
                 let result = self.repo.merge(&name);
@@ -1486,6 +1633,12 @@ impl State {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(shot) = &mut self.state.shot {
+            shot.input(raw_input);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_settings(&ctx);
@@ -1531,6 +1684,7 @@ impl eframe::App for App {
 
         self.state.confirm_discard_ui(&ctx);
         self.state.confirm_amend_ui(&ctx);
+        self.state.reword_ui(&ctx);
         self.state.confirm_ui(&ctx);
         if let Some(path) = self.state.switch_repo.take() {
             self.switch_repo(path, &ctx);

@@ -1,6 +1,6 @@
 //! Access to the repository: history, stashes and changed files (read
 //! only), plus the few writes local changes need: staging and unstaging
-//! files or parts of files.
+//! files or parts of files, committing them, and renaming stashes.
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +45,19 @@ pub enum RefKind {
 pub struct Ref {
     pub name: String,
     pub kind: RefKind,
+}
+
+/// See `Repo::move_plan`.
+struct MovePlan<'r> {
+    head: git2::Commit<'r>,
+    base: Oid,
+    old: Vec<git2::Commit<'r>>,
+    rest: Vec<git2::Commit<'r>>,
+}
+
+/// A commit's id as git shows it short.
+fn short(id: Oid) -> String {
+    id.to_string()[..8].to_string()
 }
 
 pub struct Stash {
@@ -249,6 +262,34 @@ impl Repo {
             true
         })?;
         Ok(out)
+    }
+
+    /// Gives stash@{`index`} a new message. Git has no command for this, so
+    /// the stash reflog is written again with that entry's message changed:
+    /// unlike drop + store, the stash keeps its place in the list.
+    pub fn rename_stash(&self, index: usize, message: &str) -> Result<()> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("a stash needs a message");
+        }
+        let mut log = self.git.reflog("refs/stash")?;
+        if index >= log.len() {
+            bail!("there is no stash@{{{index}}}");
+        }
+        // newest first, as the reflog lists them
+        let entries: Vec<(Oid, git2::Signature<'static>, String)> = log
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id_new(), e.committer().to_owned(), if i == index { message.to_owned() } else { String::from_utf8_lossy(e.message_bytes().unwrap_or_default()).into_owned() }))
+            .collect();
+        while !log.is_empty() {
+            log.remove(0, false)?;
+        }
+        for (id, who, msg) in entries.iter().rev() {
+            log.append(*id, who, Some(msg))?;
+        }
+        log.write()?;
+        Ok(())
     }
 
     /// Files changed by a commit (against its first parent). For a stash
@@ -545,6 +586,171 @@ impl Repo {
         Ok(tip)
     }
 
+    /// Gives `target` a new message. The commits after it are made again on
+    /// top, with the same files, so neither the working tree nor the index
+    /// changes. The reworded commit's new id.
+    pub fn reword_commit(&self, target: Oid, message: &str) -> Result<Oid> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("a commit needs a message");
+        }
+        let (head, later) = self.rewritable(target)?;
+        let commit = self.git.find_commit(target)?;
+        let committer = self.git.signature().unwrap_or_else(|_| commit.committer().to_owned());
+        let parents: Vec<git2::Commit> = commit.parents().collect();
+        let parent_refs: Vec<&git2::Commit> = parents.iter().collect();
+        let new = self.git.commit(None, &commit.author(), &committer, &format!("{message}\n"), &commit.tree()?, &parent_refs)?;
+        let tip = self.restack(&later, self.git.find_commit(new)?, &committer)?;
+        self.finish_rewrite(&head, &tip, &format!("graphite: reword {}", &target.to_string()[..8]))?;
+        Ok(new)
+    }
+
+    /// Moves `id` `by` places along the branch: up (later) when positive,
+    /// down (earlier) when negative. The commits it passes are made again
+    /// in their new order, and the rest after them on top. Only when that
+    /// ends with the same files as now (so the working tree and index are
+    /// left alone); nothing changes on a conflict. The moved commit's new id.
+    pub fn move_commit(&self, id: Oid, by: isize) -> Result<Oid> {
+        let plan = self.move_plan(id, by)?;
+        let committer = match self.git.signature() {
+            Ok(s) => s,
+            Err(_) => plan.old[plan.old.len() - 1].committer().to_owned(),
+        };
+        let base = self.git.find_commit(plan.base)?;
+        // the moved commit and those it passes, in their new order
+        let mut order = plan.old.clone();
+        if by > 0 {
+            order.rotate_left(1);
+        } else {
+            order.rotate_right(1);
+        }
+        let moved_at = if by > 0 { order.len() - 1 } else { 0 };
+        let mut tip = base;
+        let mut moved = None;
+        for (i, c) in order.iter().enumerate() {
+            tip = self.restack(std::slice::from_ref(c), tip, &committer).map_err(|_| {
+                anyhow::anyhow!("it and {} \"{}\" change the same lines, so their order matters; nothing was changed", short(c.id()), c.summary().ok().flatten().unwrap_or(""))
+            })?;
+            if i == moved_at {
+                moved = Some(tip.id());
+            }
+        }
+        let top = plan.old.last().map(git2::Commit::tree_id);
+        if Some(tip.tree_id()) != top {
+            bail!("in the new order the commits end with different files than now; nothing was changed");
+        }
+        let tip = self.restack(&plan.rest, tip, &committer)?;
+        let (dir, n) = if by > 0 { ("up", by) } else { ("down", -by) };
+        self.finish_rewrite(&plan.head, &tip, &format!("graphite: move {} {dir} {n}", short(id)))?;
+        moved.ok_or_else(|| anyhow::anyhow!("nothing moved"))
+    }
+
+    /// Why `id` can't move `by` places now, if it can't (cheap: no merging,
+    /// so a conflict only shows when it's tried).
+    pub fn move_check(&self, id: Oid, by: isize) -> Result<()> {
+        self.move_plan(id, by).map(|_| ())
+    }
+
+    /// What moving `id` by `by` rewrites: the commit under the changed
+    /// part, the commits in it (oldest first, `id` at one end), and those
+    /// after it.
+    fn move_plan(&self, id: Oid, by: isize) -> Result<MovePlan<'_>> {
+        if by == 0 {
+            bail!("it's already there");
+        }
+        let (head, later) = self.rewritable(id)?;
+        let c = self.git.find_commit(id)?;
+        let no_merge = |c: &git2::Commit| -> Result<()> {
+            match c.parent_count() {
+                1 => Ok(()),
+                0 => bail!("it can't go below the first commit"),
+                _ => bail!("there's a merge commit in the way ({}): commits can't be moved past merges", short(c.id())),
+            }
+        };
+        match c.parent_count() {
+            0 => bail!("it's the first commit: it can't be moved"),
+            1 => {}
+            _ => bail!("it's a merge commit: merges can't be moved"),
+        }
+        let n = by.unsigned_abs();
+        if by > 0 {
+            if later.is_empty() {
+                bail!("it's already the newest commit");
+            }
+            if later.len() < n {
+                bail!("there are only {} commits after it", later.len());
+            }
+            let mut old = vec![c];
+            old.extend(later[..n].iter().cloned());
+            let base = old[0].parent_id(0)?;
+            Ok(MovePlan { head, base, old, rest: later[n..].to_vec() })
+        } else {
+            // walk down past n commits, each with one parent
+            let mut old = vec![c];
+            for _ in 0..n {
+                let parent = old[0].parent(0)?;
+                no_merge(&parent)?;
+                old.insert(0, parent);
+            }
+            let base = old[0].parent_id(0)?;
+            Ok(MovePlan { head, base, old, rest: later })
+        }
+    }
+
+    /// Why `id`'s message can't be edited now, if it can't.
+    pub fn reword_check(&self, id: Oid) -> Result<()> {
+        self.rewritable(id).map(|_| ())
+    }
+
+    /// Whether moving `id` by `by` rewrites history a remote already has
+    /// (the oldest commit it rewrites is pushed).
+    pub fn move_is_pushed(&self, id: Oid, by: isize) -> bool {
+        self.move_plan(id, by).is_ok_and(|p| self.is_pushed(p.old[0].id()))
+    }
+
+    /// HEAD and the commits after `target`, if history from `target` on
+    /// can be rewritten now.
+    fn rewritable(&self, target: Oid) -> Result<(git2::Commit<'_>, Vec<git2::Commit<'_>>)> {
+        if self.git.state() != git2::RepositoryState::Clean {
+            bail!("a merge, rebase or cherry-pick is in progress; finish it first");
+        }
+        let head = self.git.head().and_then(|h| h.peel_to_commit()).map_err(|_| anyhow::anyhow!("there are no commits yet"))?;
+        let later = self.later_commits(target, &head)?;
+        Ok((head, later))
+    }
+
+    /// Makes `later` (oldest first) again on top of `onto`. A commit whose
+    /// parent's files are unchanged keeps its own files (no merging); one
+    /// that isn't is cherry-picked. Errors (nothing changed) on a conflict.
+    fn restack<'r>(&'r self, later: &[git2::Commit], onto: git2::Commit<'r>, committer: &git2::Signature) -> Result<git2::Commit<'r>> {
+        let mut tip = onto;
+        for c in later {
+            let tree = if c.parent(0)?.tree_id() == tip.tree_id() {
+                c.tree()?
+            } else {
+                let mut opts = git2::MergeOptions::new();
+                opts.find_renames(false);
+                let mut index = self.git.cherrypick_commit(c, &tip, 0, Some(&opts))?;
+                if index.has_conflicts() {
+                    bail!("it conflicts with a later commit ({} {}); nothing was changed", &c.id().to_string()[..8], c.summary().ok().flatten().unwrap_or(""));
+                }
+                self.git.find_tree(index.write_tree_to(&self.git)?)?
+            };
+            let id = self.git.commit(None, &c.author(), committer, c.message_raw().unwrap_or(""), &tree, &[&tip])?;
+            tip = self.git.find_commit(id)?;
+        }
+        Ok(tip)
+    }
+
+    /// Moves the branch to the rewritten `tip`, which must have HEAD's
+    /// files: then the index and working tree are already right.
+    fn finish_rewrite(&self, head: &git2::Commit, tip: &git2::Commit, reflog: &str) -> Result<()> {
+        if tip.tree_id() != head.tree_id() {
+            bail!("the rewritten history would end with different files; nothing was changed");
+        }
+        self.move_head(tip, reflog)
+    }
+
     /// Points the current branch (or a detached HEAD) at `tip`.
     fn move_head(&self, tip: &git2::Commit, reflog: &str) -> Result<()> {
         let head_ref = self.git.head()?;
@@ -576,6 +782,22 @@ impl Repo {
             bail!("git {}: {msg}", args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).unwrap_or(&""));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Commits what is staged, or with `amend` puts it (and the message) into
+    /// HEAD instead. Through git itself, so hooks, signing and the user's
+    /// identity work as on the command line. The new commit's id.
+    pub fn commit_staged(&self, message: &str, amend: bool) -> Result<Oid> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("a commit needs a message");
+        }
+        let mut args = vec!["commit", "-m", message];
+        if amend {
+            args.push("--amend");
+        }
+        self.git_cli(&args)?;
+        self.resolve("HEAD")
     }
 
     // ------------------------------------------------------------ merging
@@ -808,6 +1030,11 @@ impl Repo {
     /// A commit's message after its summary line (empty if there's none).
     pub fn body(&self, id: Oid) -> String {
         self.git.find_commit(id).ok().and_then(|c| c.body().ok().flatten().map(|b| b.trim().to_string())).unwrap_or_default()
+    }
+
+    /// A commit's whole message, summary and body, without the end's blank lines.
+    pub fn full_message(&self, id: Oid) -> String {
+        self.git.find_commit(id).ok().map(|c| String::from_utf8_lossy(c.message_bytes()).trim_end().to_string()).unwrap_or_default()
     }
 
     pub fn merge_base(&self, a: Oid, b: Oid) -> Result<Oid> {
@@ -1072,6 +1299,223 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").status().unwrap().success();
         assert!(ok, "git {args:?}");
+    }
+
+    /// A repository with commits `messages` (oldest first), each adding a
+    /// file named after it, plus an unstaged and a staged local change.
+    fn history(name: &str, messages: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("graphite-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "user.email", "t@t"]);
+        fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+        for m in messages {
+            fs::write(dir.join(format!("{m}.txt")), format!("{m}\n")).unwrap();
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", m]);
+        }
+        fs::write(dir.join("base.txt"), "base, edited\n").unwrap();
+        fs::write(dir.join("new.txt"), "new\n").unwrap();
+        git(&dir, &["add", "new.txt"]);
+        dir
+    }
+
+    fn log(dir: &std::path::Path) -> Vec<String> {
+        let out = Command::new("git").args(["log", "--format=%s"]).current_dir(dir).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
+    }
+
+    fn status(dir: &std::path::Path) -> String {
+        String::from_utf8_lossy(&Command::new("git").args(["status", "--short"]).current_dir(dir).output().unwrap().stdout).into_owned()
+    }
+
+    #[test]
+    fn rewords_a_commit_in_the_middle() {
+        let dir = history("reword", &["a", "b", "c"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let before = status(&dir);
+        let b = repo.resolve("HEAD~1").unwrap();
+        assert!(repo.reword_commit(b, "  ").is_err());
+        let new = repo.reword_commit(b, "b, said better\n\nwith why").unwrap();
+        assert_eq!(log(&dir), ["c", "b, said better", "a", "base"]);
+        assert_eq!(repo.resolve("HEAD~1").unwrap(), new);
+        assert_eq!(repo.body(new), "with why");
+        // the files and the local changes are as they were
+        assert_eq!(status(&dir), before);
+        assert_eq!(fs::read_to_string(dir.join("base.txt")).unwrap(), "base, edited\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_commits_up_and_down() {
+        let dir = history("move", &["a", "b", "c"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let before = status(&dir);
+        let a = repo.resolve("HEAD~2").unwrap();
+        let a = repo.move_commit(a, 1).unwrap();
+        assert_eq!(log(&dir), ["c", "a", "b", "base"]);
+        assert_eq!(repo.resolve("HEAD~1").unwrap(), a);
+        let a = repo.move_commit(a, 1).unwrap();
+        assert_eq!(log(&dir), ["a", "c", "b", "base"]);
+        assert!(repo.move_commit(a, 1).is_err(), "already the newest");
+        let c = repo.resolve("HEAD~1").unwrap();
+        repo.move_commit(c, -1).unwrap();
+        assert_eq!(log(&dir), ["a", "b", "c", "base"]);
+        // each commit still adds only its own file
+        let added = |rev: &str| repo.changed_files(repo.resolve(rev).unwrap()).unwrap().iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        assert_eq!(added("HEAD"), ["a.txt"]);
+        assert_eq!(added("HEAD~2"), ["c.txt"]);
+        assert!(repo.move_commit(repo.resolve("HEAD~3").unwrap(), -1).is_err(), "the first commit");
+        assert_eq!(status(&dir), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moves_a_commit_several_places() {
+        let dir = history("move-far", &["a", "b", "c", "d"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let before = status(&dir);
+        // dragged from the bottom to the top, then back down two
+        let a = repo.move_commit(repo.resolve("HEAD~3").unwrap(), 3).unwrap();
+        assert_eq!(log(&dir), ["a", "d", "c", "b", "base"]);
+        assert_eq!(repo.resolve("HEAD").unwrap(), a);
+        let a = repo.move_commit(a, -2).unwrap();
+        assert_eq!(log(&dir), ["d", "c", "a", "b", "base"]);
+        assert_eq!(repo.resolve("HEAD~2").unwrap(), a);
+        assert!(repo.move_check(a, 3).is_err(), "only 2 after it");
+        assert!(repo.move_check(a, -1).is_ok());
+        assert!(repo.move_check(a, -2).unwrap_err().to_string().contains("first commit"), "base is the first commit");
+        assert_eq!(status(&dir), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn says_why_a_commit_cant_move() {
+        let dir = history("move-why", &["a"]);
+        git(&dir, &["checkout", "-qb", "side"]);
+        fs::write(dir.join("s.txt"), "s\n").unwrap();
+        git(&dir, &["add", "s.txt"]);
+        git(&dir, &["commit", "-qm", "side"]);
+        git(&dir, &["checkout", "-q", "-"]);
+        git(&dir, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        fs::write(dir.join("z.txt"), "z\n").unwrap();
+        git(&dir, &["add", "z.txt"]);
+        git(&dir, &["commit", "-qm", "after"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let head = repo.resolve("HEAD").unwrap();
+        let err = repo.move_check(head, -1).unwrap_err().to_string();
+        assert!(err.contains("merge"), "{err}");
+        assert!(repo.move_check(head, 1).unwrap_err().to_string().contains("newest"));
+        // past the merge it came in by
+        let side = repo.resolve("side").unwrap();
+        assert!(repo.move_check(side, 1).unwrap_err().to_string().contains("merge"));
+        // a branch that isn't checked out
+        git(&dir, &["branch", "other", "HEAD~1"]);
+        git(&dir, &["checkout", "-q", "other"]);
+        fs::write(dir.join("o.txt"), "o\n").unwrap();
+        git(&dir, &["add", "o.txt"]);
+        git(&dir, &["commit", "-qm", "other"]);
+        git(&dir, &["checkout", "-q", "-"]);
+        let other = repo.resolve("other").unwrap();
+        assert!(repo.move_check(other, -1).unwrap_err().to_string().contains("history of"));
+        // mid-merge, nothing can move
+        git(&dir, &["checkout", "-q", "other"]);
+        fs::write(dir.join("a.txt"), "x\n").unwrap();
+        git(&dir, &["commit", "-qam", "x"]);
+        git(&dir, &["checkout", "-q", "-"]);
+        fs::write(dir.join("a.txt"), "y\n").unwrap();
+        git(&dir, &["commit", "-qam", "y"]);
+        assert!(!Command::new("git").args(["merge", "-q", "other"]).current_dir(&dir).output().unwrap().status.success());
+        let head = repo.resolve("HEAD").unwrap();
+        assert!(repo.move_check(head, -1).unwrap_err().to_string().contains("in progress"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_move_that_conflicts_changes_nothing() {
+        let dir = history("move-conflict", &["a"]);
+        // two commits editing the same line: their order matters
+        for text in ["one", "two"] {
+            fs::write(dir.join("a.txt"), format!("{text}\n")).unwrap();
+            git(&dir, &["commit", "-qm", text, "a.txt"]);
+        }
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let head = repo.resolve("HEAD").unwrap();
+        let err = repo.move_commit(head, -1).unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(repo.resolve("HEAD").unwrap(), head);
+        assert_eq!(log(&dir), ["two", "one", "a", "base"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commits_only_what_is_staged() {
+        let dir = std::env::temp_dir().join(format!("graphite-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "user.email", "t@t"]);
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "first"]);
+        fs::write(dir.join("a.txt"), "a2\n").unwrap();
+        fs::write(dir.join("b.txt"), "b\n").unwrap();
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        repo.stage_file("b.txt").unwrap();
+
+        assert!(repo.commit_staged("  \n ", false).is_err());
+        let id = repo.commit_staged("\nAdd b\n\nwith a body\n", false).unwrap();
+        assert_eq!(repo.summary(id).as_deref(), Some("Add b"));
+        assert_eq!(repo.body(id).trim(), "with a body");
+        assert_eq!(repo.changed_files(id).unwrap().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["b.txt"]);
+        let status = repo.status().unwrap();
+        assert!(status.staged.is_empty());
+        assert_eq!(status.unstaged.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+
+        // amending: a new message, and the staged change goes in too
+        repo.stage_file("a.txt").unwrap();
+        let amended = repo.commit_staged("Add b, change a", true).unwrap();
+        assert_ne!(amended, id);
+        assert_eq!(repo.first_parent(amended), repo.first_parent(id));
+        assert_eq!(repo.changed_files(amended).unwrap().len(), 2);
+        assert!(repo.status().unwrap().unstaged.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_renamed_stash_keeps_its_place() {
+        let dir = std::env::temp_dir().join(format!("graphite-stash-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "first"]);
+        for n in ["one", "two", "three"] {
+            fs::write(dir.join("a.txt"), format!("{n}\n")).unwrap();
+            git(&dir, &["stash", "push", "-qm", n]);
+        }
+        let mut repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let before: Vec<_> = repo.stashes().unwrap().iter().map(|s| s.id).collect();
+        repo.rename_stash(1, "  renamed two ").unwrap();
+        assert!(repo.rename_stash(1, "   ").is_err());
+        assert!(repo.rename_stash(3, "nope").is_err());
+
+        let after = repo.stashes().unwrap();
+        assert_eq!(after.iter().map(|s| s.id).collect::<Vec<_>>(), before);
+        let messages: Vec<&str> = after.iter().map(|s| s.message.as_str()).collect();
+        assert_eq!(messages, ["On master: three", "renamed two", "On master: one"].map(|m| m.replace("master", &repo.head_name())));
+        // and git itself agrees, down to applying it
+        let list = Command::new("git").args(["stash", "list", "--format=%gs"]).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&list.stdout).lines().nth(1), Some("renamed two"));
+        git(&dir, &["stash", "pop", "-q", "stash@{1}"]);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
