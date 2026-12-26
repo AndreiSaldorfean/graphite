@@ -1,3 +1,4 @@
+mod graph;
 use super::{Analysis, Colors, Op, Part, State, card, placeholder, split};
 use crate::diff::analysis::Views;
 use crate::review::{
@@ -41,7 +42,18 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
         egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.;
             ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(!workspace.behavior, "Changes").clicked() {
+                if ui
+                    .selectable_label(!workspace.behavior && !workspace.browser.open, "Changes")
+                    .clicked()
+                {
+                    workspace.browser.open = false;
+                    workspace.behavior = false;
+                }
+                if ui
+                    .selectable_label(!workspace.behavior && workspace.browser.open, "Graph")
+                    .clicked()
+                {
+                    workspace.browser.open = true;
                     workspace.behavior = false;
                 }
                 if ui.selectable_label(workspace.behavior, "Test runs").clicked() {
@@ -54,10 +66,22 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                     .hint_text("Find symbol, path or kind")
                     .desired_width(f32::INFINITY),
             );
+            let mechanical = data.items.iter().filter(|i| i.mechanical).count();
+            if mechanical > 0 {
+                ui.checkbox(
+                    &mut workspace.hide_mechanical,
+                    format!("Hide exact moves and renames ({mechanical})"),
+                )
+                .on_hover_text("Text can change meaning in a new scope. Hidden changes stay in Diff.");
+            }
             let q = workspace.query.trim().to_lowercase();
             let matches = |id: usize| {
                 let item = &data.items[id];
+                if workspace.hide_mechanical && item.mechanical {
+                    return false;
+                }
                 q.is_empty()
+                    || item.refactoring.as_ref().is_some_and(|s| s.to_lowercase().contains(&q))
                     || item.title.to_lowercase().contains(&q)
                     || item.kind.to_lowercase().contains(&q)
                     || item.spans.iter().any(|s| s.path.to_lowercase().contains(&q))
@@ -135,6 +159,14 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                         } else {
                             format!("{}\n{path}", item.title)
                         };
+                        let label = if let Some(action) = &item.refactoring {
+                            format!(
+                                "{action}\n{path}",
+                                path = item.spans.first().map(Location::label).unwrap_or_default()
+                            )
+                        } else {
+                            label
+                        };
                         if ui
                             .add(
                                 egui::Button::selectable(!workspace.behavior && workspace.selected == Some(id), label)
@@ -144,6 +176,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                             .clicked()
                         {
                             workspace.selected = Some(id);
+                            workspace.browser.item = None;
                             workspace.behavior = false;
                         }
                     }
@@ -156,7 +189,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
         egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.;
             egui::ScrollArea::vertical()
-                .id_salt(("detail", workspace.behavior, workspace.selected))
+                .id_salt(("detail", workspace.behavior, workspace.browser.open, workspace.selected))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if workspace.behavior {
@@ -186,9 +219,25 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                         return;
                     };
                     let item = &data.items[id];
+                    if workspace.browser.open {
+                        if workspace.browser.item != Some(id) {
+                            workspace.browser.reset(&data.graph, id);
+                        }
+                        graph::show(ui, data, &mut workspace.browser, &views, c, ops);
+                        return;
+                    }
                     ui.heading(&item.title);
+                    if let Some(action) = &item.refactoring {
+                        ui.strong(action);
+                    }
+                    if item.mechanical {
+                        ui.small("Matching text can behave differently in another scope. Check callers and bindings.");
+                    }
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(c.accent_fg, item.kind);
+                        if !data.graph.roots[id].is_empty() && ui.button("Explore graph").clicked() {
+                            workspace.browser.open = true;
+                        }
                         if item.test {
                             let name = item.title.split("::").last().unwrap_or(&item.title);
                             let related: Vec<_> = workspace
@@ -235,6 +284,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
         });
     });
     if let Some(wide) = rescan {
+        workspace.browser.item = None;
         workspace.job = start(wide);
     }
 }

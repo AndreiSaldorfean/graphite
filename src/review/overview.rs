@@ -1,5 +1,7 @@
 //! Partition changed lines into disjoint review items. Calls are navigation
 //! hints, never type resolution or a claim that two programs are equivalent.
+pub mod graph;
+mod refactor;
 use super::symbols::{self, Function};
 use crate::diff::analysis::Views;
 use git2::{Oid, Repository, TreeWalkMode, TreeWalkResult};
@@ -43,6 +45,8 @@ pub struct Item {
     pub test: bool,
     pub related: Vec<(String, Location)>,
     pub outside: Vec<String>,
+    pub mechanical: bool,
+    pub refactoring: Option<String>,
 }
 
 impl Item {
@@ -79,6 +83,7 @@ impl Item {
 #[derive(Default)]
 pub struct Overview {
     pub items: Vec<Item>,
+    pub graph: graph::Graph,
     pub groups: Vec<Vec<usize>>,
     pub connected: usize,
     pub skipped: usize,
@@ -141,6 +146,7 @@ struct Source {
     functions: Functions,
     // Index of the review item covering each changed function.
     owners: Vec<Option<usize>>,
+    outside: bool,
 }
 
 const MAX_BLOB: usize = 2 * 1024 * 1024;
@@ -162,12 +168,14 @@ fn build(dir: &Path, ids: [Oid; 2], views: &Views, wide: bool, cancel: &AtomicBo
         wide,
         ..Default::default()
     };
-    let sources = partition(&repo, &trees, views, cancel, &mut result)?;
-    let (defs, edges) = relationships(&sources, views, &mut result);
+    let mut sources = partition(&repo, &trees, views, cancel, &mut result)?;
+    let mut edges = vec![vec![]; result.items.len()];
     if wide {
-        let changed = sources.iter().map(|s| s.path.as_str()).collect();
-        unchanged_callers(&repo, &trees[1], &changed, &defs, cancel, &mut result)?;
+        let changed = sources.iter().map(|s| s.path.clone()).collect();
+        unchanged_callers(&repo, &trees[1], &changed, &mut sources, cancel, &mut result)?;
     }
+    graph::index(&sources, &mut result, &mut edges);
+    refactor::classify(&sources, views, &mut result, &mut edges);
     group(&mut result, &edges);
     Ok(result)
 }
@@ -303,7 +311,11 @@ fn partition(
                         }
                         item.test |= fun.test;
                         if key.0.is_none() {
-                            item.signatures[side] = Some(fun.signature.clone());
+                            if fun.global {
+                                item.kind = "Shared value";
+                            } else {
+                                item.signatures[side] = Some(fun.signature.clone());
+                            }
                         }
                     }
                     item.spans.push(Location {
@@ -320,13 +332,16 @@ fn partition(
                 side,
                 functions: funcs,
                 owners,
+                outside: false,
             });
         }
         for source in &mut sources[source_start..] {
             for (fun, owner) in source.functions.iter().zip(&mut source.owners) {
                 if let Some(&id) = paired.get(&fun.qualified) {
                     *owner = Some(id);
-                    result.items[id].signatures[source.side].get_or_insert_with(|| fun.signature.clone());
+                    if !fun.global {
+                        result.items[id].signatures[source.side].get_or_insert_with(|| fun.signature.clone());
+                    }
                 }
             }
         }
@@ -368,128 +383,16 @@ fn partition(
     Ok(sources)
 }
 
-type Definitions<'a> = HashMap<(usize, Option<&'static str>, &'a str), Option<usize>>;
-
-fn relationships<'a>(
-    sources: &'a [Source],
-    views: &Views,
-    result: &mut Overview,
-) -> (Definitions<'a>, Vec<Vec<usize>>) {
-    // A name alone is a hint. Never pick an arbitrary definition on collision.
-    let mut defs = HashMap::new();
-    let mut candidates = HashSet::new();
-    for s in sources {
-        for (fun, id) in s.functions.iter().zip(&s.owners) {
-            let qualified = fun.qualified.rsplit_once("::").map(|(prefix, _)| {
-                prefix
-                    .rfind("::")
-                    .map_or(fun.qualified.as_str(), |pos| &fun.qualified[pos + 2..])
-            });
-            for name in std::iter::once(fun.name.as_str()).chain(qualified) {
-                let key = (s.side, crate::syntax::language(&s.path), name);
-                if id.is_some() {
-                    candidates.insert(key);
-                }
-                defs.entry(key).and_modify(|v| *v = None).or_insert(*id);
-            }
-        }
-    }
-    let mut edges = vec![Vec::new(); result.items.len()];
-    let mut extracted = Vec::new();
-    let mut ambiguous = HashSet::new();
-    for s in sources {
-        for (fun, owner) in s.functions.iter().zip(&s.owners) {
-            for (name, line) in &fun.calls {
-                let key = (s.side, crate::syntax::language(&s.path), name.as_str());
-                if !candidates.contains(&key) {
-                    continue;
-                }
-                let Some(target) = defs.get(&key) else {
-                    continue;
-                };
-                let Some(target) = *target else {
-                    ambiguous.insert(name.as_str());
-                    continue;
-                };
-                if *owner == Some(target) {
-                    continue;
-                }
-                let loc = Location {
-                    path: s.path.clone(),
-                    side: s.side,
-                    start: *line,
-                    end: *line + 1,
-                };
-                let role = if fun.test { "Possible test" } else { "Possible caller" };
-                result.items[target]
-                    .related
-                    .push((format!("{role} · {}", fun.qualified), loc));
-                if let Some(caller) = *owner {
-                    if s.side == 1
-                        && result.items[target].kind == "New definition"
-                        && result.items[caller]
-                            .spans
-                            .iter()
-                            .any(|l| l.side == 1 && l.start <= *line && *line < l.end)
-                    {
-                        extracted.push((caller, target));
-                    }
-                    edges[caller].push(target);
-                    edges[target].push(caller);
-                    if let Some(dest) = result.items[target].spans.iter().find(|l| l.side == s.side).cloned() {
-                        result.items[caller].related.push((format!("May call {name}"), dest));
-                    }
-                }
-            }
-        }
-    }
-    result.ambiguous = ambiguous.len();
-    // Only suggest an extraction when Git pairs an old fragment with
-    // the body of a new callee and the caller gained a call at the edit.
-    for (caller, target) in extracted {
-        let enclosing = |id: usize, side: usize| {
-            sources.iter().filter(|s| s.side == side).find_map(|s| {
-                let i = s.owners.iter().position(|&x| x == Some(id))?;
-                Some((s.path.as_str(), &s.functions[i]))
-            })
-        };
-        let (Some((old_path, old)), Some((new_path, new))) = (enclosing(caller, 0), enclosing(target, 1)) else {
-            continue;
-        };
-        if let Some(m) = views.map.changes.iter().find(|m| {
-            m.old.file == old_path
-                && m.new.file == new_path
-                && m.old.start > old.start
-                && m.old.end <= old.end
-                && m.new.start >= new.start
-                && m.new.end <= new.end
-        }) {
-            result.items[target].kind = "Possible extraction";
-            result.items[target].related.push((
-                "Original fragment".into(),
-                Location {
-                    path: m.old.file.clone(),
-                    side: 0,
-                    start: m.old.start,
-                    end: m.old.end,
-                },
-            ));
-            edges[target].push(m.id);
-            edges[m.id].push(target);
-        }
-    }
-    (defs, edges)
-}
-
 fn unchanged_callers(
     repo: &Repository,
     tree: &git2::Tree<'_>,
-    changed: &HashSet<&str>,
-    defs: &Definitions<'_>,
+    changed: &HashSet<String>,
+    sources: &mut Vec<Source>,
     cancel: &AtomicBool,
     result: &mut Overview,
 ) -> anyhow::Result<()> {
     let mut bytes = 0;
+    let mut entries = 0;
     tree.walk(TreeWalkMode::PreOrder, |prefix, e| {
         if cancel.load(Ordering::Relaxed) || result.scanned >= 3000 || bytes >= 64 * 1024 * 1024 {
             result.limited = true;
@@ -519,40 +422,37 @@ fn unchanged_callers(
             return TreeWalkResult::Ok;
         };
         bytes += blob.size();
+        if bytes > 64 * 1024 * 1024 {
+            result.limited = true;
+            return TreeWalkResult::Abort;
+        }
         if blob.size() > MAX_BLOB || blob.is_binary() {
             result.skipped += 1;
             return TreeWalkResult::Ok;
         }
-        let Some(fs) = symbols::parse(&path, blob.content()) else {
+        let Some(mut fs) = symbols::parse(&path, blob.content()) else {
             result.skipped += 1;
             return TreeWalkResult::Ok;
         };
-        let lines = std::str::from_utf8(blob.content())
-            .unwrap_or_default()
-            .lines()
-            .collect::<Vec<_>>();
-        for fun in fs {
-            for (name, line) in fun.calls {
-                let lang = crate::syntax::language(&path);
-                let dest = defs
-                    .get(&(1, lang, name.as_str()))
-                    .or_else(|| defs.get(&(0, lang, name.as_str())));
-                if let Some(Some(id)) = dest {
-                    let text = lines
-                        .get(line)
-                        .unwrap_or(&"")
-                        .trim()
-                        .chars()
-                        .take(240)
-                        .collect::<String>();
-                    let role = if fun.test { "test" } else { "caller" };
-                    result.items[*id].outside.push(format!(
-                        "Possible {role} · {}  {path}:{}\n{text}",
-                        fun.qualified,
-                        line + 1
-                    ));
-                }
-            }
+        entries += fs.iter().map(|f| 1 + f.calls.len() + f.accesses.len()).sum::<usize>();
+        if entries > 500_000 {
+            result.limited = true;
+            return TreeWalkResult::Abort;
+        }
+        for f in &mut fs {
+            f.body = String::new();
+            f.declaration = None;
+        }
+        let owners = vec![None; fs.len()];
+        let functions = Arc::new(fs);
+        for side in 0..=1 {
+            sources.push(Source {
+                path: path.clone(),
+                side,
+                functions: functions.clone(),
+                owners: owners.clone(),
+                outside: true,
+            });
         }
         TreeWalkResult::Ok
     })?;
@@ -604,6 +504,8 @@ pub struct Workspace {
     pub focus_move: Option<usize>,
     pub query: String,
     pub flat: bool,
+    pub hide_mechanical: bool,
+    pub browser: graph::Browser,
     pub behavior: bool,
     pub import: super::behavior::Import,
 }
@@ -731,7 +633,97 @@ mod tests {
         assert!(
             d.items
                 .iter()
-                .any(|i| i.kind == "Other change" && i.spans.iter().any(|s| s.path == "b.c"))
+                .any(|i| i.kind == "Shared value" && i.title == "unrelated" && i.spans.iter().any(|s| s.path == "b.c"))
         );
+    }
+    #[test]
+    fn pairs_renames_and_keeps_mixed_edits_visible() {
+        let a = [("a.rs", "fn before(n:i32)->i32 {n+1}\nfn caller(){ before(1); }\n")];
+        for (expr, clean) in [("n+1", true), ("n+2", false)] {
+            let d = analyze(
+                &a,
+                &[(
+                    "a.rs",
+                    &format!("fn after(n:i32)->i32 {{{expr}}}\nfn caller(){{ after(1); }}\n"),
+                )],
+                false,
+            );
+            for name in ["before", "after"] {
+                let item = d.items.iter().find(|i| i.title == name).unwrap();
+                assert_eq!(item.mechanical, clean);
+                assert!(item.refactoring.as_ref().unwrap().contains("before → after"));
+            }
+            assert!(!d.items.iter().find(|i| i.title == "caller").unwrap().mechanical);
+        }
+    }
+
+    #[test]
+    fn skips_ambiguous_empty_body_renames() {
+        let d = analyze(
+            &[("a.c", "void first(){}\nvoid second(){}\n")],
+            &[("a.c", "void third(){}\nvoid fourth(){}\n")],
+            false,
+        );
+        assert!(d.items.iter().all(|i| !i.mechanical && i.refactoring.is_none()));
+    }
+
+    #[test]
+    fn impact_crosses_unchanged_files_without_crossing_revisions_or_cycles() {
+        let unchanged = (
+            "chain.rs",
+            "fn middle(){ leaf(); top(); }\nfn top(){ middle(); }\n#[test]\nfn smoke(){ top(); }\n",
+        );
+        let d = analyze(
+            &[("a.rs", "fn leaf(){ old(); }\n"), unchanged],
+            &[("a.rs", "fn leaf(){ new(); }\n"), unchanged],
+            true,
+        );
+        let g = &d.graph;
+        let start = g
+            .nodes
+            .iter()
+            .position(|n| n.name == "leaf" && n.site.side == 1)
+            .unwrap();
+        let walk = g.walk(start, true);
+        assert_eq!(walk.len(), 4);
+        assert!(walk.iter().all(|s| g.nodes[s.node].site.side == 1));
+        assert_eq!(walk[3].depth, 3);
+        assert!(g.nodes[walk[3].node].test);
+        assert_eq!(g.walk(walk[3].node, false).len(), 4);
+    }
+
+    #[test]
+    fn shared_values_link_writers_to_readers_and_skip_locals() {
+        let d = analyze(
+            &[],
+            &[(
+                "a.c",
+                "int count;\nvoid set(){count=3;}\nint get(){return count;}\nint shadow(int count){return count;}\n",
+            )],
+            false,
+        );
+        let g = &d.graph;
+        let start = g.nodes.iter().position(|n| n.name == "set").unwrap();
+        let walk = g.walk(start, true);
+        let names = walk.iter().map(|s| g.nodes[s.node].name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["set", "count", "get"]);
+        assert_eq!(walk[2].parent.unwrap().1.kind, "reads");
+    }
+
+    #[test]
+    fn inline_needs_a_disappearing_call_and_a_body_transfer() {
+        let body = "    let scaled = value * 10;\n    let checksum = scaled + value;\n    consume(checksum);\n";
+        let d = analyze(
+            &[
+                (
+                    "a.rs",
+                    "fn send(value:i32) {\n    write_value(value);\n    flush();\n}\n",
+                ),
+                ("b.rs", &format!("fn write_value(value:i32) {{\n{body}}}\n")),
+            ],
+            &[("a.rs", &format!("fn send(value:i32) {{\n{body}    flush();\n}}\n"))],
+            false,
+        );
+        assert!(d.items.iter().any(|i| i.kind == "Possible inline"));
     }
 }

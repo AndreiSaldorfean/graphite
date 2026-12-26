@@ -10,6 +10,14 @@ pub struct Function {
     pub end: usize,
     pub test: bool,
     pub calls: Vec<(String, usize)>,
+    pub global: bool,
+    pub accesses: Vec<(String, usize, bool)>,
+    pub preview: String,
+    // Preserve punctuation, comments and literal bytes when checking whether
+    // changing the declaration name is the only edit on these lines.
+    pub declaration: Option<(String, String)>,
+    pub body: String,
+    locals: std::collections::HashSet<String>,
 }
 
 pub fn supported(path: &str) -> bool {
@@ -21,8 +29,21 @@ fn field<'a>(node: Node<'a>, name: &str, src: &'a [u8]) -> Option<&'a str> {
 }
 
 fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
-    let name = match node.kind() {
-        "function_item" => field(node, "name", src)?,
+    let name_node = match node.kind() {
+        "function_item" | "const_item" | "static_item" => node.child_by_field_name("name")?,
+        "declaration" if node.parent()?.kind() == "translation_unit" => {
+            let mut cursor = node.walk();
+            let mut ds = node.children_by_field_name("declarator", &mut cursor);
+            let d = ds.next()?;
+            if ds.next().is_some() {
+                return None;
+            }
+            let d = d.child_by_field_name("declarator").unwrap_or(d);
+            if d.kind() != "identifier" || node.child_by_field_name("declarator")?.kind() == "function_declarator" {
+                return None;
+            }
+            d
+        }
         "function_definition" => {
             let mut d = node.child_by_field_name("declarator")?;
             while let Some(inner) = d.child_by_field_name("declarator") {
@@ -31,11 +52,44 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
             if d.kind() != "identifier" {
                 return None;
             }
-            d.utf8_text(src).ok()?
+            d
         }
         _ => return None,
     };
-    let body = node.child_by_field_name("body")?;
+    let name = name_node.utf8_text(src).ok()?;
+    let global = matches!(node.kind(), "const_item" | "static_item" | "declaration");
+    if global
+        && !matches!(
+            node.parent()?.kind(),
+            "translation_unit" | "source_file" | "declaration_list"
+        )
+    {
+        return None;
+    }
+    let body = if global {
+        node
+    } else {
+        node.child_by_field_name("body")?
+    };
+    let text = node.utf8_text(src).ok()?;
+    let start = node.start_byte() - node.start_position().column;
+    // Stop at the next non-whitespace byte on packed/minified lines.
+    let declaration = if !global && src[start..node.start_byte()].iter().all(u8::is_ascii_whitespace) {
+        let tail = &src[node.end_byte()..];
+        let len = tail
+            .iter()
+            .take_while(|&&b| b != b'\n' && b.is_ascii_whitespace())
+            .count();
+        let end = node.end_byte() + len + usize::from(tail.get(len) == Some(&b'\n'));
+        (len == tail.len() || tail[len] == b'\n').then(|| {
+            (
+                String::from_utf8_lossy(&src[start..name_node.start_byte()]).into_owned(),
+                String::from_utf8_lossy(&src[name_node.end_byte()..end]).into_owned(),
+            )
+        })
+    } else {
+        None
+    };
     let mut names = vec![name];
     let mut parent = node.parent();
     while let Some(p) = parent {
@@ -66,6 +120,21 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
         end: node.end_position().row + 1,
         test,
         calls: vec![],
+        global,
+        accesses: vec![],
+        preview: text
+            .lines()
+            .take(6)
+            .map(|l| l.chars().take(180).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        declaration,
+        body: if global {
+            String::new()
+        } else {
+            body.utf8_text(src).ok()?.into()
+        },
+        locals: Default::default(),
     })
 }
 
@@ -88,6 +157,30 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
         if let Some(f) = definition(node, src) {
             owner = Some(functions.len());
             functions.push(f);
+        } else if node.kind() == "identifier"
+            && let Some(i) = owner
+            && let Some(parent) = node.parent()
+        {
+            let name = node.utf8_text(src).ok()?;
+            let fun = &mut functions[i];
+            let field_is = |key| parent.child_by_field_name(key) == Some(node);
+            if matches!(
+                parent.kind(),
+                "parameter" | "parameter_declaration" | "let_declaration" | "init_declarator" | "declaration"
+            ) && (field_is("pattern") || field_is("declarator"))
+            {
+                fun.locals.insert(name.to_owned());
+            } else if !fun.global
+                && !field_is("function")
+                && !field_is("name")
+                && !field_is("field")
+                && !matches!(parent.kind(), "scoped_identifier" | "macro_invocation" | "attribute")
+            {
+                let write = (matches!(parent.kind(), "assignment_expression" | "compound_assignment_expr")
+                    && field_is("left"))
+                    || parent.kind() == "update_expression";
+                fun.accesses.push((name.into(), node.start_position().row, write));
+            }
         } else if node.kind() == "call_expression"
             && let Some(i) = owner
             && let Some(callee) = node.child_by_field_name("function")
@@ -125,6 +218,8 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
     }
     for f in &mut functions {
         f.calls.reverse();
+        f.accesses.retain(|(n, _, _)| !f.locals.contains(n));
+        f.locals = Default::default();
     }
     functions.sort_by_key(|f| f.start);
     Some(functions)
