@@ -15,17 +15,14 @@
 
 ## 📌 Description
 
-**graphite** is a native Git viewer written in **Rust**. **RAID** is the
-default refactoring-aware diff across Changes, History, Review, Compare,
-Stashes and Search. Click an **R** beside a line to compare a function
-before and after a move or rename, even across files. Choose
-**Refactorings** for the full list or **Plain** for the original line view.
+**graphite** is a native Git viewer written in **Rust**. Its diffs are git's
+own, side by side. What a line diff can't say is in **Code movement**: which
+code moved, within a file or to another, and which functions were renamed,
+extracted, inlined or got another signature, each shown before and after.
 
-**Code movement** maps moved blocks between files and connects both ends
-with a ribbon. Git's histogram diff and `--color-moved` provide the line
-coordinates. Graphite uses Tree-sitter for structural comparisons and keeps
-staging, editing and review notes anchored to the original file lines.
-See [RAID usage, supported languages and research credits](docs/review-research.md#raid-in-every-diff).
+Git's histogram diff and `--color-moved` find the moved lines, in any
+language. Tree-sitter finds the refactorings, in the languages it knows.
+See [how, and the research behind it](docs/code-movement-and-impact.md).
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -43,7 +40,7 @@ its task needs on one screen, and is as you left it when you come back:
 | --- | --- |
 | **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them, and a box under them to commit (or amend) what is staged |
 | **History** | the commit graph; pick a commit for its message, files and diff; edit a commit's message, or move it up or down the branch |
-| **Review** | this branch against the one it would merge into: overview, commits, diff, code movement, notes, AI chat |
+| **Review** | this branch against the one it would merge into: commits, diff, code movement, impact, notes, AI chat |
 | **Compare** | what differs between two branches, tags or commits: pick From and To, then see the commits, the diff file by file, code movement, or the raw diff |
 | **Stashes** | the stashes, each with its files and diff; search them, and rename one (double-click, F2 or Rename) without moving it in the list |
 | **Search** | text in the history's changes and messages, each match in its commit |
@@ -117,26 +114,31 @@ its task needs on one screen, and is as you left it when you come back:
   Its **Code movement** tab takes the whole branch as one squashed commit
   (merge base → head), so code cut in one commit and pasted in another
   shows up as a move.
-- **Review → Overview** groups edits by calls, shared values and
-  refactorings. Hide exact moves and renames, inspect the remaining edits
-  and open **Graph** to follow dependencies or possible impact. Turn on
-  **Search unchanged callers** for a wider scan. **Test runs** compares
-  recorded results and optional runtime values alongside changed lines.
-  [Usage and research credits](docs/review-research.md).
+- **Impact** (a tab of the Review page): the functions the branch changes,
+  and who uses each, as a graph to follow up to the tests or down to what the
+  function relies on. **Look in the whole repository** also searches files
+  the branch doesn't change. **Test runs** compares recorded results from
+  before and after. Links are found by name, so take them as hints.
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
   suggest inline comments or tasks. Review each suggestion before saving it.
-  **Explain selection** in Overview asks about one change with source links.
+  **Explain this change** in Impact asks it about one function.
 - Moved code found whatever the language, within a file or across files,
   wherever git's `--color-moved` sees it (blocks of 20 letters and digits
   or more, indentation may change), also when it changed a little on the
-  way; **⇄ Moved Code** in the
+  way; **⇄ Code movement** in the
   History lists only the commits that move code
+- **Refactorings** beside the moves: functions renamed, extracted, inlined,
+  pulled up or pushed down, and changed signatures (Rust, C, Go, Java,
+  JavaScript, TypeScript, Python). A **⇄** beside a line in any diff marks
+  one: click it to compare before and after in Code movement. They are
+  likely matches, not certain ones; **Filters → Hide refactorings** leaves
+  them out
 - **Renamed files** show as one file, `R`, with where they came from after
   the name (`io.c ← rx.c`), in a commit's files as in a comparison
-- **Code movement** (the row above the files of a commit or stash
-  that moves code, and a tab of the Review and Compare pages)
+- **Code movement** (the row above the files of a commit, a stash or the
+  local changes, and a tab of the Review and Compare pages)
   a file map, the files code left (before) and reached (after) as cards
   listing the moved blocks by function name, a curve from each block's old
   place to its new one. Under the map, the whole old file (left) and new

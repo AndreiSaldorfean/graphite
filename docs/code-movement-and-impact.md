@@ -1,86 +1,56 @@
-# Refactoring-aware diffs and Branch Review
+# Code movement and Impact
 
-## RAID in every diff
+What Graphite shows beyond a line diff, how it finds it, and the research
+the ideas come from.
 
-Graphite's default diff implements the workflow described by Rodrigo Brito
-and Marco Tulio Valente in [RAID: Tool Support for Refactoring-Aware Code Reviews](https://arxiv.org/abs/2103.11453).
-It runs locally using Git, the project's Tree-sitter grammars and Graphite's
-own pairing logic. It uses no upstream RAID code, RefDiff binaries, browser
-extension, hosted service or CI job.
+| Question | Where |
+| --- | --- |
+| Which lines changed? | **Diff** |
+| Where did this code go, and was it edited on the way? | **Code movement** |
+| Who may notice this change? | **Review → Impact** |
 
-1. Open a file diff in **Changes**, **History**, **Review**, **Compare**,
-   **Stashes** or **Search**. **RAID** is selected on opening a file.
-   **Plain** switches off markers and refactoring colors for that viewer.
-2. Click an **R** in either gutter to inspect an operation. The marker is
-   separate from the review note button. Matching moves and consistent
-   renames use the movement color. Every original line stays accessible.
-3. Choose **Refactorings** for the entire snapshot. Search operation names,
-   symbols and paths. Select an entry, then use **Previous** or **Next** to
-   navigate the list. Overlapping operations can share a gutter position.
-4. The inspector aligns the old and new definitions side by side, including
-   edits within moved code. **Edits only** hides equal lines in that window.
-   For an extraction or inlining, the caller comparison sits above the
-   transferred helper. Click an endpoint or a comparison row to open the
-   original file at that line.
-5. The Code movement and Raw Diff tabs also provide the operation list.
-   **Copy patch** copies the unchanged Git patch. In the merge editor,
-   RAID compares the immutable Incoming (left) and Current (right) versions
-   of a supported conflicted file when operations are found. These are
-   alternatives under review. The analysis never resolves conflicts or
-   modifies the editable Result.
+## Code movement
 
-[The shared index](../src/diff/raid.rs) uses the displayed snapshots,
-including staged content and unsaved buffers. Editing invalidates markers
-until a matching analysis arrives. Review notes, blame, Vim commands and
-staging always use original Git coordinates. An inspector preview is capped
-at 20,000 lines and 2 MiB per side. Long lines may be shortened there.
-Use the source links to see the full lines.
+There is one list of moves and refactorings, and one place to compare them.
+Changes, History, Review, Compare, Stashes and Search all lead to it.
 
-Structural analysis recognizes common functions and methods in Rust, C,
-Go, Java, JavaScript, TypeScript, TSX and Python. Coverage varies by grammar.
-It can suggest moves, renames, signature changes, extractions and inlining.
-For simple explicit class inheritance, a matching method changing owner
-can also suggest a pull up or push down. Git may align a method as unchanged
-even as its containing class changes. Review the class boundaries.
+- **Moves** come from `git diff --color-moved`, in any language.
+- **Refactorings** come from parsing both versions: a function renamed,
+  replaced, extracted, inlined, pulled up or pushed down, a changed
+  signature, a renamed local variable. One that git also sees as a move is
+  that move with a label, never a second entry.
 
-The automatic pass allows 2 MiB per snapshot, 32 MiB of source per comparison
-and 250,000 definitions, calls and identifier accesses. Invalid syntax,
-decoding problems or these limits can skip a structural comparison.
-The original line diff and Git movement data remain available across file
-types. A missing marker does not establish that no refactoring occurred.
-Reviewers should verify candidates against the source, particularly when
-names are ambiguous or a move changes scope.
+A label beside an entry says what kind it is. **Filters → Hide refactorings**
+leaves the moves alone. In any diff, a **⇄** in the gutter marks a line that
+belongs to a refactoring. Click it to compare the two versions.
 
-## Branch Review overview
+In a merge, **Refactorings** above the conflicted file lists those between
+Incoming and Current. Picking one scrolls both sides to it. It never
+resolves a conflict or changes the Result.
 
-Open **Review → Overview** to inspect the branch head against its merge base.
-Graphite works on committed snapshots. The latest commit subject is a clue
-to intent and opens the commit. It may describe only part of the branch.
+Refactorings follow Rodrigo Brito and Marco Tulio Valente's
+[RAID: Tool Support for Refactoring-Aware Code Reviews](https://arxiv.org/abs/2103.11453).
+Everything runs locally with Git and the project's Tree-sitter grammars. It
+uses no upstream RAID code, RefDiff binaries, browser extension, hosted
+service or CI job.
 
-## Follow a change
+### Limits
 
-1. Search for a symbol, path or kind of change. Connected functions appear
-   together, with tests and other callers linked from the selected item.
-   **Ungroup** switches to path order. Use **Diff** for the complete file list.
-2. Select an item to see its signature, possible callers and source excerpts.
-   Click an old or new location for the full diff. Locations are one-based in
-   the interface. A preview shows up to seven lines of 240 characters each.
-3. For moves, **Compare move** opens both ends in Code movement. Its current
-   filters still apply. The overview includes filtered moves and links both
-   sides independently. Similarity helps describe a pairing. Equality also
-   checks indentation, literal whitespace, CRLF and final newlines. Review
-   encoding warnings manually. Identical moved text can still behave differently.
-4. Choose **Explore graph** for a definition, or select **Graph** and pick
-   another item in the sidebar. Turn on **Search unchanged callers** to
-   follow paths through files outside the diff. The additional scan stops
-   at 3,000 files, 64 MiB or 500,000 definitions, calls and identifier
-   accesses. A limit indicator or skipped files mean coverage is incomplete.
+[The search](../src/diff/refactorings.rs) reads the displayed text, staged
+content and unsaved edits included. Marks disappear while you edit until the
+new text has been analyzed.
 
-### Review a refactoring
+It knows common functions and methods in Rust, C, Go, Java, JavaScript,
+TypeScript, TSX and Python. Coverage varies by grammar. Pull up and push down
+need simple explicit class inheritance.
 
-**Hide exact moves and renames** filters the list. Clear it to recover the
-original items. This filter never marks a file reviewed or changes the Diff
-tab. Changing scope or bindings can change behavior even with identical text.
+It allows 2 MiB per file, 32 MiB of source per comparison and 250,000
+definitions, calls and identifier accesses. Invalid syntax, decoding problems
+or these limits can skip a file. The diff and git's moves are always there.
+Refactorings are suggestions: check them against the source, and don't take
+a missing mark as proof that nothing was refactored.
+
+### How refactorings are paired
 
 [The pairing pass](../src/review/overview/refactor.rs) uses these rules.
 
@@ -95,28 +65,33 @@ tab. Changing scope or bindings can change behavior even with identical text.
 - If a surviving caller replaces a single removed function with a new one,
   Graphite can suggest a replacement even with edits. A unique signature
   match after masking the name plus similar bodies can also suggest a pair.
-  **Remaining edits**
-  compares the two complete definitions with only their names masked.
-  The preview links up to 12 differing lines back to the original code.
-  This hypothesis stays visible when exact changes are hidden.
 - A transferred fragment plus a new call suggests extraction. A disappearing
   call and a transfer back into the caller suggest inlining. Always check
   the original fragment, call site and surrounding control flow.
 
-### Traverse the graph
+## Impact
+
+**Review → Impact** compares the branch head with its merge base. It lists
+the changed functions, and for the picked one shows who uses it. Moves that
+change nothing are in Code movement, and every changed file is in Diff.
+
+1. Pick a function. **Group by** File keeps the order of the Diff tab.
+   Calls puts functions that use one another together.
+2. **Who uses it** shows callers, readers and tests that may notice the
+   change. **What it uses** goes the other way. **Before** and **After**
+   pick the version where both exist.
+3. Click a function in the graph to see its code below, or step through them
+   with the arrows. **Start from here** follows the links from that one and
+   **Back** returns. Any location opens in Diff.
+4. **Look in the whole repository** also searches the files the branch
+   doesn't change, up to 3,000 files, 64 MiB or 500,000 definitions, calls
+   and identifier accesses.
+5. **Before and after** opens the function's refactoring in Code movement.
 
 [The graph](../src/review/overview/graph.rs) keeps the merge base and head
-separate. Select **Base** or **Head** where available. **Dependencies** follows
-calls and reads, then possible writers of shared values. **Impact** reverses
-this traversal to find callers, readers and potentially affected tests.
-
-Select a node for the relationship, source location and embedded change or
-unchanged definition preview. **Next** and **Previous** step through the
-traversal. **Focus here** starts a traversal at the selected node. **Back**
-returns to a previous root. Arrows point in the direction of exploration.
-Each node uses one shortest path so a cycle cannot repeat forever.
-**All direct links** includes alternative paths and back edges. The canvas
-shows up to 120 nodes at a time. Stepping visits the complete result.
+separate. Each function appears once, on its shortest path, so a cycle
+cannot repeat forever. The list of direct links includes the other paths.
+The canvas shows up to 120 functions. Stepping visits all of them.
 
 [The analysis](../src/review/overview.rs) assigns changed lines to a move,
 a definition or a fallback range. Binary files and file renames remain
@@ -131,7 +106,8 @@ Graphite connects changed items through direct calls, shared reads and
 writes, and refactoring links. Isolated items are listed by change kind.
 A multi-purpose function can still tie separate tasks together.
 
-Names must be unique within the scanned language and revision. Enabling
+In Rust and C, a call on a value, such as `x.map()`, is linked only to
+methods. Names must be unique within the scanned language and revision. Enabling
 the wider scan can remove an apparent edge by revealing another definition.
 Scope, overloads, aliases, indirect calls, macros and dynamic dispatch can
 produce incorrect or missing links. The shared-value pass recognizes simple
@@ -141,23 +117,23 @@ with the compiler, tests or a trace.
 
 ### Check a prediction
 
-Open **Check my understanding** in Changes. If the graph has a direct
+Open **Check my understanding** under a function. If the graph has a direct
 caller, enter one qualified caller name for the indicated revision. Predict
-a concrete input and outcome, then choose **Check against evidence**.
+a concrete input and outcome, then choose **Check**.
 The name check accepts any direct caller found in that snapshot and shows
 an example. The behavioral prediction is for the reviewer to check against
-source and recorded cases. **Ask AI to challenge my prediction** sends the
+source and recorded cases. **Ask AI to challenge it** sends the
 prediction and source evidence to the configured assistant only on request.
 Predictions are temporary and do not gate merging.
 
-## Explain a selection
+### Explain a change
 
 Configure an assistant under **Settings → AI Review**, then click
-**Explain selection**. The assistant receives the review context, including
+**Explain this change**. The assistant receives the review context, including
 file names and notes, plus up to twelve numbered locations and bounded
 source excerpts. It can read the repository using the configured command.
 Check that command and its data handling before using it on private code.
-Graphite itself needs no model to build the overview.
+Graphite itself needs no model to find any of this.
 
 Click a returned reference such as `[E1]` below the answer to inspect the
 supplied location. The reference shows what the model cited. It cannot
@@ -165,12 +141,12 @@ establish that the conclusion is correct. Suggestions stay in chat until
 you choose **Add comment** or **Create task**. Only tasks you create can
 block a merge. Unmatched paths and invalid lines cannot become notes.
 Changing the comparison clears the current chat, pending suggestions,
-overview and imported observations. Saved notes stay with their branch.
+Impact and imported test runs. Saved notes stay with their branch.
 
-## Compare recorded behavior
+### Compare test runs
 
-Select **Test runs → Copy JSON template**, fill in both reports and paste
-the JSON into the input. Click **Compare reports**. Graphite runs no
+Select **Impact → Test runs → Copy a template**, fill in both reports and paste
+the JSON into the input. Click **Compare**. Graphite runs no
 checkout or test commands for this feature. Only import results you trust.
 
 ```json
@@ -202,7 +178,7 @@ and output as strings, and flags missing observations separately. A matching
 test name is only a hint. Results describe the supplied cases, with no claim
 about untested inputs or the authenticity of the reports.
 
-### Collect runtime values
+#### Collect runtime values
 
 The desktop app only reads reports. The separate [Python collector](../scripts/review_trace.py)
 **compiles and runs both revisions with your permissions**. Use trusted code
@@ -239,9 +215,9 @@ from your own test harness. A case may include this optional field.
 
 Names pair the observations across revisions, even if source lines changed.
 An empty array means no hits. Each probe accepts up to 4,096 hits per case.
-**Source changes** shows probes for matching paths, sides and changed
+The changed code shows probes for matching paths, sides and changed
 lines. **Test runs** shows all supplied probes, including any outside the
-diff. **Observed properties** aggregates matching successful, non-flaky
+diff. **Values seen** aggregates matching successful, non-flaky
 cases by test and probe locations. It reports constants, observed ranges,
 signs and sample counts. These are hypotheses over the supplied samples.
 They establish no guarantee on other executions. Review reports for private
@@ -251,10 +227,10 @@ data before sharing them.
 
 | Research | What to try in Graphite |
 | --- | --- |
-| RAID | Inspect changes from either gutter, list operations and compare paired definitions, edits and extracted helpers. |
+| RAID | Reach refactorings from a mark in any diff, and compare both versions in Code movement. |
 | CG-Diff | Traverse a revision-specific graph and inspect a change in its call context. |
 | SEMCIA | Trace possible indirect impact through callers and shared values. |
-| Change decomposition | Compare connected groups with the ungrouped file order. |
+| Change decomposition | Group the changed functions by calls, or by file. |
 | GETTY | Compare properties inferred from supplied integer observations. |
 | Collector-Sahab | Collect and inspect values at selected source locations. |
 | Review workload and comprehension studies | Predict an outcome, check a caller and request a source-grounded challenge. |
@@ -298,7 +274,7 @@ Follow the first question through the PR head.
   inside a literal, indentation, renamed files, duplicate functions, same-name
   paths, stale replies and a binary-only change. Require every changed span or
   file event to remain reachable. Check line indexing on both sides.
-- **Comprehension.** Compare today's Review with Overview on matched, unfamiliar
+- **Comprehension.** Compare Diff alone with Diff and Impact on matched, unfamiliar
   patches. Alternate which view participants see first and avoid repeating the
   same patch for a participant. Ask reviewers to predict a specific outcome,
   locate the supporting code, identify callers and find a seeded defect.
@@ -309,7 +285,7 @@ Follow the first question through the PR head.
 
 ## Research credits
 
-These works informed the Overview design. Their authors are credited for their
+These works informed Code movement and Impact. Their authors are credited for their
 research. The design choices and the example above are Graphite-specific.
 No endorsement or contribution to the existing implementation is implied.
 
