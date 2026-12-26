@@ -53,7 +53,7 @@ release:
   initial: 0.0.0
   tag_format: v{version}
   changelog: true
-  start_after: 94a21f88cd6bb534990c556c22630e597ece5cbc
+  start_after: 9c8e35a2c6b820ea8615bb1444ab98800b0c3016
   strategy: manual
   milestone: null
   required_checks: []

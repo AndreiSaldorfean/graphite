@@ -1,10 +1,48 @@
 # Changelog
 
+## v0.6.0
+
+### Features
+
+- **core:** Add a Repositories pane to switch repositories #2 (08733ec3)
+- **core:** Build diffs and moves from git diff --color-moved #5 (1c6b7cbb)
+- **core:** Pin git diff to the histogram algorithm #5 (6dfe8aa7)
+- **core:** Keep moves that changed on the way in one piece #5 (b7b0aba8)
+- **core:** Add the Code movement tab, on the git diff backend #4 (dfcb0676)
+- **core:** Bring back the file map and a side-by-side move view #4 (412deebc)
+- **core:** Show whole files with a ribbon for each move #4 (2cbbbae4)
+- **core:** Add a Squash view to the Branch Review #8 (934edfee)
+- **core:** Highlight the moved block's line in the move view header #10 (4afac717)
+- **core:** Add a right-click menu to the file map's cards #10 (a31db50a)
+- **core:** Show the compared files large and bold in the move view #10 (c9354f3c)
+- **core:** Compare two cards of the file map in focus #10 (62469fa0)
+- **core:** Filter the moves the Code movement tab shows #10 (c449df72)
+- **core:** Line up a clicked move's two rows in the file map #10 (034c4696)
+- **core:** Choose merge commit, squash or rebase in the Branch Review #11 (b035c9cd)
+- **core:** Keep the move view aligned for code moved inside a file #10 (a291d33c)
+- **core:** Show spaces and tabs as faint marks in code #12 (8197837d)
+- **core:** Highlight changed whitespace in the diff like VS Code #12 (cdfda571)
+- **core:** Show special and invisible characters, like Bitbucket #12 (b75804fe)
+- **core:** Show renamed files and functions, drop the move view's signs #12 (e41fd460)
+- **core:** Start maximized, F11 for fullscreen #12 (1b0e5fca)
+- **core:** Show file titles as a bold name and a dimmer folder #16 (2160a240)
+- **core:** Title the file map's cards as a bold name and a dimmer folder #16 (8048cb57)
+- **core:** Give every task its own page instead of docked panes (#20) (e73705a4)
+- **core:** Stash search and rename, commit box, reorder commits in the History (#22) #21 (191147fa)
+- **core:** Lay the Compare page out like the Review page (#23) (0a46ca32)
+
+### Fixes and improvements
+
+- **core:** Stop naming tree-diff in messages and comments #4 (408afb01)
+- **core:** Scroll the move view with the mouse wheel #10 (72b705fb)
+- **core:** Drop git's colour code from the end of CRLF lines #12 (e993bf3d)
+- **core:** Put the move view's files back when the focus ends #17 (635aed93)
+
 All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-26
 
 ### Changed
 - **Pages instead of docked panes.** A bar at the top names them: Changes,
@@ -290,6 +328,7 @@ The first release.
   view.
 - App icon and desktop entry for Linux launchers.
 
+[0.6.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.6.0
 [0.5.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.3.0
