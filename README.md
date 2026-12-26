@@ -93,6 +93,9 @@ its task needs on one screen, and is as you left it when you come back:
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
 - **Inline blame** (a setting), like GitLens / gitsigns
+- **Changed words** marked in each edited line: blue where something was
+  replaced (only the part of a name that differs, the `V2` of
+  `MACRO_NAME_V2`), green / red where it was only added or removed
 - **Changed whitespace** highlighted in the diff like changed words, as VS
   Code does: re-indented lines show the indentation added or removed, a tab
   swapped for spaces shows both. Optionally, whitespace drawn as faint `·`
@@ -110,19 +113,21 @@ its task needs on one screen, and is as you left it when you come back:
   **squash and merge** (one commit, its message editable; nothing changes
   if it would conflict) or **rebase and merge** (the commits replayed on
   the target, which fast-forwards; on conflicts, resolve, Continue and
-  Merge… again). Notes stay in `.git/graphite/review/`, never pushed.
+  Merge… again). The **Notes** tab lists them all, to resolve, edit or
+  delete there or to open in the diff. Notes stay in `.git/graphite/review/`, never pushed.
   Its **Code movement** tab takes the whole branch as one squashed commit
   (merge base → head), so code cut in one commit and pasted in another
   shows up as a move.
-- **Overview** (a tab of the Review page): the functions the branch changes,
+- **Overview** (the Review page's first tab): the functions the branch changes,
   and who uses each, over its diff, as a graph to follow up to the tests or down to what the
   function relies on. **Look in the whole repository** also searches files
   the branch doesn't change. **Test runs** compares recorded results from
   before and after. Links are found by name, so take them as hints.
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
-  takes your comments and tasks into account, sums the branch up, and can
-  suggest inline comments or tasks. Review each suggestion before saving it.
+  takes your comments and tasks into account, writes a report (shown as
+  Markdown) and leaves its findings as inline comments on their lines. What
+  it would fix before merging can be made a task with one click.
   **Explain this change** in Overview asks it about one function.
 - Moved code found whatever the language, within a file or across files,
   wherever git's `--color-moved` sees it (blocks of 20 letters and digits
