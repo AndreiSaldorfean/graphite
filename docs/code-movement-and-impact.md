@@ -80,8 +80,9 @@ change nothing are in Code movement, and every changed file is in Diff.
 2. **Who uses it** shows callers, readers and tests that may notice the
    change. **What it uses** goes the other way. **Before** and **After**
    pick the version where both exist.
-3. Click a function in the graph to see its code below, or step through them
-   with the arrows. **Start from here** follows the links from that one and
+3. Click a function in the graph, or step through them with the arrows, to
+   see it below in the same diff view as the other tabs, notes included. A
+   function the branch doesn't change shows its file as it is. **Start from here** follows the links from that one and
    **Back** returns. Any location opens in Diff.
 4. **Look in the whole repository** also searches the files the branch
    doesn't change, up to 3,000 files, 64 MiB or 500,000 definitions, calls
@@ -215,7 +216,7 @@ from your own test harness. A case may include this optional field.
 
 Names pair the observations across revisions, even if source lines changed.
 An empty array means no hits. Each probe accepts up to 4,096 hits per case.
-The changed code shows probes for matching paths, sides and changed
+Impact lists probes for matching paths, sides and changed
 lines. **Test runs** shows all supplied probes, including any outside the
 diff. **Values seen** aggregates matching successful, non-flaky
 cases by test and probe locations. It reports constants, observed ranges,

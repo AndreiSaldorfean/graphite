@@ -9,7 +9,8 @@ use crate::review::{
     behavior,
     overview::{Item, Job, Location, Overview},
 };
-use crate::ui::pages::segment;
+use crate::diff::view::{DiffKind, DiffView};
+use crate::ui::pages::{FileBar, file_bar, segment};
 use crate::ui::{file_icons, layout::rule, widgets};
 use eframe::egui::{self, Align2, FontId, Pos2, RichText, Sense, Ui, Vec2};
 
@@ -149,7 +150,14 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
     });
     let enabled = state.settings.assistant.ready() && !state.review.chat.busy();
     let mut rescan = None;
-    card(ui, "impact-details", right, |ui| {
+    let mut picked = None;
+    let (top, bottom) = if workspace.behavior || workspace.selected.is_none() {
+        (right, None)
+    } else {
+        let [top, bottom] = split(ui, &mut state.sizes, "impact-code", right, Part::Top, 0.42, 140.0..=f32::INFINITY);
+        (top, Some(bottom))
+    };
+    card(ui, "impact-details", top, |ui| {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 42.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add_space(12.);
             segment(ui, &mut workspace.behavior, false, "Function", "The picked function, who uses it and what it uses", c);
@@ -175,15 +183,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                     if ui.link(format!("{}:{}", node.site.path, node.site.start + 1)).on_hover_text("Open it in Diff").clicked() {
                         ops.push(Op::Source(node.site.clone()));
                     }
-                });
-                if item.signatures.iter().all(Option::is_some) && item.signatures[0] != item.signatures[1] {
-                    for (i, s) in item.signatures.iter().enumerate() {
-                        if let Some(text) = s {
-                            ui.label(RichText::new(text).monospace().color([c.deleted, c.added][i]));
-                        }
-                    }
-                }
-                ui.horizontal(|ui| {
+                    ui.add_space(8.);
                     // the move or refactoring it is part of
                     let met = |l: &Location| views.map.changes.iter().filter(|m| m.kind != Kind::Move || item.movement == Some(m.id)).find(|m| {
                         let s = [&m.old, &m.new][l.side];
@@ -207,7 +207,10 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                 if workspace.browser.item != Some(id) {
                     workspace.browser.reset(&data.graph, id);
                 }
-                rescan = graph::show(ui, data, &mut workspace.browser, &views, c, ops, &workspace.import);
+                rescan = graph::show(ui, data, &mut workspace.browser, c, ops);
+                seen(ui, item, &workspace.import, ops);
+                let b = &workspace.browser;
+                picked = Some(shown(data, b.steps[b.selected].node));
                 ui.add_space(4.);
                 ui.push_id(("prediction", id), |ui| {
                     ui.collapsing("Check my understanding", |ui| {
@@ -223,6 +226,8 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
         }
         workspace.browser.item = None;
         workspace.job = start(wide);
+    } else if let (Some(rect), Some(s)) = (bottom, picked) {
+        code(state, ui, rect, s, ids, c, ops);
     }
 }
 
@@ -264,55 +269,86 @@ fn item_row(ui: &mut Ui, name: &str, tag: &str, uses: usize, selected: bool, c: 
     resp.on_hover_text(name)
 }
 
-/// The changed lines of an item, with what test runs saw on them.
-fn changed_code(ui: &mut Ui, item: &Item, views: &Views, c: &Colors, ops: &mut Vec<Op>, import: &behavior::Import) {
+/// What test runs saw on an item's changed lines.
+fn seen(ui: &mut Ui, item: &Item, import: &behavior::Import, ops: &mut Vec<Op>) {
     for loc in &item.spans {
-        if ui.link(loc.label()).clicked() {
-            ops.push(Op::Source(loc.clone()));
-        }
-        let Some(f) = views
-            .files
-            .iter()
-            .find(|f| [f.old_path.as_ref(), f.new_path.as_ref()][loc.side] == Some(&loc.path))
-        else {
-            continue;
-        };
-        let lines = [&f.old_lines, &f.new_lines][loc.side];
         for row in &import.observations {
-            if let Some(case) = &row.pair[loc.side] {
-                for probe in &case.probes {
-                    if probe.path == loc.path && probe.line > loc.start && probe.line <= loc.end {
-                        ui.small(format!(
-                            "L{} · {} = {} · {} · input {} · {}",
-                            probe.line,
-                            probe.name,
-                            probe.preview(),
-                            row.test,
-                            row.input,
-                            row.verdict
-                        ));
+            for probe in row.pair[loc.side].iter().flat_map(|case| &case.probes) {
+                if probe.path == loc.path && probe.line > loc.start && probe.line <= loc.end {
+                    let text = format!("L{} · {} = {} · {} · input {} · {}", probe.line, probe.name, probe.preview(), row.test, row.input, row.verdict);
+                    if ui.link(RichText::new(text).small()).on_hover_text("Open it in Diff").clicked() {
+                        ops.push(Op::Source(Location { path: loc.path.clone(), side: loc.side, start: probe.line - 1, end: probe.line }));
                     }
                 }
             }
         }
-        let count = loc.end - loc.start;
-        if count == 0 {
-            ui.small("See it in Diff");
-            continue;
-        }
-        let text = lines
-            .iter()
-            .take(loc.end)
-            .skip(loc.start)
-            .take(7)
-            .map(|row| row.iter().flat_map(|seg| seg.0.chars()).take(240).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        ui.label(RichText::new(text).monospace().color([c.deleted, c.added][loc.side]));
-        if count > 7 {
-            ui.small(format!("{} more lines in Diff", count - 7));
-        }
     }
+}
+
+/// The picked function's code, for the diff under the graph.
+struct Shown {
+    site: Location,
+    /// the line to scroll to, and its side
+    line: (usize, usize),
+    /// its file isn't in the branch's diff
+    outside: bool,
+}
+
+fn shown(d: &Overview, node: usize) -> Shown {
+    let node = &d.graph.nodes[node];
+    let site = node.site.clone();
+    // its first change: on this side, else what the other side has there
+    let spans = node.item.map_or(&[][..], |id| &d.items[id].spans);
+    let change = spans.iter().filter(|s| s.path == site.path && s.end > s.start).min_by_key(|s| (s.side != site.side, s.start));
+    let line = match change {
+        // near enough to have the function's first line in view too
+        Some(s) if s.side != site.side || s.start > site.start + 12 => (s.side, s.start),
+        _ => (site.side, site.start),
+    };
+    Shown { site, line, outside: node.outside }
+}
+
+/// The function's file in the same diff as everywhere else, at the function.
+fn code(state: &mut State, ui: &mut Ui, rect: egui::Rect, s: Shown, ids: [git2::Oid; 2], c: &Colors, ops: &mut Vec<Op>) {
+    let path = if s.outside {
+        s.site.path.clone()
+    } else {
+        let views = state.review.source().and_then(|source| state.analyses.ready(source));
+        let file = views.and_then(|v| v.files.iter().find(|f| [&f.old_path, &f.new_path][s.site.side].as_ref() == Some(&s.site.path)));
+        file.and_then(|f| f.new_path.clone().or_else(|| f.old_path.clone())).unwrap_or_else(|| s.site.path.clone())
+    };
+    let moved = state.review.overview.code.at.as_ref() != Some(&s.site);
+    if moved {
+        state.review.pending_line = Some(s.line);
+        if s.outside {
+            let text = state.repo.text_at(ids[s.site.side], &path).unwrap_or_default();
+            let views = std::sync::Arc::new(Views::unchanged(&path, &text));
+            state.review.overview.code.view = Some((path.clone(), DiffView::new(views, 0, DiffKind::Commit, None)));
+        }
+        state.review.overview.code.at = Some(s.site);
+        state.review.overview.code.file = Some(path.clone());
+    }
+    let status = state.review.files.iter().find(|f| f.path == path).map_or(' ', |f| f.status);
+    card(ui, "impact-code", rect, |ui| {
+        file_bar(ui, FileBar { path: &path, status, unsaved: false, at: None, of: 0 }, |ui| {
+            if s.outside {
+                ui.label(RichText::new("Not changed by this branch").small().color(c.fg_dim));
+            } else if ui.button("Open in Diff").clicked() {
+                let (side, start) = s.line;
+                let old = if side == 0 { state.review.files.iter().find(|f| f.path == path).and_then(|f| f.old_path.clone()) } else { None };
+                ops.push(Op::Source(Location { path: old.unwrap_or_else(|| path.clone()), side, start, end: start + 1 }));
+            }
+        });
+        swap(&mut state.review);
+        state.review_view(ui, c);
+        swap(&mut state.review);
+    });
+}
+
+/// Trades the Diff tab's file for Impact's, and back.
+fn swap(r: &mut crate::review::Review) {
+    std::mem::swap(&mut r.file, &mut r.overview.code.file);
+    std::mem::swap(&mut r.view, &mut r.overview.code.view);
 }
 
 fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {

@@ -5,7 +5,7 @@ use egui::{Rect, Stroke, StrokeKind, vec2};
 use std::collections::HashMap;
 
 /// Returns whether to scan again: Some(true) to look in the whole repository.
-pub(super) fn show(ui: &mut Ui, d: &Overview, b: &mut Browser, views: &Views, c: &Colors, ops: &mut Vec<Op>, import: &behavior::Import) -> Option<bool> {
+pub(super) fn show(ui: &mut Ui, d: &Overview, b: &mut Browser, c: &Colors, ops: &mut Vec<Op>) -> Option<bool> {
     let g = &d.graph;
     let &root = b.history.last()?;
     let mut rescan = None;
@@ -54,17 +54,9 @@ pub(super) fn show(ui: &mut Ui, d: &Overview, b: &mut Browser, views: &Views, c:
         };
         ui.label(text);
     } else {
-        canvas(ui, g, b, c);
         steps(ui, g, b, c, ops);
-    }
-    let node = &g.nodes[b.steps[b.selected].node];
-    ui.add_space(4.);
-    if let Some(id) = node.item {
-        ui.label(RichText::new(if b.selected == 0 { "Changed code".to_owned() } else { format!("Changed code of {}", node.name) }).font(bold(14.)));
-        changed_code(ui, &d.items[id], views, c, ops, import);
-    } else {
-        ui.label(RichText::new(format!("{} (not changed)", node.name)).font(bold(14.)));
-        ui.monospace(&node.preview);
+        canvas(ui, g, b, c);
+        links(ui, g, b);
     }
     rescan
 }
@@ -104,9 +96,16 @@ fn steps(ui: &mut Ui, g: &Graph, b: &mut Browser, c: &Colors, ops: &mut Vec<Op>)
             ops.push(Op::Source(site));
         }
     });
+    if let Some(id) = focus {
+        b.focus(g, id);
+    }
+}
+
+/// Every direct link of the picked function: the graph shows one way to each.
+fn links(ui: &mut Ui, g: &Graph, b: &mut Browser) {
+    let mut focus = None;
     let step = b.steps[b.selected].node;
     let links = g.links(step, !b.dependencies);
-    // the graph shows one way to each function: here are all of them
     if links.len() > 1 {
         ui.push_id(("links", step), |ui| {
             ui.collapsing(format!("All {} direct links of {}", links.len(), g.nodes[step].name), |ui| {
@@ -237,7 +236,6 @@ mod tests {
                 start: 0,
                 end: 1,
             },
-            preview: String::new(),
             outside: false,
             item: None,
             test: false,

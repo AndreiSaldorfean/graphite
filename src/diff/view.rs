@@ -102,6 +102,8 @@ struct Hunk {
 pub struct DiffView {
     /// scroll this row to the middle on the next frame
     center_row: Option<usize>,
+    /// scroll this row near the top on the next frame
+    top_row: Option<usize>,
     /// who last changed each line of the analysed text, per side
     pub blame: [Option<crate::blame::FileBlame>; 2],
     /// what to blame per side, once worked out (reset with the analysis)
@@ -228,6 +230,7 @@ impl DiffView {
         let new = worktree.unwrap_or_else(|| Buffer::read_only(lines_of(&view.new_lines)));
         let mut v = Self {
             center_row: None,
+            top_row: None,
             blame: [None, None],
             blame_keys: None,
             show_blame: false,
@@ -472,6 +475,13 @@ impl DiffView {
         self.center_row = Some(row);
     }
 
+    /// Puts the cursor on a line and scrolls it near the top, with the
+    /// keyboard left where it is (it may be typing in a filter).
+    pub fn show_line(&mut self, side: usize, line: usize) {
+        self.goto_line(side, line);
+        self.top_row = self.center_row.take();
+    }
+
     /// Selects `n` lines from the cursor's (screenshots).
     pub fn select_lines(&mut self, n: usize) {
         let side = self.side;
@@ -569,6 +579,10 @@ impl DiffView {
             self.top = (row as f32 * rh - body.height() / 2.0).max(0.0);
             self.follow_cursor = false;
             resp.request_focus();
+        }
+        if let Some(row) = self.top_row.take() {
+            self.top = (row as f32 - SCROLLOFF) * rh;
+            self.follow_cursor = false;
         }
         if !self.queued.is_empty() {
             resp.request_focus();

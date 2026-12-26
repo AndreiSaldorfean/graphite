@@ -41,6 +41,27 @@ pub struct Views {
 }
 
 impl Views {
+    /// A file that didn't change, as a diff of itself.
+    pub fn unchanged(path: &str, text: &str) -> Self {
+        let lines = || -> Vec<Vec<Seg>> { crate::syntax::highlight(path, text).into_iter().map(|l| l.into_iter().map(|(t, class)| (t, "eq", class)).collect()).collect() };
+        let (old_lines, new_lines) = (lines(), lines());
+        let all = Some([0, new_lines.len()]);
+        let cr: Vec<bool> = text.split_inclusive('\n').map(|l| l.ends_with("\r\n")).collect();
+        let file = FileView {
+            old_path: Some(path.to_owned()),
+            new_path: Some(path.to_owned()),
+            status: "modified",
+            language: crate::syntax::language(path),
+            blocks: vec![Block { k: "eq", o: all, n: all, change: None }],
+            old_lines,
+            new_lines,
+            annotations: vec![],
+            no_lf: [!text.is_empty() && !text.ends_with('\n'); 2],
+            cr: [cr.clone(), cr],
+        };
+        Self { old_label: String::new(), new_label: String::new(), files: vec![file], map: Default::default(), marks: vec![Default::default()] }
+    }
+
     /// How many moves the File map lists.
     pub fn move_count(&self) -> usize {
         self.map.moves().len()

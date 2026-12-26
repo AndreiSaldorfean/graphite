@@ -115,7 +115,7 @@ its task needs on one screen, and is as you left it when you come back:
   (merge base → head), so code cut in one commit and pasted in another
   shows up as a move.
 - **Impact** (a tab of the Review page): the functions the branch changes,
-  and who uses each, as a graph to follow up to the tests or down to what the
+  and who uses each, over its diff, as a graph to follow up to the tests or down to what the
   function relies on. **Look in the whole repository** also searches files
   the branch doesn't change. **Test runs** compares recorded results from
   before and after. Links are found by name, so take them as hints.

@@ -2074,6 +2074,73 @@ mod tests {
     }
 
     #[test]
+    fn impact_shows_code_in_the_diff_view() {
+        use crate::review::{Sub, overview::Job};
+        let (dir, mut s) = sample("impact-code");
+        let filler = "\n".repeat(200);
+        let work = |x: i32| format!("{filler}pub fn work() -> i32 {{\n    {x}\n}}\n");
+        fs::write(dir.join("work.rs"), work(1)).unwrap();
+        fs::write(dir.join("caller.rs"), format!("{filler}fn caller() -> i32 {{\n    work()\n}}\n")).unwrap();
+        git(&dir, &["add", "work.rs", "caller.rs"]);
+        git(&dir, &["commit", "-qm", "code"]);
+        git(&dir, &["branch", "before"]);
+        fs::write(dir.join("work.rs"), work(2)).unwrap();
+        git(&dir, &["commit", "-qm", "edit", "work.rs"]);
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        s.go(Page::Review);
+        s.review.saved.target = "before".into();
+        s.review.refresh(&s.repo);
+        s.review.file = Some("elsewhere.rs".into());
+        s.review.sub = Sub::Impact;
+        let frame = |s: &mut State| {
+            s.analyses.poll();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 760.))),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| s.review_ui(ui, ui.available_rect_before_wrap())).textures_delta.clear();
+        };
+        let wait = |s: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                frame(s);
+                if matches!(s.review.overview.job, Job::Ready(_)) && s.review.overview.browser.item.is_some() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "impact did not become ready");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            frame(s);
+        };
+        let on_screen = |s: &State, path: &str| {
+            let (p, view) = s.review.overview.code.view.as_ref().unwrap();
+            assert_eq!(p, path);
+            assert!(view.line_rect(1, 200).is_some(), "the function is scrolled into view");
+        };
+        wait(&mut s);
+        on_screen(&s, "work.rs");
+        // typing in the filter goes on, and the Diff tab keeps its file
+        assert!(ctx.memory(|m| m.focused()).is_none());
+        assert_eq!(s.review.file.as_deref(), Some("elsewhere.rs"));
+
+        // a caller in a file the branch doesn't change shows the same way
+        let source = s.review.source().unwrap();
+        let views = s.analyses.ready(source).unwrap().clone();
+        let ids = [s.review.base.unwrap(), s.review.head.unwrap()];
+        s.review.overview.browser.item = None;
+        s.review.overview.job = Job::start(s.repo.git_dir(), ids, views, true, || {});
+        wait(&mut s);
+        let b = &mut s.review.overview.browser;
+        assert_eq!(b.steps.len(), 2);
+        b.selected = 1;
+        frame(&mut s);
+        frame(&mut s);
+        on_screen(&s, "caller.rs");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn switching_repositories_stays_on_the_page() {
         let (dir, _) = sample("switch-a");
         let (other, _) = sample("switch-b");

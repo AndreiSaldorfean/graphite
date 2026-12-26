@@ -564,7 +564,11 @@ impl State {
             view.goto_line(n.side, n.line);
         }
         if let Some((side, line)) = self.review.pending_line.take() {
-            view.goto_line(side, line);
+            if self.review.sub == Sub::Impact {
+                view.show_line(side, line);
+            } else {
+                view.goto_line(side, line);
+            }
         }
         view.notes = marks;
         view.font_size = self.settings.editor_font_size;

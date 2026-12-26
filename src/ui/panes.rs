@@ -2002,7 +2002,8 @@ impl State {
             _ if self.map_on_screen() => self.file_maps.get(&self.page).map(|(_, m)| m.status()),
             Page::Changes if self.merge_path.is_some() => None,
             Page::Review if self.review.sub == crate::review::Sub::Diff => self.review.view.as_ref().map(|(_, d)| d.status()),
-            Page::Review if matches!(self.review.sub, crate::review::Sub::Impact | crate::review::Sub::Notes) => None,
+            Page::Review if self.review.sub == crate::review::Sub::Impact => self.review.overview.code.view.as_ref().filter(|_| !self.review.overview.behavior).map(|(_, d)| d.status()),
+            Page::Review if self.review.sub == crate::review::Sub::Notes => None,
             _ => self.diff.as_ref().map(|(_, d)| d.status()),
         };
         if let Some(s) = &status {

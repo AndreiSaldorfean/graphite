@@ -559,8 +559,19 @@ impl Overview {
     }
 }
 
+/// The diff under the graph, apart from the Diff tab's so that each keeps
+/// its place.
+#[derive(Default)]
+pub struct Code {
+    /// the function it was scrolled to
+    pub at: Option<Location>,
+    pub file: Option<String>,
+    pub view: Option<(String, crate::diff::view::DiffView)>,
+}
+
 #[derive(Default)]
 pub struct Workspace {
+    pub code: Code,
     pub job: Job,
     pub selected: Option<usize>,
     pub query: String,

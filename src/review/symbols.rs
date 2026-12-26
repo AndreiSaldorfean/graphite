@@ -16,7 +16,6 @@ pub struct Function {
     pub calls: Vec<(String, usize)>,
     pub global: bool,
     pub accesses: Vec<(String, usize, bool)>,
-    pub preview: String,
     // Preserve punctuation, comments and literal bytes when checking whether
     // changing the declaration name is the only edit on these lines.
     pub declaration: Option<(String, String)>,
@@ -95,7 +94,6 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     } else {
         node.child_by_field_name("body")?
     };
-    let text = node.utf8_text(src).ok()?;
     let start = node.start_byte() - node.start_position().column;
     // Stop at the next non-whitespace byte on packed/minified lines.
     let declaration = if !global && src[start..node.start_byte()].iter().all(u8::is_ascii_whitespace) {
@@ -177,12 +175,6 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
         calls: vec![],
         global,
         accesses: vec![],
-        preview: text
-            .lines()
-            .take(6)
-            .map(|l| l.chars().take(180).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n"),
         declaration,
         body: if global {
             String::new()
