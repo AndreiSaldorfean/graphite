@@ -44,7 +44,7 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-fn line_of(segs: &[tree_diff::model::Seg]) -> String {
+fn line_of(segs: &[crate::diff::model::Seg]) -> String {
     segs.iter().map(|s| s.0.as_str()).collect()
 }
 
@@ -78,6 +78,7 @@ impl State {
         match self.review.sub {
             Sub::Commits => self.review_commits(ui, body, &c, &mut ops),
             Sub::Diff => self.review_diff(ui, body, &c, &mut ops),
+            Sub::Moves => card(ui, "review-moves", body, |ui| self.file_map_ui(ui)),
             Sub::Notes => card(ui, "review-notes", body, |ui| self.review_notes(ui, &c, &mut ops)),
         }
         self.review_ops(ops, ui.ctx());
@@ -108,7 +109,10 @@ impl State {
                 }
                 Op::Jump(id) => self.review.jump_to(id),
                 Op::Viewed(path, on) => self.review.set_viewed(&path, on),
-                Op::Merge => self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() }),
+                Op::Merge => {
+                    self.review.merge_message = crate::review::squash_message(&self.review.branch, &self.review.commits);
+                    self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() });
+                }
             }
         }
     }
@@ -169,10 +173,22 @@ impl State {
                 ui.label(RichText::new("→").color(c.fg_dim)).on_hover_text("would be merged into");
                 self.target_picker(ui, ops);
                 ui.add_space(12.0);
+                // counted over the whole branch, as if it were one commit
+                let ctx = ui.ctx().clone();
+                let moves = match self.review.source().map(|s| self.analyses.get(s, move || ctx.request_repaint())) {
+                    Some(Analysis::Ready(v)) => format!("Code movement  {}", v.move_count()),
+                    _ => "Code movement".into(),
+                };
                 let r = &mut self.review;
                 let notes = r.saved.notes.len();
-                for (sub, label) in [(Sub::Commits, format!("Commits  {}", r.total_commits)), (Sub::Diff, format!("Diff  {}", r.files.len())), (Sub::Notes, format!("Notes  {notes}"))] {
-                    if tab_button(ui, &label, r.sub == sub, c).clicked() {
+                let tabs = [
+                    (Sub::Commits, format!("Commits  {}", r.total_commits), "What the branch adds, commit by commit"),
+                    (Sub::Diff, format!("Diff  {}", r.files.len()), "Everything it changes, file by file"),
+                    (Sub::Moves, moves, "Where code moved, over the whole branch as one squashed commit: also from one commit to another"),
+                    (Sub::Notes, format!("Notes  {notes}"), "Every comment and task"),
+                ];
+                for (sub, label, tip) in tabs {
+                    if tab_button(ui, &label, r.sub == sub, c).on_hover_text(tip).clicked() {
                         r.sub = sub;
                     }
                 }
@@ -204,7 +220,7 @@ impl State {
                     } else if self.review.total_commits == 0 {
                         "Nothing to merge"
                     } else {
-                        "Check out the target branch and merge this one into it"
+                        "Merge, squash or rebase this branch into the target, locally"
                     };
                     if ui.add_enabled(can_merge, egui::Button::new("Merge…")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
                         ops.push(Op::Merge);
@@ -376,7 +392,7 @@ impl State {
 
     fn review_files(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
         let id = Id::unique("review-files-list");
-        let focused = ui.memory(|m| m.has_focus(id));
+        let focused = layout::keyboard_area(ui, id);
         let tree = self.settings.file_view == crate::settings::FileView::Tree;
         let mut toggle_view = false;
         let mut toggles = Vec::new();
@@ -471,7 +487,9 @@ impl State {
     fn review_file_row(&self, ui: &mut Ui, c: &Colors, f: &crate::repo::ChangedFile, depth: usize, detail: &str, focused: bool, list: Id, ops: &mut Vec<Op>) {
         let r = &self.review;
         let selected = r.file.as_deref() == Some(f.path.as_str());
-        let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail, status: f.status, depth, selected, focused, actions: &[], stripe: None, moved: false });
+        let renamed = f.old_path.as_deref().map(|o| crate::ui::panes::renamed_from(o, &f.path, detail));
+        let detail = renamed.as_deref().unwrap_or(detail);
+        let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail, status: f.status, depth, selected, focused, actions: &[], stripe: None });
         // how many notes, and if a task is open
         let notes: Vec<_> = r.notes_in(&f.path).collect();
         if !notes.is_empty() {
@@ -528,14 +546,14 @@ impl State {
                     return;
                 }
                 Analysis::Failed(e) => {
-                    let e = format!("tree-diff failed: {e}");
+                    let e = format!("git diff failed: {e}");
                     placeholder(ui, &e);
                     return;
                 }
                 Analysis::Ready(v) => v.clone(),
             };
             let Some(idx) = views.find(&path) else {
-                placeholder(ui, &format!("No tree-diff view for {path} (or a binary file)"));
+                placeholder(ui, &format!("No diff of {path} (or a binary file)"));
                 return;
             };
             let mut view = DiffView::new(views, idx, DiffKind::Commit, None);
@@ -567,6 +585,9 @@ impl State {
         {
             view.goto_line(n.side, n.line);
         }
+        if let Some((side, line)) = self.review.pending_line.take() {
+            view.goto_line(side, line);
+        }
         view.notes = marks;
         view.font_size = self.settings.editor_font_size;
         view.set_vim(self.settings.vim);
@@ -574,6 +595,7 @@ impl State {
         view.ui(ui);
         for req in view.take_requests() {
             match req {
+                Request::ToggleSpecial => self.settings.special_chars = !self.settings.special_chars,
                 Request::AddNote { side, line, task } => {
                     self.review.draft = Some(Draft { path: path.clone(), side, line, kind: if task { NoteKind::Task } else { NoteKind::Comment }, text: String::new(), editing: None, fresh: true });
                 }

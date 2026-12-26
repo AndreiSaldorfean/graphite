@@ -33,6 +33,12 @@ pub enum Icon {
     Search,
     /// a pull request: Branch Review
     Review,
+    /// a folder, in the list of repositories
+    Folder,
+    /// a git repository (a branch mark in a box)
+    Repo,
+    /// the File map: two boxes joined by a line
+    FileMap,
 }
 
 /// Paints `icon` into `rect` (drawn on a 24×24 grid).
@@ -178,6 +184,23 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line((6.0, 9.0), (12.0, 15.0));
             line((12.0, 15.0), (18.0, 9.0));
         }
+        Icon::Folder => {
+            let pts = [(3.0, 6.0), (9.5, 6.0), (11.5, 8.5), (21.0, 8.5), (21.0, 19.0), (3.0, 19.0), (3.0, 6.0)];
+            p.add(Shape::line(pts.iter().map(|&(x, y)| at(x, y)).collect(), stroke));
+        }
+        Icon::FileMap => {
+            p.rect_stroke(Rect::from_min_max(at(3.0, 4.0), at(10.0, 10.0)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(14.0, 14.0), at(21.0, 20.0)), CornerRadius::same(1), stroke, egui::StrokeKind::Middle);
+            curve((10.0, 7.0), (14.0, 7.0), (10.0, 17.0), (14.0, 17.0));
+        }
+        Icon::Repo => {
+            p.rect_stroke(Rect::from_min_max(at(4.0, 3.5), at(20.0, 20.5)), CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            ring(9.5, 8.0, 1.8);
+            ring(9.5, 16.0, 1.8);
+            ring(15.0, 10.0, 1.8);
+            line((9.5, 9.8), (9.5, 14.2));
+            curve((15.0, 11.8), (15.0, 14.0), (10.5, 12.5), (9.8, 14.4));
+        }
     }
 }
 
@@ -305,12 +328,7 @@ pub struct FileRow<'a> {
     pub actions: &'a [(Icon, &'a str)],
     /// the section's accent colour
     pub stripe: Option<Color32>,
-    /// code moved into or out of it (shown purple)
-    pub moved: bool,
 }
-
-/// Moved code's colour (tree-diff's purple).
-pub const MOVED: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
 
 /// A file row. Returns the row's response and the clicked action, if any.
 pub fn file_row(ui: &mut Ui, row: FileRow) -> (Response, Option<usize>) {
@@ -335,19 +353,13 @@ pub fn file_row(ui: &mut Ui, row: FileRow) -> (Response, Option<usize>) {
     let text_clip = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(right - 4.0, rect.bottom()));
     let tp = p.with_clip_rect(text_clip);
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let name_color = if row.moved && row.status != 'D' { MOVED } else { color };
-    let g = tp.layout_no_wrap(row.name.to_string(), font, name_color);
+    let g = tp.layout_no_wrap(row.name.to_string(), font, color);
     let name_w = g.size().x;
     let y = rect.center().y - g.size().y / 2.0;
-    tp.galley(Pos2::new(x, y), g, name_color);
-    if row.moved {
-        // a ⇄ after the name, so it shows on deleted files too
-        tp.text(Pos2::new(x + name_w + 5.0, rect.center().y), Align2::LEFT_CENTER, "⇄", FontId::proportional(12.0), MOVED);
-    }
+    tp.galley(Pos2::new(x, y), g, color);
     if row.status == 'D' {
         tp.line_segment([Pos2::new(x, rect.center().y), Pos2::new(x + name_w, rect.center().y)], Stroke::new(1.0, color));
     }
-    let name_w = if row.moved { name_w + 18.0 } else { name_w };
     if !row.detail.is_empty() {
         tp.text(Pos2::new(x + name_w + 6.0, rect.center().y), Align2::LEFT_CENTER, row.detail, FontId::proportional(11.5), c.fg_dim);
     }
@@ -371,6 +383,35 @@ pub fn dir_row(ui: &mut Ui, name: &str, depth: usize, open: bool, accent: Option
     paint_icon(&p, Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.fg);
     p.text(Pos2::new(x + 18.0, rect.center().y), Align2::LEFT_CENTER, name, egui::TextStyle::Body.resolve(ui.style()), c.fg);
     resp.clicked()
+}
+
+/// The entry for moved code above a list of files: icon, "Code movement", and a
+/// pill with how many moves it has (none without moves).
+pub fn file_map_row(ui: &mut Ui, moves: usize, selected: bool, focused: bool) -> Response {
+    let c = Colors::of(ui);
+    let pal = crate::diff::view::Palette::new(ui.visuals().dark_mode);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+    let p = ui.painter_at(rect);
+    if selected {
+        p.rect_filled(row_shape(rect), 6.0, if focused { c.list_active } else { c.list_inactive });
+    } else if resp.hovered() {
+        p.rect_filled(row_shape(rect), 6.0, c.list_hover);
+    }
+    let x = rect.left() + 16.0;
+    paint_icon(&p, Rect::from_center_size(Pos2::new(x + 7.0, rect.center().y), Vec2::splat(15.0)), Icon::FileMap, pal.mov_border);
+    let fg = if selected && focused { c.list_active_fg } else { c.fg };
+    p.text(Pos2::new(x + 20.0, rect.center().y), Align2::LEFT_CENTER, "Code movement", egui::TextStyle::Body.resolve(ui.style()), fg);
+    // the pill: how many moves, if any
+    if moves == 0 {
+        return resp;
+    }
+    let text = format!("{moves} move{}", if moves == 1 { "" } else { "s" });
+    let pill_fg = if pal.dark { Color32::from_rgb(0xd8, 0xcc, 0xff) } else { pal.mov_border };
+    let g = p.layout_no_wrap(text, FontId::proportional(11.5), pill_fg);
+    let pill = Rect::from_min_size(Pos2::new(rect.right() - 16.0 - g.size().x - 14.0, rect.center().y - 8.0), Vec2::new(g.size().x + 14.0, 16.0));
+    p.rect_filled(pill, 8.0, pal.mov_border.gamma_multiply(0.25));
+    p.galley(Pos2::new(pill.left() + 7.0, pill.center().y - g.size().y / 2.0), g, pill_fg);
+    resp
 }
 
 /// One of the two-line rows: a title, and what's dimmed under it.

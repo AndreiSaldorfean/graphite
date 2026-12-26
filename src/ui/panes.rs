@@ -1,7 +1,7 @@
 //! What the pages' cards hold: file lists (flat or as a tree), the commit
 //! graph, stashes, search, settings, plus the dialogs and the status bar.
 
-use eframe::egui::{self, Align, Align2, Color32, EventFilter, FontId, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::pages::pane_title;
 use super::theme::{Colors, bold};
@@ -109,6 +109,8 @@ enum Op {
     Unstage(Vec<FileSel>),
     Discard(Vec<FileSel>),
     Toggle(String),
+    /// show the code the changeset moves
+    OpenFileMap,
 }
 
 fn paths(files: &[FileSel], source: Source) -> Vec<String> {
@@ -121,15 +123,13 @@ impl State {
     /// The page's files: local changes, or those of its commit, stash or
     /// comparison.
     pub fn files_pane(&mut self, ui: &mut Ui) {
-        // analyse the commit (for its moved code) whatever file is open
-        if self.page != Page::Compare
-            && let Some(id) = self.commit
-        {
+        // find the moved code whatever file is open
+        if let Some(source) = self.file_map_source() {
             let ctx = ui.ctx().clone();
-            let _ = self.analyses.get(Source::Commit(id), move || ctx.request_repaint());
+            let _ = self.analyses.get(source, move || ctx.request_repaint());
         }
         let pane = Id::unique(("files-pane", self.page));
-        let focused = ui.memory(|m| m.has_focus(pane));
+        let focused = super::layout::keyboard_area(ui, pane);
         let local = self.page == Page::Changes;
 
         let title = match self.page {
@@ -149,6 +149,12 @@ impl State {
 
         let mut ops = Vec::new();
         let mut order = Vec::new();
+        // where code moved, over the files: it's about all of them
+        if let Some(n) = self.move_count().filter(|&n| n > 0)
+            && widgets::file_map_row(ui, n, self.shows_map(), focused).on_hover_text("The code moved here: where each block was, and where it went").clicked()
+        {
+            ops.push(Op::OpenFileMap);
+        }
         egui::ScrollArea::vertical().id_salt("files-scroll").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.commit {
@@ -193,6 +199,7 @@ impl State {
                 Op::OpenCommit(id) => self.show_in_history(id),
                 Op::Continue => self.continue_operation(),
                 Op::Abort => self.confirm = Some(Confirm::Abort),
+                Op::OpenFileMap => self.open_file_map(),
                 Op::Toggle(key) => {
                     if !self.collapsed.remove(&key) {
                         self.collapsed.insert(key);
@@ -204,7 +211,6 @@ impl State {
         // keyboard (like lazygit): ↑↓ / j k move, Shift extends the selection,
         // Space stages or unstages, d / Delete discards, Ctrl+A selects all
         if focused && self.confirm_discard.is_none() {
-            ui.memory_mut(|m| m.set_focus_lock_filter(pane, EventFilter { vertical_arrows: true, escape: true, ..Default::default() }));
             let (up, down, space, discard, all, escape, shift) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K),
@@ -462,7 +468,7 @@ impl State {
                     let selected = self.merge_path.as_deref() == Some(f.path.as_str());
                     let dirty = self.merges.get(&f.path).is_some_and(|m| m.dirty());
                     let name = format!("{}{}", file_name(&f.path), if dirty { " ●" } else { "" });
-                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: None, moved: false });
+                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: None });
                     if resp.clicked() {
                         ops.push(Op::OpenMerge(f.path.clone()));
                     }
@@ -647,6 +653,76 @@ impl State {
         }
     }
 
+    /// "Merge…" in the Branch Review: how to bring the branch into its
+    /// target (merge commit, squash, rebase), then do it.
+    fn merge_review_dialog(&mut self, ctx: &egui::Context, branch: &str, target: &str) {
+        use crate::review::MergeMethod;
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let n = self.review.total_commits;
+        let commits = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+        let behind = self.review.behind;
+        let pushed = self.review.head.is_some_and(|h| self.repo.is_pushed(h));
+        let mut method = self.settings.review_merge_method;
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("confirm-merge-review")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(format!("Merge {branch} into {target}")).font(bold(16.0)).color(c.fg));
+            ui.add_space(2.0);
+            let about = |m: MergeMethod| match m {
+                MergeMethod::Merge => format!("The {commits} keep their place, joined to {target} by a merge commit (git merge --no-ff). Conflicts open on the Changes page to resolve."),
+                MergeMethod::Squash => format!("The {commits} become one new commit on {target}, with the message below. Nothing changes if it would conflict."),
+                MergeMethod::Rebase if behind == 0 => format!("{branch} is already on top of {target}: {target} only fast-forwards to its {commits}."),
+                MergeMethod::Rebase => format!("The {commits} are replayed on top of {target}, then {target} fast-forwards to them. If one conflicts, resolve it and Continue, then Merge… again."),
+            };
+            for m in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
+                ui.radio_value(&mut method, m, RichText::new(m.label()).font(bold(13.0)).color(c.fg));
+                ui.indent(m.label(), |ui| {
+                    ui.add(egui::Label::new(RichText::new(about(m)).color(c.fg_dim)).wrap());
+                });
+            }
+            match method {
+                MergeMethod::Squash => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Commit message").color(c.fg));
+                    // a branch of many commits has a long one
+                    egui::ScrollArea::vertical().id_salt("merge-message").max_height(220.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut self.review.merge_message).desired_rows(6).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                    });
+                }
+                MergeMethod::Rebase if pushed && behind > 0 => {
+                    ui.label(RichText::new(format!("{branch} is already pushed: its commits get new hashes, so it would need a force push.")).color(c.modified));
+                }
+                _ => {}
+            }
+            ui.add_space(2.0);
+            ui.label(RichText::new(format!("Checks out {target} and does it locally: nothing is pushed.")).small().color(c.fg_dim));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let ok = method != MergeMethod::Squash || !self.review.merge_message.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(method.verb()).color(Color32::WHITE)).fill(c.focus)).on_disabled_hover_text("Write a commit message").clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Esc").small().color(c.fg_dim));
+            });
+        });
+        self.settings.review_merge_method = method;
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        match decided {
+            Some(true) => {
+                self.confirm = None;
+                self.merge_review(branch, target, method);
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
+    }
+
     /// "Remove from commit": keep what's taken out as local changes, or
     /// delete it for good.
     fn remove_dialog(&mut self, ctx: &egui::Context, target: git2::Oid, removals: &[crate::repo::Removal]) {
@@ -724,6 +800,10 @@ impl State {
             self.remove_dialog(ctx, *target, removals);
             return;
         }
+        if let Confirm::MergeReview { branch, target } = &what {
+            self.merge_review_dialog(ctx, branch, target);
+            return;
+        }
         let op = self.operation.as_ref().map(|o| o.title.clone()).unwrap_or_default();
         let (title, body, verb, danger): (String, String, &str, bool) = match &what {
             Confirm::Abort => (format!("Abort? {op}"), "Everything goes back to how it was before it started: resolutions and other changes made during it are lost.".into(), "Abort", true),
@@ -737,12 +817,7 @@ impl State {
                 (format!("Use the {side} version of {}?", file_name(path)), format!("The whole file becomes the {side} side's version (deleted if that side deleted it) and is marked resolved. Any resolution work in it is lost."), "Use It", true)
             }
             Confirm::RemoveFromCommit { .. } => return, // its own dialog
-            Confirm::MergeReview { branch, target } => (
-                format!("Merge {branch} into {target}?"),
-                format!("Checks out {target} and runs git merge {branch} in it, locally (nothing is pushed). If it conflicts, the conflicted files show under Conflicts on the Changes page."),
-                "Merge",
-                false,
-            ),
+            Confirm::MergeReview { .. } => return, // its own dialog
             Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files open on the Changes page to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
         };
         let mut decided = None;
@@ -782,20 +857,19 @@ impl State {
     /// Files as a list (name, then the folder dimmed) or as a folder tree.
     #[allow(clippy::too_many_arguments)]
     fn file_rows(&self, ui: &mut Ui, files: &[ChangedFile], source: Source, key: &str, actions: &[(Icon, &str)], focused: bool, unsaved: &[String], accent: Option<Color32>, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        // files with moved code, once tree-diff has looked at them
-        let views = self.analyses.ready(source).cloned();
-        let moved = views.as_ref().map(|v| v.moved_files()).unwrap_or_default();
         let mut row = |ui: &mut Ui, f: &ChangedFile, depth: usize, detail: &str, order: &mut Vec<FileSel>, ops: &mut Vec<Op>| {
             let sel = FileSel { source, path: f.path.clone() };
-            let selected = self.file.as_ref() == Some(&sel) || self.picked.contains(&sel);
+            let selected = (self.file.as_ref() == Some(&sel) && !self.shows_map()) || self.picked.contains(&sel);
             let mut name = file_name(&f.path).to_string();
             if source == Source::Unstaged && unsaved.contains(&f.path) {
                 name.push_str(" ●");
             }
-            let moves = moved.get(f.path.as_str()).copied();
-            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent, moved: moves.is_some() });
-            let resp = match moves {
-                Some(n) => resp.on_hover_text(format!("⇄ code moved {} this file ({n} {})", if f.status == 'D' { "out of" } else { "into or out of" }, if n == 1 { "block" } else { "blocks" })),
+            // a renamed file: where it was, after it
+            let renamed = f.old_path.as_deref().map(|o| renamed_from(o, &f.path, detail));
+            let detail = renamed.as_deref().unwrap_or(detail);
+            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
+            let resp = match &f.old_path {
+                Some(o) => resp.on_hover_text(format!("Renamed from {o}")),
                 None => resp,
             };
             // buttons and the menu act on the selection when this row is in it
@@ -1070,7 +1144,7 @@ impl State {
                 if filter {
                     // a filtered list: no lanes, just where each commit sits
                     gp.line_segment([Pos2::new(x(0), top), Pos2::new(x(0), bottom)], Stroke::new(1.5, c.border));
-                    node(0, widgets::MOVED);
+                    node(0, crate::diff::view::Palette::new(c.dark).mov_border);
                 } else {
                     let edge = |a: Pos2, b: Pos2, color: Color32| {
                         let stroke = Stroke::new(2.0, color);
@@ -1104,7 +1178,7 @@ impl State {
                 if let Some(m) = move_info(&commit.id) {
                     // "⇄ 3 moves · 46 lines" (↔ files: some went to another file)
                     let what = format!("⇄ {} {} · {} {}{}", m.moves, if m.moves == 1 { "move" } else { "moves" }, m.lines, if m.lines == 1 { "line" } else { "lines" }, if m.across { " · across files" } else { "" });
-                    let purple = if c.dark { widgets::MOVED } else { c.accent_fg };
+                    let purple = if c.dark { crate::diff::view::Palette::new(true).mov_border } else { c.accent_fg };
                     let g = dp.layout_no_wrap(what, FontId::proportional(11.5), purple);
                     let r = Rect::from_min_size(Pos2::new(tx, meta_y - 8.5), Vec2::new(g.size().x + 10.0, 17.0));
                     dp.rect_filled(r, 8.5, purple.gamma_multiply(0.15));
@@ -1573,6 +1647,17 @@ impl State {
                     setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
                         ui.checkbox(&mut s.vim, "Enable Vim key bindings");
                     });
+                    setting(ui, &c, "Editor", "Whitespace", "Show spaces as faint · and tabs as →, as VS Code's Render Whitespace does. Boundary marks only indentation and trailing whitespace. (Changed whitespace is highlighted in the diff either way.)", |ui| {
+                        use crate::diff::view::Whitespace;
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.whitespace, Whitespace::Off, "Off");
+                            ui.radio_value(&mut s.whitespace, Whitespace::Boundary, "Boundary");
+                            ui.radio_value(&mut s.whitespace, Whitespace::All, "All");
+                        });
+                    });
+                    setting(ui, &c, "Editor", "Special Characters", "Show every space (·) and tab (→), CRLF line endings (↵), and characters you can't otherwise see: no-break spaces (°), zero-width and direction marks and control characters (▯ on amber), as Bitbucket does. The ¶ button over a diff turns it on and off.", |ui| {
+                        ui.checkbox(&mut s.special_chars, "Show whitespace and special characters");
+                    });
                     setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
                         ui.checkbox(&mut s.blame, "Show git blame in the diff view");
                     });
@@ -1648,6 +1733,11 @@ impl State {
 
     // ------------------------------------------------------------ status bar
 
+    /// Moved code is what the page shows right now.
+    fn map_on_screen(&self) -> bool {
+        if self.page == Page::Review && self.review.sub != crate::review::Sub::Commits { self.review.sub == crate::review::Sub::Moves } else { self.shows_map() }
+    }
+
     pub fn status_bar(&mut self, ui: &mut Ui) {
         let c = Colors::of(ui);
         let rect = ui.max_rect();
@@ -1684,6 +1774,7 @@ impl State {
         // the diff on screen, if the page has one
         let status = match self.page {
             Page::Settings => None,
+            _ if self.map_on_screen() => self.file_maps.get(&self.page).map(|(_, m)| m.status()),
             Page::Changes if self.merge_path.is_some() => None,
             Page::Review if self.review.sub == crate::review::Sub::Diff => self.review.view.as_ref().map(|(_, d)| d.status()),
             Page::Review if self.review.sub == crate::review::Sub::Notes => None,
@@ -1840,4 +1931,12 @@ fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stri
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
     clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
     resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
+}
+
+/// What a renamed file's row shows after its name: its folder, then where
+/// it came from ("← rx.c", the whole old path if the folder changed).
+pub(crate) fn renamed_from(old: &str, new: &str, folder: &str) -> String {
+    let dir = |p: &str| p.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    let was = if dir(old) == dir(new) { file_name(old) } else { old };
+    if folder.is_empty() { format!("← {was}") } else { format!("{folder}  ← {was}") }
 }

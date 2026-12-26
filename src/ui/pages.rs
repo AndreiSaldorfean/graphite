@@ -33,7 +33,13 @@ impl State {
         let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), BAR_H));
         let status = Rect::from_min_max(Pos2::new(full.left(), full.bottom() - STATUS_H), full.max);
         self.bar(ui, bar);
-        let body = Rect::from_min_max(Pos2::new(full.left() + GAP, bar.bottom()), Pos2::new(full.right() - GAP, status.top()));
+        let mut body = Rect::from_min_max(Pos2::new(full.left() + GAP, bar.bottom()), Pos2::new(full.right() - GAP, status.top()));
+        // beside the page, so stepping through them shows each one in it
+        if self.repos_open {
+            let [list, rest] = split(ui, &mut self.sizes, "repos", body, Part::Left, 250.0, 180.0..=600.0);
+            card(ui, "repos", list, |ui| self.repos_ui(ui));
+            body = rest;
+        }
         // each page keeps its own scroll positions and focus
         let page = self.page;
         let mut on_page = ui.new_child(egui::UiBuilder::new().id_salt(("page", page)).max_rect(body));
@@ -72,6 +78,8 @@ impl State {
         let all: f32 = tabs.iter().map(|&(page, _, name, _)| tab_w(ui, page, name, true) + 4.0).sum();
         let right = rect.right() - 12.0 - 2.0 * 36.0;
 
+        // room for the switcher's background, painted once its size is known
+        let behind = p.add(egui::Shape::Noop);
         let name = p.text(Pos2::new(at.right() + 10.0, y - 8.0), Align2::LEFT_CENTER, self.repo.name(), bold(13.5), c.fg);
         let room = (right - all - name.left() - 30.0).clamp(90.0, 260.0);
         let mut job = egui::text::LayoutJob::simple_singleline(self.branch.clone(), FontId::proportional(12.0), c.fg_dim);
@@ -80,9 +88,22 @@ impl State {
         paint_icon(&p, Rect::from_center_size(Pos2::new(name.left() + 6.0, y + 9.0), Vec2::splat(13.0)), Icon::Branch, c.accent_fg);
         let branch_w = branch.size().x + 16.0;
         p.galley(Pos2::new(name.left() + 16.0, y + 9.0 - branch.size().y / 2.0), branch, c.fg_dim);
-        ui.interact(Rect::from_min_size(Pos2::new(name.left(), y), Vec2::new(branch_w, 18.0)), Id::unique("bar-branch"), Sense::hover()).on_hover_text(format!("On {}", self.branch));
+        // the name switches repositories
+        let mut repos = false;
+        let chevron = Rect::from_center_size(Pos2::new(name.right() + 11.0, y - 7.0), Vec2::splat(13.0));
+        let end = chevron.right().max(name.left() + branch_w) + 6.0;
+        let switcher = Rect::from_min_max(Pos2::new(name.left() - 6.0, y - 19.0), Pos2::new(end, y + 19.0));
+        let resp = ui.interact(switcher, Id::unique("bar-repos"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, self.repos_open, "Repositories"));
+        if self.repos_open || resp.hovered() || resp.has_focus() {
+            p.set(behind, egui::Shape::rect_filled(switcher, 8.0, if self.repos_open { c.raised } else { c.list_hover }));
+        }
+        paint_icon(&p, chevron, if self.repos_open { Icon::ChevronLeft } else { Icon::ChevronDown }, c.fg_dim);
+        if resp.on_hover_text(format!("On {}\nSwitch repository (Ctrl+O)", self.branch)).clicked() {
+            repos = true;
+        }
 
-        let mut x = name.left() + name.width().max(branch_w) + 24.0;
+        let mut x = end + 18.0;
         let named = x + all < right;
         let mut go = None;
         for (i, &(page, icon, name, tip)) in tabs.iter().enumerate() {
@@ -130,6 +151,9 @@ impl State {
         }
         if let Some(page) = go {
             self.go(page);
+        }
+        if repos {
+            self.toggle_repos();
         }
     }
 
@@ -281,6 +305,16 @@ impl State {
         if icon_button(&mut tools, Icon::Copy, "Copy the commit hash").clicked() {
             ui.ctx().copy_text(id.to_string());
         }
+        // the other pages have it over their files
+        if self.page == Page::Search
+            && let Some(n) = self.move_count().filter(|&n| n > 0)
+        {
+            let on = self.shows_map();
+            let label = format!("{n} move{}", if n == 1 { "" } else { "s" });
+            if tools.add(egui::Button::new(label).selected(on)).on_hover_text("The code this commit moves").clicked() {
+                self.map_open = !on;
+            }
+        }
         if !body.is_empty() {
             let text = RichText::new(if open { "Hide message" } else { "Full message" }).small().color(c.fg_dim);
             toggle = tools.add(egui::Button::new(text).frame(false)).clicked();
@@ -319,7 +353,12 @@ impl State {
     }
 
     /// The open file: its name and the way to the next one, then its diff.
+    /// Or the code moved in the whole commit or comparison.
     fn file_view(&mut self, ui: &mut Ui) {
+        if self.shows_map() {
+            self.file_map_ui(ui);
+            return;
+        }
         let c = Colors::of(ui);
         if let Some(sel) = self.file.clone() {
             let list = match sel.source {

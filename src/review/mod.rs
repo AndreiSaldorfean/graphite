@@ -75,8 +75,54 @@ pub struct Saved {
 pub enum Sub {
     Commits,
     Diff,
+    /// where code moved, over the whole branch
+    Moves,
     /// every comment and task, to jump to
     Notes,
+}
+
+/// How "Merge…" brings the branch into its target, as GitHub offers it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum MergeMethod {
+    /// git merge --no-ff: the commits as they are, joined by a merge commit
+    #[default]
+    Merge,
+    /// the commits as one new commit on the target
+    Squash,
+    /// the commits replayed on top of the target, which fast-forwards
+    Rebase,
+}
+
+impl MergeMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "Create a merge commit",
+            MergeMethod::Squash => "Squash and merge",
+            MergeMethod::Rebase => "Rebase and merge",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            MergeMethod::Merge => "Merge",
+            MergeMethod::Squash => "Squash and Merge",
+            MergeMethod::Rebase => "Rebase and Merge",
+        }
+    }
+}
+
+/// The squashed commit's message to start from: the one commit's own
+/// message, else the branch's name over its commits' subjects (oldest
+/// first).
+pub fn squash_message(branch: &str, commits: &[(Commit, String)]) -> String {
+    match commits {
+        [(c, body)] if body.trim().is_empty() => c.summary.clone(),
+        [(c, body)] => format!("{}\n\n{}", c.summary, body.trim()),
+        _ => {
+            let list: Vec<String> = commits.iter().rev().map(|(c, _)| format!("* {}", c.summary)).collect();
+            format!("Squash {branch}\n\n{}", list.join("\n"))
+        }
+    }
 }
 
 /// Which notes the Notes tab lists.
@@ -159,6 +205,10 @@ pub struct Review {
     pub filter: Filter,
     /// put the diff's cursor on this note's line once its file is open
     pub pending_jump: Option<u64>,
+    /// or on this (side, line), e.g. where a move ended up
+    pub pending_line: Option<(usize, usize)>,
+    /// the squashed commit's message, while the merge dialog is open
+    pub merge_message: String,
     /// branch the saved notes belong to, so a checkout loads the right ones
     loaded_for: Option<String>,
     git_dir: PathBuf,
@@ -192,6 +242,8 @@ impl Review {
             start_ai: false,
             filter: Filter::All,
             pending_jump: None,
+            pending_line: None,
+            merge_message: String::new(),
             loaded_for: None,
             git_dir,
         }

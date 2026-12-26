@@ -4,7 +4,7 @@
 //! scrolling, and only the visible rows are laid out. Each pane is a
 //! [`Buffer`] driven by the Vim engine; the working-tree side of an unstaged
 //! diff is writable. Edits patch the row alignment right away (edited lines
-//! show uncoloured), and the app re-runs tree-diff on the unsaved text a
+//! show uncoloured), and the app re-runs git diff on the unsaved text a
 //! moment later; [`DiffView::refresh`] then swaps in the real alignment.
 //!
 //! Changes are staged / discarded / unstaged with Vim's diff commands
@@ -20,8 +20,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, Event, EventFilter, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
     text::{LayoutJob, TextFormat},
 };
-use tree_diff::model::Seg;
-use tree_diff::view::FileView;
+use super::model::{FileView, Seg};
 
 use super::analysis::Views;
 use super::rows::{self, Kind, Row};
@@ -64,6 +63,8 @@ pub enum Request {
     AddNote { side: usize, line: usize, task: bool },
     /// show / hide the notes on a line
     ToggleNotes { side: usize, line: usize },
+    /// show whitespace and special characters, or stop (the ¶ button)
+    ToggleSpecial,
 }
 
 /// A line with inline review notes, as the gutter marks it.
@@ -146,10 +147,6 @@ pub struct DiffView {
     active_hunk: Option<usize>,
     /// the change a right-click menu is open for
     menu_hunk: Option<Hunk>,
-    /// the move under the pointer: (peer, on its empty side, where clicking opens it)
-    hovered_peer: Option<(usize, bool)>,
-    /// the other end of a cross-file move, open in a popup
-    moved: Option<(usize, super::moved::MovedPeek)>,
     /// editor font size (the font itself is egui's monospace family)
     pub font_size: f32,
     /// text for the system clipboard
@@ -261,8 +258,6 @@ impl DiffView {
             hovered_tool: None,
             active_hunk: None,
             menu_hunk: None,
-            hovered_peer: None,
-            moved: None,
             removable: false,
             font_size: 13.0,
             clipboard: None,
@@ -285,6 +280,7 @@ impl DiffView {
     }
 
     fn view(&self) -> &FileView {
+        // the diff without moves (the File map shows those)
         &self.views.files[self.idx]
     }
 
@@ -303,6 +299,7 @@ impl DiffView {
     /// Takes a view's alignment if it matches the buffers (an analysis of
     /// older text is ignored: another one is on its way).
     fn adopt(&mut self, views: Arc<Views>, idx: usize, first: bool) {
+        // the view drawn (`view()`): rows and label indexes must come from it
         let view = &views.files[idx];
         let new_lines = lines_of(&view.new_lines);
         let matches = self.buf[NEW].readonly || new_lines == self.buf[NEW].lines;
@@ -354,7 +351,7 @@ impl DiffView {
         self.marks = marks(&self.rows);
     }
 
-    /// Patches the rows for an edit of the new side, until tree-diff runs:
+    /// Patches the rows for an edit of the new side, until git diff runs again:
     /// lines `start..start + removed` became `inserted` lines.
     fn apply_change(&mut self, ch: Change) {
         let Change { start, removed, inserted } = ch;
@@ -369,7 +366,7 @@ impl DiffView {
             None => (row_of(&self.rows, start).unwrap_or(len), false),
         };
         let block = self.rows.get(at.min(len.saturating_sub(1))).map_or(0, |r| r.block);
-        let fresh = |j: usize| Row { o: None, n: Some(start + keep + j), k: Kind::Chg, block, change: None, peer: None };
+        let fresh = |j: usize| Row { o: None, n: Some(start + keep + j), k: Kind::Chg, block, change: None };
         let mut out = Vec::with_capacity(len + extra);
         for (i, mut r) in std::mem::take(&mut self.rows).into_iter().enumerate() {
             if i == at && !after {
@@ -379,7 +376,7 @@ impl DiffView {
                 Some(l) if l >= start + removed => r.n = Some((l as isize + delta) as usize),
                 Some(l) if l >= start + keep => {
                     r.n = None;
-                    if r.o.is_none() && r.peer.is_none() {
+                    if r.o.is_none() {
                         continue; // nothing left on this row
                     }
                     if matches!(r.k, Kind::Eq | Kind::Ws) {
@@ -581,6 +578,7 @@ impl DiffView {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
         self.draw_header(&painter, &m, rect, &pal);
+        self.special_toggle(ui, &painter, &m, rect, &pal);
         self.blame_rect = self.draw_rows(&painter, &m, &pal, focused);
         self.draw_notes(&painter, &m, &pal);
         self.draw_buttons(&painter, &m, &pal);
@@ -600,32 +598,8 @@ impl DiffView {
         {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
-        let on_within_move = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| self.within_move_at(p, &m).is_some());
-        if self.hovered_tool.is_some() || self.hovered_add.is_some() || matches!(self.hovered_peer, Some((_, true))) || on_within_move {
+        if self.hovered_tool.is_some() || self.hovered_add.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if let Some((pi, peek)) = &mut self.moved {
-            // the moved block's rows, in the pane that has them
-            let rows: Vec<usize> = self.rows.iter().enumerate().filter(|(_, r)| r.peer == Some(*pi)).map(|(i, _)| i).collect();
-            let open = match (rows.first(), rows.last()) {
-                (Some(&a), Some(&b)) => {
-                    let (local, host) = if peek.on_right { (OLD, NEW) } else { (NEW, OLD) };
-                    let anchor = super::moved::Anchor {
-                        pane: Rect::from_min_size(Pos2::new(m.pane_x(host), m.body.top()), Vec2::new(m.pane_w, m.body.height())),
-                        body: m.body,
-                        block: Rect::from_min_max(Pos2::new(m.pane_x(local), m.row_y(a, self.top)), Pos2::new(m.pane_x(local) + m.pane_w, m.row_y(b + 1, self.top))),
-                        font: m.font.clone(),
-                        rh: m.rh,
-                        cw: m.cw,
-                    };
-                    peek.show(ui.ctx(), &anchor)
-                }
-                // re-analysed and the move is gone
-                _ => false,
-            };
-            if !open {
-                self.moved = None;
-            }
         }
 
         // right-click on a change: its actions
@@ -636,30 +610,13 @@ impl DiffView {
         if self.menu_hunk.is_some() || self.menu_line.is_some() {
             resp.context_menu(|ui| self.hunk_menu(ui));
         }
-        // what the small gap buttons do; where moved code went
+        // what the small gap buttons do; who changed the line
         let note_tip = self.hovered_add.map(|(side, line)| {
             if self.notes.iter().any(|n| n.side == side && n.line == line) { "Show / hide the notes on this line\nRight-click for a comment or a task" } else { "Add a comment on this line\nRight-click to add a task" }.to_string()
         });
-        let tip = if note_tip.is_some() { note_tip } else { match (self.hovered_button, self.hovered_peer) {
-            (Some((h, b)), _) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
-            (None, Some((pi, empty))) => self.view().peers.get(pi).map(|p| {
-                let how = if empty { "Click to see it there" } else { "Click the striped side to see it there" };
-                format!("{}\n{how}", move_label(p, &self.path))
-            }),
-            _ => resp
-                .hover_pos()
-                .and_then(|p| self.within_move_at(p, &m))
-                .map(|(row, side)| {
-                    let r = &self.rows[row];
-                    let line = if side == OLD { r.o } else { r.n }.map_or(0, |l| l + 1);
-                    let (verb, when) = if side == OLD { ("Moved from", "before") } else { ("Moved to", "after") };
-                    format!("{verb} line {line} ({when})\nClick to go there")
-                })
-                .or_else(|| {
-                    let (side, line) = self.hovered_blame?;
-                    let o = self.blame_of(side, line)?;
-                    Some(crate::blame::details(&o, now_secs()))
-                }),
+        let tip = if note_tip.is_some() { note_tip } else { match self.hovered_button {
+            Some((h, b)) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
+            None => self.hovered_blame.and_then(|(side, line)| self.blame_of(side, line)).map(|o| crate::blame::details(&o, now_secs())),
         } };
         if let Some(tip) = tip {
             resp.on_hover_text_at_pointer(tip);
@@ -702,20 +659,6 @@ impl DiffView {
             DiffKind::Commit if self.removable => &[("Remove from Commit…", true)],
             DiffKind::Commit => &[],
         }
-    }
-
-    /// The cross-file move on the row under `p`, and whether `p` is on its
-    /// empty side (the moved code's other end opens from there).
-    fn peer_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, bool)> {
-        if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
-            return None;
-        }
-        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
-        let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
-        let pi = r.peer?;
-        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
-        let empty = if side == OLD { r.o.is_none() } else { r.n.is_none() };
-        Some((pi, empty))
     }
 
     /// The file's path on a side (None: the file isn't there).
@@ -762,47 +705,6 @@ impl DiffView {
         let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
         let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
         Some((side, if side == OLD { r.o } else { r.n }?))
-    }
-
-    /// A move within this file whose empty side is under `p`: the row where
-    /// its other end starts, and that end's side.
-    fn within_move_at(&self, p: Pos2, m: &Metrics) -> Option<(usize, usize)> {
-        if p.y < m.body.top() || p.y > m.body.bottom() || p.x > m.body.right() {
-            return None;
-        }
-        let row = ((p.y - m.body.top() + self.top) / m.rh).floor();
-        let r = self.rows.get(row.max(0.0) as usize).filter(|_| row >= 0.0)?;
-        if r.k != Kind::Mov || r.peer.is_some() {
-            return None;
-        }
-        let change = r.change?;
-        let side = if p.x < m.pane_x(NEW) - GAP / 2.0 { OLD } else { NEW };
-        let empty = if side == OLD { r.o.is_none() } else { r.n.is_none() };
-        if !empty {
-            return None;
-        }
-        let target = self.rows.iter().position(|t| t.k == Kind::Mov && t.change == Some(change) && if side == OLD { t.o.is_some() } else { t.n.is_some() })?;
-        Some((target, side))
-    }
-
-    /// Opens the popup of the move nearest the cursor (screenshots).
-    pub fn open_first_move(&mut self) -> bool {
-        if !self.analysed || self.view().peers.is_empty() {
-            return false;
-        }
-        let at = self.cursor_row();
-        let nearest = self.rows.iter().enumerate().filter_map(|(i, r)| r.peer.map(|p| (i.abs_diff(at), p))).min();
-        self.open_moved(nearest.map_or(0, |n| n.1));
-        true
-    }
-
-    /// Opens the other end of a cross-file move in a popup.
-    fn open_moved(&mut self, pi: usize) {
-        let local = self.path.clone();
-        self.moved = super::moved::MovedPeek::new(&self.views, self.view(), pi, &local).map(|p| (pi, p));
-        if self.moved.is_none() {
-            self.message = Some("can't show where that went".into());
-        }
     }
 
     /// The change on the row under `p` (either pane).
@@ -913,7 +815,6 @@ impl DiffView {
         self.hovered_add = resp.hover_pos().and_then(|p| self.add_at(p, m));
         self.hovered_button = resp.hover_pos().and_then(|p| self.button_at(p, m));
         self.hovered_tool = resp.hover_pos().and_then(|p| self.toolbar.iter().position(|t| t.0.contains(p)));
-        self.hovered_peer = resp.hover_pos().filter(|_| self.hovered_tool.is_none()).and_then(|p| self.peer_at(p, m));
         self.hovered_blame = if self.show_blame {
             resp.hover_pos().and_then(|p| {
                 let on_inline = (0..2).find_map(|s| self.blame_rect[s].filter(|(r, _)| r.contains(p)).map(|(_, l)| (s, l)));
@@ -962,7 +863,6 @@ impl DiffView {
             && !on_ruler(origin)
             && self.button_at(origin, m).is_none()
             && !self.toolbar.iter().any(|t| t.0.contains(origin))
-            && !matches!(self.peer_at(origin, m), Some((_, true)))
             && self.click(origin, m)
         {
             let c = self.cur[self.side];
@@ -1194,16 +1094,6 @@ impl DiffView {
             self.apply_hunk(&hunk, to_new);
             return false;
         }
-        if let Some((pi, true)) = self.peer_at(p, m) {
-            self.open_moved(pi);
-            return false;
-        }
-        // the empty side of a move within the file: go to where it is
-        if let Some((row, side)) = self.within_move_at(p, m) {
-            self.side = side;
-            self.jump_to_change(row, m);
-            return false;
-        }
         if let Some((h, b)) = self.button_at(p, m) {
             let hunk = self.hunks[h].clone();
             // unstaged: [stage, discard]; staged: [unstage]
@@ -1377,6 +1267,29 @@ impl DiffView {
 
     // ------------------------------------------------------------ drawing
 
+    /// The ¶ button at the right of the old side's header: whitespace and
+    /// special characters on or off.
+    fn special_toggle(&mut self, ui: &Ui, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette) {
+        let head_h = m.body.top() - rect.top();
+        if head_h < 12.0 {
+            return;
+        }
+        let size = (head_h - 4.0).min(20.0);
+        let r = Rect::from_center_size(Pos2::new(m.pane_x(OLD) + m.pane_w - size / 2.0 - 6.0, rect.top() + head_h / 2.0), Vec2::splat(size));
+        let resp = ui.interact(r, ui.scope_id().with("special-toggle"), Sense::click()).on_hover_text(if special() { "Hide whitespace and special characters" } else { "Show whitespace and special characters (·, →, ↵ and invisible ones)" });
+        let on = special();
+        if on || resp.hovered() {
+            painter.rect_filled(r, 3.0, if on { pal.mov_border.gamma_multiply(0.3) } else { pal.button_hover });
+        }
+        painter.text(r.center(), Align2::CENTER_CENTER, "¶", FontId::monospace(size * 0.7), if on { pal.fg } else { pal.line_no });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            self.requests.push(Request::ToggleSpecial);
+        }
+    }
+
     fn draw_header(&self, painter: &egui::Painter, m: &Metrics, rect: Rect, pal: &Palette) {
         let view = self.view();
         let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), m.body.top()));
@@ -1385,18 +1298,13 @@ impl DiffView {
             Some([old, new]) => [old, new],
             None => [&self.views.old_label, &self.views.new_label],
         };
-        // the page names the file; only a rename needs both paths here
-        let renamed = view.old_path != view.new_path;
-        let caption = |path: &Option<String>, label: &str, missing: &str| match path {
-            Some(p) if renamed => format!("{p} · {label}"),
-            Some(_) => label.to_string(),
-            None => missing.to_string(),
-        };
-        let mut new = caption(&view.new_path, new_label, "(deleted)");
+        // the page names the file; only a rename needs both titles here
+        let renamed = view.old_path != view.new_path && view.old_path.is_some() && view.new_path.is_some();
+        let mut new_rest = new_label.clone();
         if self.dirty() {
-            new.push_str("  ● unsaved");
+            new_rest.push_str("  ● unsaved");
         }
-        let texts = [caption(&view.old_path, old_label, "(new file)"), new];
+        let sides = [(&view.old_path, old_label.clone(), "(new file)"), (&view.new_path, new_rest, "(deleted)")];
         // which side of git this is: a coloured chip at the right
         let chip = match self.kind {
             DiffKind::Staged => Some(("STAGED  HEAD → index", pal.staged)),
@@ -1413,10 +1321,19 @@ impl DiffView {
             painter.rect_filled(Rect::from_min_size(Pos2::new(head.left(), head.bottom() - 2.0), Vec2::new(head.width(), 2.0)), 0.0, color.gamma_multiply(0.8));
             chip_left = r.left() - 8.0;
         }
-        for (side, text) in texts.iter().enumerate() {
+        for (side, (path, rest, missing)) in sides.iter().enumerate() {
             let right = (m.pane_x(side) + m.pane_w).min(chip_left);
             let p = painter.with_clip_rect(Rect::from_min_max(Pos2::new(m.pane_x(side), head.top()), Pos2::new(right, head.bottom())));
-            p.text(Pos2::new(m.pane_x(side) + 10.0, head.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.5), pal.header_fg);
+            let pos = Pos2::new(m.pane_x(side) + 10.0, head.center().y);
+            match path {
+                Some(path) => {
+                    let x = if renamed { file_title(&p, pos, path, 13.0, pal.fg, pal.header_fg) + 10.0 } else { pos.x };
+                    p.text(Pos2::new(x, pos.y), Align2::LEFT_CENTER, rest, FontId::proportional(12.0), pal.header_fg);
+                }
+                None => {
+                    p.text(pos, Align2::LEFT_CENTER, *missing, FontId::proportional(12.5), pal.header_fg);
+                }
+            }
         }
         painter.line_segment([Pos2::new(head.left(), head.bottom()), Pos2::new(head.right(), head.bottom())], Stroke::new(1.0, pal.border));
     }
@@ -1440,7 +1357,6 @@ impl DiffView {
             let buf = &self.buf[side];
             let sel = if side == self.side { self.vim.selection(buf, &self.cur[side]) } else { None };
             let mut filler_from: Option<f32> = None;
-            let mut labels: Vec<(f32, usize, bool)> = Vec::new();
 
             for i in first..end {
                 let r = &self.rows[i];
@@ -1458,20 +1374,6 @@ impl DiffView {
                     _ => {}
                 }
                 if is_filler {
-                    if let Some(pi) = r.peer {
-                        // the empty side of a cross-file move: tinted, labelled
-                        // on its first visible row, opens the other end
-                        let hot = self.hovered_peer == Some((pi, true));
-                        pp.rect_filled(row_rect, 0.0, pal.mov_line.gamma_multiply(if hot { 0.9 } else { 0.45 }));
-                        pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
-                        if i == first || self.rows[i - 1].block != r.block {
-                            labels.push((y, pi, hot));
-                        }
-                    } else if r.k == Kind::Mov {
-                        // the empty side of a move within the file: click to go to the other end
-                        pp.rect_filled(row_rect, 0.0, pal.mov_line.gamma_multiply(0.25));
-                        pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border.gamma_multiply(0.4));
-                    }
                     continue;
                 }
 
@@ -1480,16 +1382,12 @@ impl DiffView {
                 let (tint, sign) = match (r.k, side) {
                     (Kind::Chg, OLD) => (Some(pal.del_line), "−"),
                     (Kind::Chg, _) => (Some(pal.ins_line), "+"),
-                    (Kind::Mov, _) => (Some(pal.mov_line), "⇄"),
                     (Kind::Fmt, _) => (Some(pal.fmt_line), "≈"),
                     (Kind::Ws, _) => (None, "·"),
                     _ => (None, ""),
                 };
                 if let Some(t) = tint {
                     pp.rect_filled(row_rect, 0.0, t);
-                }
-                if r.k == Kind::Mov {
-                    pp.rect_filled(Rect::from_min_size(row_rect.min, Vec2::new(2.0, m.rh)), 0.0, pal.mov_border);
                 }
                 let is_cursor_line = side == self.side && line == self.cur[side].line;
                 if is_cursor_line && focused && sel.is_none() {
@@ -1506,7 +1404,7 @@ impl DiffView {
                 }
                 gutter(&pp, m, row_rect, &(line + 1).to_string(), sign, if is_cursor_line { pal.fg } else { pal.line_no }, pal);
 
-                // tree-diff's highlighting while the line is as analysed, plain text once edited
+                // the analysed highlighting while the line is as analysed, plain text once edited
                 let analysed = self.seg_line[side].get(line).copied().flatten();
                 let segs = analysed.and_then(|v| view_lines.get(v)).filter(|s| seg_text_eq(s, text));
                 let galley = match segs {
@@ -1515,13 +1413,20 @@ impl DiffView {
                 };
                 let width = galley.size().x;
                 tp.galley(Pos2::new(tx, y), galley, pal.fg);
+                // a CRLF line ending, with special characters shown
+                if special()
+                    && segs.is_some()
+                    && analysed.is_some_and(|v| view.cr[side].get(v) == Some(&true))
+                {
+                    tp.text(Pos2::new(tx + width, y + m.rh / 2.0), Align2::LEFT_CENTER, CR_MARK, m.font.clone(), pal.line_no.gamma_multiply(0.55));
+                }
 
                 let mut x = tx + width + 3.0 * m.cw;
                 if let Some(v) = analysed
                     && let Some(ids) = self.annos[side].get(&v)
                 {
-                    for &a in ids {
-                        let g = tp.layout_no_wrap(view.annotations[a].text.clone(), FontId::proportional(12.0), pal.anno);
+                    for a in ids.iter().filter_map(|&a| view.annotations.get(a)) {
+                        let g = tp.layout_no_wrap(a.text.clone(), FontId::proportional(12.0), pal.anno);
                         let w = g.size().x;
                         tp.galley(Pos2::new(x, y + (m.rh - g.size().y) / 2.0), g, pal.anno);
                         x += w + 2.0 * m.cw;
@@ -1559,16 +1464,6 @@ impl DiffView {
             if let Some(from) = filler_from {
                 let bottom = m.row_y(end, self.top);
                 hatch(&pp, Rect::from_min_max(Pos2::new(x0, from), Pos2::new(x0 + m.pane_w, bottom)), pal.filler);
-            }
-            // over the hatch: "⇄ moved to file:lines" chips
-            for (y, pi, hot) in labels {
-                let Some(p) = view.peers.get(pi) else { continue };
-                let text = format!("{}   ›", move_label(p, &self.path));
-                let g = pp.layout_no_wrap(text, FontId::proportional(12.0), pal.fg);
-                let r = Rect::from_min_size(Pos2::new(x0 + 8.0, y + 1.0), Vec2::new(g.size().x + 14.0, m.rh - 2.0));
-                pp.rect_filled(r, 4.0, if hot { pal.mov_border.gamma_multiply(0.55) } else { pal.peer_head });
-                pp.rect_stroke(r, 4.0, Stroke::new(1.0, pal.mov_border), StrokeKind::Inside);
-                pp.galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, pal.fg);
             }
         }
         for x in [m.pane_x(OLD) + m.pane_w, m.pane_x(NEW)] {
@@ -1677,7 +1572,6 @@ impl DiffView {
         let half = ruler.width() / 2.0;
         for mk in &self.marks {
             let (x, w, color) = match (mk.side, mk.kind) {
-                (_, Kind::Mov) => (0.0, ruler.width(), pal.mov_border),
                 (_, Kind::Fmt) => (0.0, ruler.width(), pal.line_no),
                 (Some(OLD), _) => (0.0, half, pal.ruler_del),
                 _ => (half, half, pal.ruler_ins),
@@ -1826,54 +1720,191 @@ fn job(segs: &[Seg], m: &Metrics, pal: &Palette, italic: bool) -> LayoutJob {
 }
 
 pub(crate) fn seg_job(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool) -> LayoutJob {
+    seg_job_with(segs, font, rh, pal, italic, Words::Diff)
+}
+
+/// How a line's word classes are painted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Words {
+    /// the diff view: del / ins / mov backgrounds
+    Diff,
+    /// the File map's move view: stronger del / ins, to read on the red and
+    /// green line backgrounds
+    Move,
+}
+
+/// Which whitespace the code shows as faint marks (· a space, → a tab),
+/// as VS Code's "Render Whitespace" does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Whitespace {
+    #[default]
+    Off,
+    /// leading and trailing whitespace: indentation shows
+    Boundary,
+    All,
+}
+
+/// The background of a special character's mark.
+const SPECIAL_BG: Color32 = Color32::from_rgba_premultiplied(0x73, 0x52, 0x25, 0x80);
+
+/// The whitespace setting, for every code line laid out (set with the
+/// settings).
+static WHITESPACE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_whitespace(w: Whitespace) {
+    WHITESPACE.store(w as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A file's title at `pos` (its left, vertically centred): the file name
+/// bold at `size`, then its folder smaller, thinner and dimmer
+/// ("link.c  src/net"). Returns where the title ends.
+pub(crate) fn file_title(p: &egui::Painter, pos: Pos2, path: &str, size: f32, name_color: Color32, folder_color: Color32) -> f32 {
+    let (folder, name) = match path.rsplit_once('/') {
+        Some((d, n)) => (d, n),
+        None => ("", path),
+    };
+    let font = FontId::proportional(size);
+    let r = p.text(pos, Align2::LEFT_CENTER, name, font.clone(), name_color);
+    // no bold face: the name twice, a little apart
+    let bold = (size / 24.0).clamp(0.4, 0.8);
+    p.text(pos + Vec2::new(bold, 0.0), Align2::LEFT_CENTER, name, font, name_color);
+    let mut right = r.right() + bold;
+    if !folder.is_empty() {
+        let f = p.text(Pos2::new(right + size * 0.45, pos.y + size * 0.06), Align2::LEFT_CENTER, folder, FontId::proportional((size * 0.82).max(10.0)), folder_color.gamma_multiply(0.7));
+        right = f.right();
+    }
+    right
+}
+
+/// Special characters shown (every space and tab, line endings, and the
+/// invisible ones), as Bitbucket's toggle does.
+static SPECIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_special(on: bool) {
+    SPECIAL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn special() -> bool {
+    SPECIAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a character hard to see looks like with special characters shown
+/// (one column, like the character): a no-break space °, anything with no
+/// glyph of its own (zero-width, direction marks, controls) ▯.
+fn special_glyph(ch: char) -> Option<char> {
+    match ch {
+        '\u{a0}' | '\u{2007}' | '\u{202f}' => Some('°'),
+        '\t' => None,
+        c if c.is_control() => Some('▯'),
+        '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}' => Some('▯'),
+        _ => None,
+    }
+}
+
+/// The line-ending mark after a line that ends in CRLF.
+pub(crate) const CR_MARK: &str = "↵";
+
+/// What whitespace and special characters a line shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Show {
+    whitespace: Whitespace,
+    special: bool,
+}
+
+fn whitespace() -> Whitespace {
+    match WHITESPACE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Whitespace::Boundary,
+        2 => Whitespace::All,
+        _ => Whitespace::Off,
+    }
+}
+
+/// [`seg_job`], painting "del" / "ins" for `words`; "rep" (a word replaced
+/// inside a move) is blue either way. Whitespace shows as the setting says
+/// (marks take the place of the spaces, so columns don't move).
+pub(crate) fn seg_job_with(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words) -> LayoutJob {
+    seg_job_marked(segs, font, rh, pal, italic, words, Show { whitespace: whitespace(), special: special() })
+}
+
+/// [`seg_job_with`] with whitespace and special characters shown as `show`
+/// says.
+fn seg_job_marked(segs: &[Seg], font: &FontId, rh: f32, pal: &Palette, italic: bool, words: Words, show: Show) -> LayoutJob {
+    let mode = if show.special { Whitespace::All } else { show.whitespace };
     let mut job = LayoutJob::default();
+    // which characters (by index, line breaks left out) get a mark
+    let chars: Vec<char> = segs.iter().flat_map(|s| s.0.chars()).filter(|c| *c != '\n' && *c != '\r').collect();
+    let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+    let trail = chars.iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
+    let marked = |i: usize| match mode {
+        Whitespace::Off => false,
+        Whitespace::All => true,
+        Whitespace::Boundary => i < lead || i >= trail,
+    };
+    let mark_color = pal.line_no.gamma_multiply(0.55);
     let mut col = 0;
+    let mut i = 0;
     for (text, diff, syn) in segs {
-        let mut s = String::with_capacity(text.len());
+        let background = match (*diff, words) {
+            ("del", Words::Move) => pal.del_word,
+            ("ins", Words::Move) => pal.ins_word,
+            ("del", _) => pal.del_text,
+            ("ins", _) => pal.ins_text,
+            ("rep", _) => pal.rep_word,
+            ("mov", _) => pal.mov_text,
+            _ => Color32::TRANSPARENT,
+        };
+        let format = TextFormat { font_id: font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(rh), ..Default::default() };
+        let marks = TextFormat { color: mark_color, ..format.clone() };
+        // an invisible character: its mark on a warning colour
+        let warn = TextFormat { color: pal.fg, background: SPECIAL_BG, ..format.clone() };
+        // runs of plain text and of marks, each with its colour
+        let (mut s, mut in_marks) = (String::with_capacity(text.len()), false);
+        let flush = |s: &mut String, marks_run: bool, job: &mut LayoutJob| {
+            if !s.is_empty() {
+                job.append(s, 0.0, if marks_run { marks.clone() } else { format.clone() });
+                s.clear();
+            }
+        };
         for ch in text.chars() {
+            if ch == '\n' || (ch == '\r' && !show.special) {
+                continue;
+            }
+            if let Some(g) = special_glyph(ch).filter(|_| show.special) {
+                flush(&mut s, in_marks, &mut job);
+                job.append(&g.to_string(), 0.0, warn.clone());
+                col += 1;
+                i += 1;
+                continue;
+            }
+            let mark = (ch == ' ' || ch == '\t') && marked(i);
+            if mark != in_marks {
+                flush(&mut s, in_marks, &mut job);
+                in_marks = mark;
+            }
             match ch {
                 '\t' => {
                     let n = TAB - col % TAB;
-                    s.extend(std::iter::repeat_n(' ', n));
+                    s.push(if mark { '→' } else { ' ' });
+                    s.extend(std::iter::repeat_n(' ', n - 1));
                     col += n;
                 }
-                '\n' | '\r' => {}
+                ' ' if mark => {
+                    s.push('·');
+                    col += 1;
+                }
                 _ => {
                     s.push(ch);
                     col += 1;
                 }
             }
+            i += 1;
         }
-        let background = match *diff {
-            "del" => pal.del_text,
-            "ins" => pal.ins_text,
-            "mov" => pal.mov_text,
-            _ => Color32::TRANSPARENT,
-        };
-        let format = TextFormat { font_id: font.clone(), color: pal.syntax(syn), background, italics: italic, line_height: Some(rh), ..Default::default() };
-        job.append(&s, 0.0, format);
+        flush(&mut s, in_marks, &mut job);
     }
     job
 }
 
 /// VS Code's diagonal hatch for filler rows.
-/// "⇄ moved to src/open.rs:43–46 · modified, 85% similar"
-/// (`local`: this view's file; a move within it names lines, not the file)
-fn move_label(p: &tree_diff::view::Peer, local: &str) -> String {
-    let span = if p.end - p.start > 1 { format!("{}–{}", p.start + 1, p.end) } else { format!("{}", p.start + 1) };
-    let verb = if p.side == "old" { "moved from" } else { "moved to" };
-    let sim = match (p.modified, p.similarity) {
-        (true, Some(s)) => format!(" · modified, {:.0}% similar", s * 100.0),
-        _ => String::new(),
-    };
-    if p.file == local {
-        let arrow = if (p.side == "old") == (p.start < p.local[0]) { "↓" } else { "↑" };
-        let lines = if p.end - p.start > 1 { "lines" } else { "line" };
-        return format!("{arrow} {verb} {lines} {span}{sim}");
-    }
-    format!("⇄ {verb} {}:{span}{sim}", p.file)
-}
-
 pub(crate) fn hatch(p: &egui::Painter, r: Rect, color: Color32) {
     if r.height() <= 0.0 {
         return;
@@ -1891,7 +1922,7 @@ fn marks(rows: &[Row]) -> Vec<Mark> {
     let mut i = 0;
     while i < rows.len() {
         let r = &rows[i];
-        if !matches!(r.k, Kind::Chg | Kind::Mov | Kind::Fmt) {
+        if !matches!(r.k, Kind::Chg | Kind::Fmt) {
             i += 1;
             continue;
         }
@@ -2004,11 +2035,9 @@ pub(crate) struct Palette {
     pub(crate) del_text: Color32,
     pub(crate) ins_text: Color32,
     pub(crate) blame: Color32,
-    pub(crate) mov_line: Color32,
     pub(crate) mov_text: Color32,
     pub(crate) mov_border: Color32,
     pub(crate) fmt_line: Color32,
-    pub(crate) peer_head: Color32,
     pub(crate) filler: Color32,
     pub(crate) ruler_del: Color32,
     pub(crate) ruler_ins: Color32,
@@ -2020,6 +2049,15 @@ pub(crate) struct Palette {
     /// inline review notes: open tasks, comments
     pub(crate) note_task: Color32,
     pub(crate) note_comment: Color32,
+    // the File map: a word removed / added / replaced in a move, a
+    // replacement's colour, a map curve of an entity that only shifted,
+    // gutter signs per side
+    pub(crate) del_word: Color32,
+    pub(crate) ins_word: Color32,
+    pub(crate) rep_word: Color32,
+    pub(crate) rep_strand: Color32,
+    pub(crate) sign_del: Color32,
+    pub(crate) sign_ins: Color32,
     pub(crate) dark: bool,
 }
 
@@ -2047,11 +2085,9 @@ impl Palette {
                 ins_text: rgba(63, 185, 120, 66),
                 // GitLens' trailing blame grey
                 blame: Color32::from_rgb(0x6e, 0x76, 0x81),
-                mov_line: rgba(167, 139, 250, 33),
                 mov_text: rgba(167, 139, 250, 82),
                 mov_border: Color32::from_rgb(0xa7, 0x8b, 0xfa),
                 fmt_line: rgba(128, 128, 128, 30),
-                peer_head: Color32::from_rgb(0x3b, 0x35, 0x52),
                 filler: rgba(204, 204, 204, 28),
                 ruler_del: rgba(200, 60, 60, 200),
                 ruler_ins: rgba(88, 160, 60, 200),
@@ -2062,6 +2098,12 @@ impl Palette {
                 unstaged: c.unstaged(),
                 note_task: Color32::from_rgb(0xe5, 0xa5, 0x4b),
                 note_comment: Color32::from_rgb(0x4d, 0xaa, 0xfc),
+                del_word: rgba(255, 40, 40, 107),
+                ins_word: rgba(120, 190, 60, 107),
+                rep_word: rgba(56, 139, 253, 128),
+                rep_strand: Color32::from_rgb(0x38, 0x8b, 0xfd),
+                sign_del: Color32::from_rgb(0xf1, 0x4c, 0x4c),
+                sign_ins: Color32::from_rgb(0x81, 0xb8, 0x8b),
                 dark,
             }
         } else {
@@ -2080,11 +2122,9 @@ impl Palette {
                 del_text: rgba(224, 49, 66, 60),
                 ins_text: rgba(34, 160, 90, 66),
                 blame: Color32::from_rgb(0x8f, 0x96, 0xa0),
-                mov_line: rgba(124, 58, 237, 20),
                 mov_text: rgba(124, 58, 237, 50),
                 mov_border: Color32::from_rgb(0x7c, 0x3a, 0xed),
                 fmt_line: rgba(128, 128, 128, 25),
-                peer_head: Color32::from_rgb(0xe6, 0xdd, 0xfb),
                 filler: rgba(0, 0, 0, 22),
                 ruler_del: rgba(200, 60, 60, 200),
                 ruler_ins: rgba(88, 140, 60, 200),
@@ -2095,12 +2135,18 @@ impl Palette {
                 unstaged: c.unstaged(),
                 note_task: Color32::from_rgb(0xb2, 0x6b, 0x00),
                 note_comment: Color32::from_rgb(0x00, 0x5f, 0xb8),
+                del_word: rgba(255, 0, 0, 80),
+                ins_word: rgba(120, 190, 60, 120),
+                rep_word: rgba(9, 105, 218, 70),
+                rep_strand: Color32::from_rgb(0x09, 0x69, 0xda),
+                sign_del: Color32::from_rgb(0xcf, 0x22, 0x2e),
+                sign_ins: Color32::from_rgb(0x58, 0x7c, 0x0c),
                 dark,
             }
         }
     }
 
-    /// tree-diff's syntax classes, coloured like VS Code's Dark+ / Light+.
+    /// The syntax classes of `crate::syntax`, coloured like VS Code's Dark+ / Light+.
     pub(crate) fn syntax(&self, class: &str) -> Color32 {
         let hex = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         let c = if self.dark {
@@ -2143,7 +2189,41 @@ mod tests {
     use super::*;
 
     fn row(o: Option<usize>, n: Option<usize>, k: Kind) -> Row {
-        Row { o, n, k, block: 0, change: None, peer: None }
+        Row { o, n, k, block: 0, change: None }
+    }
+
+    /// Functions reordered in a file: the diff is a line diff (no move
+    /// labels), every line of both sides on a row.
+    #[test]
+    fn reordered_code_is_a_plain_line_diff() {
+        let f = |n: &str| format!("int {n}(int a)\n{{\n    int {n}_x = a * 3;\n    return {n}_x + 1;\n}}\n\n");
+        let old: String = ["one", "two", "three", "four"].iter().map(|n| f(n)).collect();
+        let new: String = ["four", "three", "two", "one"].iter().map(|n| f(n)).collect();
+        let views = Arc::new(crate::diff::analysis::tests::views_of(&[("a.c", &old)], &[("a.c", &new)]));
+        assert!(!views.map.moves().is_empty(), "Code movement has the moves");
+        let d = DiffView::new(views, 0, DiffKind::Commit, None);
+        assert!(d.view().annotations.is_empty() && d.annos.iter().all(|m| m.is_empty()));
+        assert_eq!(d.rows.iter().filter_map(|r| r.o).count(), d.view().old_lines.len());
+        assert_eq!(d.rows.iter().filter_map(|r| r.n).count(), d.view().new_lines.len());
+    }
+
+    #[test]
+    fn whitespace_shows_as_marks_without_moving_columns() {
+        let pal = Palette::new(true);
+        let font = FontId::monospace(13.0);
+        let text = |mode| seg_job_marked(&[("\tif (a  b) { \n".to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, Show { whitespace: mode, special: false }).text;
+        assert_eq!(text(Whitespace::Off), "    if (a  b) { ");
+        assert_eq!(text(Whitespace::Boundary), "→   if (a  b) {·", "indentation and the trailing space");
+        assert_eq!(text(Whitespace::All), "→   if·(a··b)·{·");
+        for mode in [Whitespace::Off, Whitespace::Boundary, Whitespace::All] {
+            assert_eq!(text(mode).chars().count(), 16, "one column per column");
+        }
+        // special characters: every space, and the invisible ones marked
+        let special = |line: &str| seg_job_marked(&[(line.to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, Show { whitespace: Whitespace::Off, special: true }).text;
+        assert_eq!(special("a b"), "a·b");
+        assert_eq!(special("x\u{200b}y\u{a0}z\u{202e}"), "x▯y°z▯", "zero-width, no-break space, direction override");
+        assert_eq!(special("a\u{7}b"), "a▯b", "a control character");
+        assert_eq!(seg_job_marked(&[("x\u{200b}y".to_string(), "eq", "")], &font, 18.0, &pal, false, Words::Diff, Show { whitespace: Whitespace::Off, special: false }).text, "x\u{200b}y", "off: as it is");
     }
 
     #[test]

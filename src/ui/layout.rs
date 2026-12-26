@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, Id, Layout, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
+use eframe::egui::{self, Align, Color32, CornerRadius, CursorIcon, EventFilter, Id, Layout, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
 
 use super::theme::Colors;
 
@@ -111,6 +111,17 @@ pub fn split(ui: &mut Ui, sizes: &mut Sizes, key: &str, rect: Rect, part: Part, 
 pub fn strip(rect: Rect, height: f32) -> [Rect; 2] {
     let y = rect.top() + height;
     [Rect::from_min_max(rect.min, Pos2::new(rect.right(), y)), Rect::from_min_max(Pos2::new(rect.left(), y + GAP), rect.max)]
+}
+
+/// Makes the rest of the card an area the keyboard can be in, and says if it
+/// is. egui takes the focus back from an id that isn't a widget this frame,
+/// and moves it on with the arrows unless the area keeps them.
+pub fn keyboard_area(ui: &Ui, id: Id) -> bool {
+    let focused = ui.interact(ui.available_rect_before_wrap(), id, Sense::focusable_noninteractive()).has_focus();
+    if focused {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, EventFilter { vertical_arrows: true, horizontal_arrows: true, escape: true, ..Default::default() }));
+    }
+    focused
 }
 
 /// A hairline across the card.

@@ -5,6 +5,7 @@ pub mod file_icons;
 pub mod layout;
 pub mod pages;
 pub mod panes;
+pub mod repos;
 pub mod review;
 pub mod theme;
 pub mod widgets;

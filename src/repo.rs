@@ -53,9 +53,28 @@ pub struct Stash {
     pub id: Oid,
 }
 
+/// A file of a tree-to-tree diff, its old path if it was renamed.
+fn changed_file(d: &git2::DiffDelta) -> ChangedFile {
+    let path = |f: git2::DiffFile| f.path().map(|p| p.display().to_string());
+    let status = match d.status() {
+        Delta::Added => 'A',
+        Delta::Deleted => 'D',
+        Delta::Renamed => 'R',
+        Delta::Copied => 'C',
+        _ => 'M',
+    };
+    ChangedFile {
+        path: path(d.new_file()).or_else(|| path(d.old_file())).unwrap_or_default(),
+        status,
+        old_path: matches!(status, 'R' | 'C').then(|| path(d.old_file())).flatten(),
+    }
+}
+
 pub struct ChangedFile {
     pub path: String,
     pub status: char,
+    /// a renamed (or copied) file's path before
+    pub old_path: Option<String>,
 }
 
 /// Local changes, as `git status` sees them.
@@ -241,19 +260,12 @@ impl Repo {
             Ok(p) => Some(p.tree()?),
             Err(_) => None,
         };
-        let diff = self.git.diff_tree_to_tree(old.as_ref(), Some(&new), Some(&mut DiffOptions::new()))?;
+        let mut diff = self.git.diff_tree_to_tree(old.as_ref(), Some(&new), Some(&mut DiffOptions::new()))?;
+        // renamed files as one (as git diff shows them), not deleted + added
+        diff.find_similar(None)?;
         Ok(diff
             .deltas()
-            .map(|d| ChangedFile {
-                path: d.new_file().path().or(d.old_file().path()).map(|p| p.display().to_string()).unwrap_or_default(),
-                status: match d.status() {
-                    Delta::Added => 'A',
-                    Delta::Deleted => 'D',
-                    Delta::Renamed => 'R',
-                    Delta::Copied => 'C',
-                    _ => 'M',
-                },
-            })
+            .map(|d| changed_file(&d))
             .collect())
     }
 
@@ -269,7 +281,7 @@ impl Repo {
             let Ok(path) = e.path() else { continue };
             let s = e.status();
             if s.contains(Status::CONFLICTED) {
-                out.conflicted.push(ChangedFile { path: path.to_string(), status: 'U' });
+                out.conflicted.push(ChangedFile { path: path.to_string(), status: 'U', old_path: None });
                 continue;
             }
             let staged = if s.contains(Status::INDEX_NEW) {
@@ -297,10 +309,10 @@ impl Repo {
                 None
             };
             if let Some(c) = staged {
-                out.staged.push(ChangedFile { path: path.to_string(), status: c });
+                out.staged.push(ChangedFile { path: path.to_string(), status: c, old_path: None });
             }
             if let Some(c) = unstaged {
-                out.unstaged.push(ChangedFile { path: path.to_string(), status: c });
+                out.unstaged.push(ChangedFile { path: path.to_string(), status: c, old_path: None });
             }
         }
         Ok(out)
@@ -631,6 +643,64 @@ impl Repo {
         }
     }
 
+    /// Squash and merge: `branch`'s changes since it left `target` as one
+    /// new commit on `target` (with `message`), which is then checked out
+    /// and fast-forwarded to it. The commit is built from git's merge of
+    /// the two trees without touching the working tree, so when that
+    /// merge conflicts nothing changes: Ok(Err(the conflicted files)).
+    pub fn squash_merge(&self, target: &str, branch: &str, message: &str) -> Result<std::result::Result<Oid, Vec<String>>> {
+        if self.git.state() != git2::RepositoryState::Clean {
+            bail!("a merge, rebase or cherry-pick is already in progress");
+        }
+        if message.trim().is_empty() {
+            bail!("the squashed commit needs a message");
+        }
+        let tip = self.resolve(target)?;
+        let head = self.resolve(branch)?;
+        let dir = self.workdir().ok_or_else(|| anyhow::anyhow!("no working tree"))?;
+        let out = std::process::Command::new("git")
+            .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])
+            .arg(tip.to_string())
+            .arg(head.to_string())
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| anyhow::anyhow!("running git: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        match out.status.code() {
+            Some(0) => {}
+            // conflicts: the tree, then the conflicted files
+            Some(1) => return Ok(Err(lines.skip(1).take_while(|l| !l.is_empty()).map(String::from).collect())),
+            _ => bail!("git merge-tree: {}", String::from_utf8_lossy(&out.stderr).trim()),
+        }
+        let tree = lines.next().unwrap_or("").trim().to_string();
+        let commit = self.git_cli(&["commit-tree", &tree, "-p", &tip.to_string(), "-m", message.trim()])?;
+        let commit = commit.trim().to_string();
+        self.git_cli(&["checkout", target])?;
+        self.git_cli(&["merge", "--ff-only", &commit])?;
+        Ok(Ok(Oid::from_str(&commit)?))
+    }
+
+    /// Rebase and merge: replays `branch`'s commits on top of `target`,
+    /// then checks `target` out and fast-forwards it to them. Ok(true): the
+    /// rebase stopped on conflicts (resolve, continue, then merge again:
+    /// it's a fast-forward then).
+    pub fn rebase_merge(&self, target: &str, branch: &str) -> Result<bool> {
+        if self.git.state() != git2::RepositoryState::Clean {
+            bail!("a merge, rebase or cherry-pick is already in progress");
+        }
+        self.git_cli(&["checkout", branch])?;
+        match self.git_cli(&["rebase", target]) {
+            Ok(_) => {}
+            Err(_) if self.operation().is_some() => return Ok(true),
+            Err(e) => return Err(e),
+        }
+        self.git_cli(&["checkout", target])?;
+        self.git_cli(&["merge", "--ff-only", branch])?;
+        Ok(false)
+    }
+
     /// A conflicted file's three versions from the index: base, current
     /// (ours) and incoming (theirs); None where that side has no file.
     pub fn conflict_versions(&self, path: &str) -> Result<[Option<String>; 3]> {
@@ -705,16 +775,7 @@ impl Repo {
         diff.find_similar(None)?;
         Ok(diff
             .deltas()
-            .map(|d| ChangedFile {
-                path: d.new_file().path().or(d.old_file().path()).map(|p| p.display().to_string()).unwrap_or_default(),
-                status: match d.status() {
-                    Delta::Added => 'A',
-                    Delta::Deleted => 'D',
-                    Delta::Renamed => 'R',
-                    Delta::Copied => 'C',
-                    _ => 'M',
-                },
-            })
+            .map(|d| changed_file(&d))
             .collect())
     }
 
@@ -1014,6 +1075,28 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_file_is_one_file_with_its_old_path() {
+        let dir = std::env::temp_dir().join(format!("graphite-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        fs::write(dir.join("rx.c"), &text).unwrap();
+        fs::write(dir.join("tx.c"), "tx\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "init"]);
+        git(&dir, &["mv", "rx.c", "io.c"]);
+        git(&dir, &["rm", "-q", "tx.c"]);
+        fs::write(dir.join("io.c"), format!("{text}more\n")).unwrap();
+        git(&dir, &["commit", "-qam", "merge"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let mut files: Vec<_> = repo.changed_files(repo.resolve("HEAD").unwrap()).unwrap().into_iter().map(|f| (f.path, f.status, f.old_path)).collect();
+        files.sort();
+        assert_eq!(files, [("io.c".into(), 'R', Some("rx.c".into())), ("tx.c".into(), 'D', None)]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn discard() {
         let dir = std::env::temp_dir().join(format!("graphite-discard-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1047,6 +1130,81 @@ mod tests {
         assert!(st.unstaged.is_empty());
         // nothing outside the repository
         assert!(repo.discard_unstaged(&["../x"]).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A repository with `develop` (one commit, a.txt) and `feat` off it
+    /// (two commits: b.txt, then c.txt), `feat` checked out; `develop`
+    /// gets d.txt after `feat` left it.
+    fn branches(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("graphite-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "develop"]);
+        // commit-tree and rebase run without the test's env: give the repo a name
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "user.email", "t@t"]);
+        let commit = |file: &str, msg: &str| {
+            fs::write(dir.join(file), format!("{file}\n")).unwrap();
+            git(&dir, &["add", file]);
+            git(&dir, &["commit", "-qm", msg]);
+        };
+        commit("a.txt", "base");
+        git(&dir, &["checkout", "-qb", "feat"]);
+        commit("b.txt", "add b");
+        commit("c.txt", "add c");
+        git(&dir, &["checkout", "-q", "develop"]);
+        commit("d.txt", "add d");
+        git(&dir, &["checkout", "-q", "feat"]);
+        dir
+    }
+
+    #[test]
+    fn squash_merge_makes_one_commit_on_the_target() {
+        let dir = branches("squash");
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let develop = repo.resolve("develop").unwrap();
+        let made = repo.squash_merge("develop", "feat", "feat: b and c\n\n* add b\n* add c").unwrap().unwrap();
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!(repo.head_name(), "develop");
+        assert_eq!(repo.resolve("develop").unwrap(), made);
+        let c = repo.git.find_commit(made).unwrap();
+        assert_eq!(c.parent_ids().collect::<Vec<_>>(), [develop], "one commit, on develop");
+        assert_eq!(c.summary().ok().flatten(), Some("feat: b and c"));
+        for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            assert!(dir.join(f).exists(), "{f}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_conflicting_squash_changes_nothing() {
+        let dir = branches("squash-conflict");
+        // both sides write d.txt
+        fs::write(dir.join("d.txt"), "mine\n").unwrap();
+        git(&dir, &["add", "d.txt"]);
+        git(&dir, &["commit", "-qm", "my d"]);
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let (feat, develop) = (repo.resolve("feat").unwrap(), repo.resolve("develop").unwrap());
+        assert_eq!(repo.squash_merge("develop", "feat", "x").unwrap(), Err(vec!["d.txt".to_string()]));
+        assert_eq!((repo.head_name(), repo.resolve("feat").unwrap(), repo.resolve("develop").unwrap()), ("feat".to_string(), feat, develop));
+        assert_eq!(fs::read_to_string(dir.join("d.txt")).unwrap(), "mine\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rebase_merge_puts_the_commits_on_top_and_fast_forwards() {
+        let dir = branches("rebase");
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let develop = repo.resolve("develop").unwrap();
+        assert!(!repo.rebase_merge("develop", "feat").unwrap());
+        let repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!(repo.head_name(), "develop");
+        let tip = repo.resolve("develop").unwrap();
+        assert_eq!(tip, repo.resolve("feat").unwrap(), "fast-forwarded to the rebased branch");
+        let (log, n) = repo.log_between(tip, develop, 0).unwrap();
+        assert_eq!(n, 2, "the two commits, on top of develop");
+        assert!(log.iter().all(|c| c.parents.len() == 1), "no merge commit");
         fs::remove_dir_all(&dir).unwrap();
     }
 

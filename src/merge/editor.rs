@@ -8,8 +8,10 @@
 //! from the top panes; diff3 against the base matches those panes'
 //! conflicts to the ones in the result.
 
+use std::ops::Range;
+
 use eframe::egui::{self, Align2, Color32, EventFilter, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
-use tree_diff::model::Seg;
+use crate::diff::model::Seg;
 
 use super::{Chunk, ChunkKind, Region, Take, diff3, regions, resolve};
 use crate::buffer::{Buffer, Lines};
@@ -63,24 +65,21 @@ pub struct MergeEditor {
     queued: Vec<Key>,
 }
 
-/// Syntax-highlighted lines of a file (tree-diff's highlighter).
-fn highlight(path: &str, text: &str, count: usize) -> Vec<Vec<Seg>> {
-    use tree_diff::engine::{Options, analyze};
-    use tree_diff::source::{Input, Pair, Side};
-    use tree_diff::view::build_views;
-    let plain = |l: &str| vec![(l.to_string(), "eq", "")];
-    let input = Input { old_label: String::new(), new_label: String::new(), pairs: vec![Pair { old: None, new: Some(Side { path: path.to_string(), content: text.to_string() }) }] };
-    let mut out: Vec<Vec<Seg>> = build_views(&analyze(input, &Options::default()), &[]).into_iter().next().map(|v| v.new_lines).unwrap_or_default();
-    for line in &mut out {
-        for s in line.iter_mut() {
-            s.1 = "eq";
-            s.0 = s.0.trim_end_matches(['\n', '\r']).to_string();
+/// A side's lines, plain except the changed ranges (`changed`), which
+/// tree-sitter colours, each parsed on its own (never the whole file).
+fn highlight(path: &str, lines: &[String], changed: impl Iterator<Item = Range<usize>>) -> Vec<Vec<Seg>> {
+    let mut out: Vec<Vec<Seg>> = lines.iter().map(|l| if l.is_empty() { Vec::new() } else { vec![(l.clone(), "eq", "")] }).collect();
+    for r in changed {
+        let r = r.start.min(lines.len())..r.end.min(lines.len());
+        if r.is_empty() {
+            continue;
         }
-    }
-    let lines = Lines::split(text).lines;
-    out.truncate(count);
-    while out.len() < count {
-        out.push(plain(lines.get(out.len()).map_or("", |s| s.as_str())));
+        let colours = crate::diff::highlight::lines(path, &lines[r.clone()].join("\n"));
+        for (line, c) in out[r].iter_mut().zip(colours) {
+            if !c.is_empty() {
+                *line = c;
+            }
+        }
     }
     out
 }
@@ -92,7 +91,8 @@ impl MergeEditor {
         let lines = |t: &Option<String>| t.as_deref().map(|t| Lines::split(t).lines).unwrap_or_default();
         let (base, current, incoming) = (lines(&versions[0]), lines(&versions[1]), lines(&versions[2]));
         let chunks = diff3(&base, &current, &incoming);
-        let side_segs = [highlight(path, versions[2].as_deref().unwrap_or(""), incoming.len()), highlight(path, versions[1].as_deref().unwrap_or(""), current.len())];
+        let changed = |side: fn(&Chunk) -> Range<usize>| chunks.iter().filter(|c| c.kind != ChunkKind::Stable).map(side).collect::<Vec<_>>();
+        let side_segs = [highlight(path, &incoming, changed(|c| c.incoming.clone()).into_iter()), highlight(path, &current, changed(|c| c.current.clone()).into_iter())];
         let buf = Buffer::new(Lines::split(worktree), false);
         let mut me = Self {
             path: path.to_string(),
@@ -351,7 +351,9 @@ impl MergeEditor {
         }
         self.reindex();
         if self.segs_at != self.buf.version && !ui.input(|i| i.pointer.any_down()) && !self.vim.is_insert() {
-            self.result_segs = highlight(&self.path, &self.buf.text(), self.buf.lines.len());
+            // the conflicts still in the result
+            let open: Vec<Range<usize>> = self.regions.iter().map(|r| r.lines.clone()).collect();
+            self.result_segs = highlight(&self.path, &self.buf.lines, open.into_iter());
             self.segs_at = self.buf.version;
         }
 

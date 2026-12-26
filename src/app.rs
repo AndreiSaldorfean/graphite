@@ -5,6 +5,7 @@
 //! out and `ui::panes` draws what's in them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -21,7 +22,7 @@ use crate::ui::{layout::Sizes, theme};
 const HISTORY_LIMIT: usize = 5000;
 /// commits listed per side of a comparison
 const COMPARE_LOG: usize = 1000;
-/// re-run tree-diff this long after the last keystroke
+/// re-run git diff this long after the last keystroke
 const REANALYSE_AFTER: Duration = Duration::from_millis(200);
 
 /// The pages, in the order the bar shows them.
@@ -66,6 +67,7 @@ struct Place {
     picked: HashSet<FileSel>,
     /// the diff's cursor: (side, line)
     cursor: Option<(usize, usize)>,
+    map_open: bool,
 }
 
 /// Something risky waiting for the user's OK.
@@ -197,6 +199,18 @@ pub struct State {
     pub move_scan: Option<(crate::moves::Scanner, Option<Oid>, usize)>,
     /// Branch Review: the branch against its target, notes, AI chat
     pub review: crate::review::Review,
+    /// the repositories to switch between (kept when the repository changes)
+    pub repos: crate::repos::Explorer,
+    /// they're listed beside the page
+    pub repos_open: bool,
+    /// make this repository the working one after this frame
+    pub switch_repo: Option<std::path::PathBuf>,
+    /// show the moved code of the page's commit or comparison, not a file
+    pub map_open: bool,
+    /// the moved code each page shows, and of which changeset
+    pub file_maps: HashMap<Page, (Source, crate::diff::file_map::FileMapView)>,
+    /// screenshots: keys for the moved code, once it's on screen
+    pub map_keys: Option<String>,
 }
 
 pub struct App {
@@ -215,12 +229,54 @@ pub fn merge_base_label(base: Oid, target: &str) -> String {
 
 const SIZES_FILE: &str = "panels.json";
 
+/// The list of repositories for `repo`: the folder graphite was started on, or
+/// the last one browsed if it holds this repository, else the folder this
+/// repository is in.
+fn explorer_for(repo: &Repo, settings: &mut Settings, browse: Option<std::path::PathBuf>) -> crate::repos::Explorer {
+    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let current = repo.workdir().map(|w| canon(&w));
+    let saved = (!settings.repos_root.is_empty()).then(|| canon(std::path::Path::new(&settings.repos_root)));
+    let root = match browse {
+        Some(b) => {
+            let b = canon(&b);
+            settings.repos_root = b.to_string_lossy().into_owned();
+            b
+        }
+        None => match (saved, &current) {
+            (Some(r), Some(c)) if c.starts_with(&r) => r,
+            (_, Some(c)) => c.parent().map_or_else(|| c.clone(), std::path::Path::to_path_buf),
+            (Some(r), None) => r,
+            (None, None) => std::path::PathBuf::from("."),
+        },
+    };
+    crate::repos::Explorer::new(root, current)
+}
+
 impl App {
-    pub fn new(repo: Repo) -> Self {
+    /// `browse`: the folder graphite was started on, when it isn't a
+    /// repository itself (its repositories are listed beside the page).
+    pub fn new(repo: Repo, browse: Option<std::path::PathBuf>) -> Self {
         let shot = crate::devshot::Shot::from_env();
         let ephemeral = shot.is_some();
         let mut settings = if ephemeral { Settings::default() } else { Settings::load() };
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        // screenshots: Code movement filters, "other,edited,min:3,text:foo"
+        if let Some(list) = env("GRAPHITE_MAP_FILTERS") {
+            let f = &mut settings.file_map_filters;
+            for item in list.split(',') {
+                match item.split_once(':') {
+                    Some(("min", n)) => f.min_lines = n.parse().unwrap_or(0),
+                    Some(("text", t)) => f.text = t.to_string(),
+                    _ if item == "other" => f.other_files_only = true,
+                    _ if item == "edited" => f.edited_only = true,
+                    _ => {}
+                }
+            }
+        }
+        // screenshots: show whitespace and special characters
+        if env("GRAPHITE_SPECIAL").is_some() {
+            settings.special_chars = true;
+        }
         if let Some(t) = env("GRAPHITE_THEME") {
             settings.theme = if t == "light" { Theme::Light } else { Theme::Dark };
         }
@@ -255,65 +311,10 @@ impl App {
             settings.text_contrast = !t.contains("flat");
         }
         let sizes: Sizes = if ephemeral { None } else { crate::settings::load_json(SIZES_FILE) }.unwrap_or_default();
-        let analyses = Analyses::new(repo.git_dir());
-        let review = crate::review::Review::new(repo.git_dir());
-        let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
-        let mut state = State {
-            repo,
-            branch: String::new(),
-            commits: Vec::new(),
-            rows: Vec::new(),
-            refs: HashMap::new(),
-            stashes: Vec::new(),
-            status: LocalStatus::default(),
-            page: Page::History,
-            places: HashMap::new(),
-            sizes: sizes.clone(),
-            logo: None,
-            commit: None,
-            compare: None,
-            compare_stale: false,
-            compare_inputs: [String::new(), String::new()],
-            compare_since_base: true,
-            compare_mark: None,
-            compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
-            compare_open_commits: HashMap::new(),
-            merges: HashMap::new(),
-            merge_path: None,
-            operation: None,
-            confirm: None,
-            remove_info: None,
-            files: Vec::new(),
-            file: None,
-            analyses,
-            diff: None,
-            parked: HashMap::new(),
-            error: None,
-            settings,
-            fonts: None,
-            collapsed: HashSet::new(),
-            order: Vec::new(),
-            picked: HashSet::new(),
-            confirm_discard: None,
-            confirm_amend: None,
-            pending_row: None,
-            graph_focus: None,
-            focus_query: String::new(),
-            focus_notice: None,
-            open_picker: false,
-            reveal_commit: false,
-            window_focused: true,
-            shot,
-            blames: crate::blame::Blames::new(repo_workdir),
-            search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
-            search: None,
-            search_folded: HashSet::new(),
-            pending_goto: None,
-            moves_filter: false,
-            moves_min_lines: 3,
-            move_scan: None,
-            review,
-        };
+        let browsing = browse.is_some();
+        let repos = explorer_for(&repo, &mut settings, browse);
+        let mut state = State::new(repo, settings, shot, repos);
+        state.sizes = sizes.clone();
         state.graph_focus = env("GRAPHITE_FOCUS");
         if let Some(q) = env("GRAPHITE_PICKER") {
             state.focus_query = if q == "1" { String::new() } else { q };
@@ -376,12 +377,25 @@ impl App {
             state.review.sub = match sub.as_str() {
                 "commits" => crate::review::Sub::Commits,
                 "notes" => crate::review::Sub::Notes,
+                "moves" => crate::review::Sub::Moves,
                 _ => crate::review::Sub::Diff,
             };
             if let Some(f) = env("GRAPHITE_REVIEW_FILE") {
                 state.review.file = Some(f);
             }
             state.review.start_ai = env("GRAPHITE_REVIEW_AI").is_some();
+            // and open "Merge…" with this method picked: merge, squash or rebase
+            if let Some(m) = env("GRAPHITE_REVIEW_MERGE") {
+                use crate::review::MergeMethod;
+                state.settings.review_merge_method = match m.as_str() {
+                    "squash" => MergeMethod::Squash,
+                    "rebase" => MergeMethod::Rebase,
+                    _ => MergeMethod::Merge,
+                };
+                state.review.refresh(&state.repo);
+                state.review.merge_message = crate::review::squash_message(&state.review.branch, &state.review.commits);
+                state.confirm = Some(Confirm::MergeReview { branch: state.review.branch.clone(), target: state.review.target.clone() });
+            }
             // and jump to this note in the diff, as clicking it in Notes does
             if let Some(id) = env("GRAPHITE_REVIEW_JUMP").and_then(|i| i.parse().ok()) {
                 state.review.refresh(&state.repo);
@@ -399,6 +413,26 @@ impl App {
             let files: Vec<FileSel> = list.split(',').map(|p| FileSel { source: Source::Unstaged, path: p.to_string() }).collect();
             state.picked = files.iter().cloned().collect();
             state.confirm_discard = Some(files);
+        }
+        // screenshots: show the moved code of the shown commit
+        if env("GRAPHITE_FILEMAP").is_some() {
+            state.open_file_map();
+            state.map_keys = env("GRAPHITE_MAP_KEYS");
+        }
+        // screenshots: switch to this repository after the first frame, as
+        // picking it in the list does
+        if let Some(p) = env("GRAPHITE_SWITCH") {
+            let p = std::path::PathBuf::from(p);
+            state.switch_repo = Some(p.canonicalize().unwrap_or(p));
+        }
+        if browsing {
+            // stepping through repositories: each opens on its latest commit
+            if state.page == Page::History && state.commit.is_none() {
+                state.pick_latest();
+            }
+            state.toggle_repos();
+        } else if env("GRAPHITE_REPOS").is_some() {
+            state.toggle_repos();
         }
         Self { state, applied: None, saved_sizes: sizes, ephemeral }
     }
@@ -431,6 +465,8 @@ impl App {
             Theme::Light => egui::ThemePreference::Light,
             Theme::System => egui::ThemePreference::System,
         });
+        crate::diff::view::set_whitespace(s.whitespace);
+        crate::diff::view::set_special(s.special_chars);
         if self.applied.is_some() && !self.ephemeral {
             s.save();
         }
@@ -444,9 +480,125 @@ impl App {
             crate::settings::save_json(SIZES_FILE, &self.saved_sizes);
         }
     }
+
+    /// Makes the repository at `path` the working one: everything shown is
+    /// read again from it; the page, the settings and the list of repositories stay.
+    /// Refused while there are unsaved edits.
+    fn switch_repo(&mut self, path: std::path::PathBuf, ctx: &egui::Context) {
+        let s = &mut self.state;
+        if s.repos.is_current(&path) {
+            return;
+        }
+        if s.has_unsaved() {
+            s.error = Some(format!("Save or undo your edits in {} before switching repositories", s.repo.name()));
+            return;
+        }
+        let repo = match Repo::open(&path.to_string_lossy()) {
+            Ok(r) => r,
+            Err(e) => {
+                s.error = Some(format!("{}: {e}", path.display()));
+                return;
+            }
+        };
+        let mut repos = std::mem::take(&mut s.repos);
+        repos.cursor = Some(path.clone());
+        repos.current = Some(path);
+        repos.reveal = true;
+        let mut next = State::new(repo, s.settings.clone(), None, repos);
+        next.fonts = s.fonts.take();
+        next.window_focused = s.window_focused;
+        next.shot = s.shot.take();
+        next.sizes = std::mem::take(&mut s.sizes);
+        next.logo = s.logo.take();
+        next.repos_open = s.repos_open;
+        next.map_open = s.map_open;
+        next.reload();
+        next.refresh_local();
+        next.go(s.page);
+        // a commit was open: so is this repository's latest one
+        if s.page == Page::History && s.commit.is_some() {
+            next.pick_latest();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("graphite — {}", next.repo.name())));
+        self.state = next;
+    }
 }
 
 impl State {
+    /// A fresh state for `repo`; nothing is read yet (`reload` does that).
+    fn new(repo: Repo, settings: Settings, shot: Option<crate::devshot::Shot>, repos: crate::repos::Explorer) -> Self {
+        let analyses = Analyses::new(repo.git_dir());
+        let review = crate::review::Review::new(repo.git_dir());
+        let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
+        State {
+            repo,
+            branch: String::new(),
+            commits: Vec::new(),
+            rows: Vec::new(),
+            refs: HashMap::new(),
+            stashes: Vec::new(),
+            status: LocalStatus::default(),
+            page: Page::History,
+            places: HashMap::new(),
+            sizes: Sizes::new(),
+            logo: None,
+            commit: None,
+            compare: None,
+            compare_stale: false,
+            compare_inputs: [String::new(), String::new()],
+            compare_since_base: true,
+            compare_mark: None,
+            compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
+            compare_open_commits: HashMap::new(),
+            merges: HashMap::new(),
+            merge_path: None,
+            operation: None,
+            confirm: None,
+            remove_info: None,
+            files: Vec::new(),
+            file: None,
+            analyses,
+            diff: None,
+            parked: HashMap::new(),
+            error: None,
+            settings,
+            fonts: None,
+            collapsed: HashSet::new(),
+            order: Vec::new(),
+            picked: HashSet::new(),
+            confirm_discard: None,
+            confirm_amend: None,
+            pending_row: None,
+            graph_focus: None,
+            focus_query: String::new(),
+            focus_notice: None,
+            open_picker: false,
+            reveal_commit: false,
+            window_focused: true,
+            shot,
+            blames: crate::blame::Blames::new(repo_workdir),
+            search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
+            search: None,
+            search_folded: HashSet::new(),
+            pending_goto: None,
+            moves_filter: false,
+            moves_min_lines: 3,
+            move_scan: None,
+            review,
+            repos,
+            repos_open: false,
+            switch_repo: None,
+            map_open: false,
+            file_maps: HashMap::new(),
+            map_keys: None,
+        }
+    }
+
+    /// Edits not yet written to disk: switching repositories would lose them.
+    pub fn has_unsaved(&self) -> bool {
+        self.parked.values().any(Buffer::dirty) || self.diff.as_ref().is_some_and(|(_, d)| d.dirty()) || self.merges.values().any(|m| m.dirty())
+    }
+
     pub fn reload(&mut self) {
         // a focused branch is looked up again, so it follows new commits
         let from = match self.graph_focus.clone() {
@@ -514,6 +666,7 @@ impl State {
                 order: std::mem::take(&mut self.order),
                 picked: std::mem::take(&mut self.picked),
                 cursor,
+                map_open: std::mem::take(&mut self.map_open),
             };
             self.places.insert(self.page, left);
             let back = self.places.remove(&page).unwrap_or_default();
@@ -522,6 +675,7 @@ impl State {
             self.file = back.file;
             self.order = back.order;
             self.picked = back.picked;
+            self.map_open = back.map_open;
             self.pending_goto = self.file.as_ref().zip(back.cursor).map(|(f, (side, line))| (f.path.clone(), side, line));
             self.page = page;
             self.reveal_commit = true;
@@ -591,7 +745,7 @@ impl State {
     /// (0: before, 1: after), e.g. from a search result.
     pub fn open_at(&mut self, id: Oid, path: &str, side: usize, line: usize) {
         self.pick_commit(id);
-        self.file = Some(FileSel { source: Source::Commit(id), path: path.to_string() });
+        self.open(FileSel { source: Source::Commit(id), path: path.to_string() });
         self.pending_goto = Some((path.to_string(), side, line));
     }
 
@@ -613,11 +767,26 @@ impl State {
         }
     }
 
+    /// Opens the newest commit of the checked-out branch.
+    fn pick_latest(&mut self) {
+        if let Some(id) = self.repo.resolve("HEAD").ok().or(self.commits.first().map(|c| c.id)) {
+            self.pick_commit(id);
+        }
+    }
+
+    /// Lists the repositories beside the page, or puts them away.
+    pub fn toggle_repos(&mut self) {
+        self.repos_open = !self.repos_open;
+        self.repos.focus = self.repos_open;
+        self.repos.reveal = self.repos_open;
+    }
+
     /// Opens a file's diff.
     pub fn open(&mut self, sel: FileSel) {
         if self.page == Page::Changes {
             self.merge_path = None;
         }
+        self.map_open = false;
         self.file = Some(sel);
     }
 
@@ -855,15 +1024,7 @@ impl State {
             }
             // decided in the dialog itself (two choices)
             Confirm::RemoveFromCommit { .. } => {}
-            Confirm::MergeReview { branch, target } => {
-                if let Err(e) = self.repo.git_cli(&["checkout", &target]) {
-                    self.error = Some(format!("checking out {target}: {e:#}"));
-                    self.reload_all();
-                    return;
-                }
-                self.reload_all();
-                self.confirmed(Confirm::MergeBranch(branch));
-            }
+            Confirm::MergeReview { branch, target } => self.merge_review(&branch, &target, crate::review::MergeMethod::Merge),
             Confirm::MergeBranch(name) => {
                 let result = self.repo.merge(&name);
                 self.reload_all();
@@ -876,6 +1037,52 @@ impl State {
                         }
                     }
                     Err(e) => self.error = Some(format!("merging {name}: {e:#}")),
+                }
+            }
+        }
+    }
+
+    /// Brings the reviewed `branch` into `target` the way picked: a merge
+    /// commit, one squashed commit, or its commits rebased on top.
+    pub fn merge_review(&mut self, branch: &str, target: &str, method: crate::review::MergeMethod) {
+        use crate::review::MergeMethod;
+        match method {
+            MergeMethod::Merge => {
+                if let Err(e) = self.repo.git_cli(&["checkout", target]) {
+                    self.error = Some(format!("checking out {target}: {e:#}"));
+                    self.reload_all();
+                    return;
+                }
+                self.reload_all();
+                self.confirmed(Confirm::MergeBranch(branch.to_string()));
+            }
+            MergeMethod::Squash => {
+                let message = self.review.merge_message.clone();
+                let result = self.repo.squash_merge(target, branch, &message);
+                self.reload_all();
+                self.error = match result {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(files)) => {
+                        let shown: Vec<&str> = files.iter().take(4).map(String::as_str).collect();
+                        let more = if files.len() > 4 { format!(" and {} more", files.len() - 4) } else { String::new() };
+                        Some(format!("Squashing {branch} into {target} would conflict in {}{more}; nothing changed. Rebase and merge, or a merge commit, lets you resolve them.", shown.join(", ")))
+                    }
+                    Err(e) => Some(format!("squashing {branch}: {e:#}")),
+                };
+            }
+            MergeMethod::Rebase => {
+                let result = self.repo.rebase_merge(target, branch);
+                self.reload_all();
+                match result {
+                    Ok(false) => self.error = None,
+                    Ok(true) => {
+                        self.error = Some(format!("The rebase of {branch} stopped on conflicts: resolve them and Continue, then Merge… again to fast-forward {target}."));
+                        self.go(Page::Changes);
+                        if let Some(first) = self.status.conflicted.first().map(|f| f.path.clone()) {
+                            self.open_merge(&first);
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("rebasing {branch}: {e:#}")),
                 }
             }
         }
@@ -978,6 +1185,10 @@ impl State {
         for r in requests {
             let result = match r {
                 Request::Save => self.save(),
+                Request::ToggleSpecial => {
+                    self.settings.special_chars = !self.settings.special_chars;
+                    Ok(())
+                }
                 // only the Branch Review's diff takes notes
                 Request::AddNote { .. } | Request::ToggleNotes { .. } => Ok(()),
                 Request::RemoveFromCommit { n, lines } => {
@@ -1037,7 +1248,7 @@ impl State {
                     return;
                 }
                 Analysis::Failed(e) => {
-                    let e = format!("tree-diff failed: {e}");
+                    let e = format!("Could not diff this: {e}");
                     crate::ui::panes::placeholder(ui, &e);
                     return;
                 }
@@ -1047,7 +1258,7 @@ impl State {
                 let what = match sel.source {
                     Source::Staged => "No staged changes in",
                     Source::Unstaged => "No unstaged changes in",
-                    Source::Commit(_) | Source::Compare(..) => "No tree-diff view for",
+                    Source::Commit(_) | Source::Compare(..) => "No diff for",
                 };
                 crate::ui::panes::placeholder(ui, &format!("{what} {} (or a binary file)", sel.path));
                 return;
@@ -1090,7 +1301,7 @@ impl State {
             self.handle(requests);
         }
 
-        // re-run tree-diff on the unsaved text once typing pauses
+        // re-run git diff on the unsaved text once typing pauses
         if let Some((_, d)) = &mut self.diff
             && d.kind == DiffKind::Unstaged
             && !d.analysed()
@@ -1104,6 +1315,92 @@ impl State {
                 self.analyses.request(Source::Unstaged, overrides, move || ctx.request_repaint());
             } else {
                 ui.ctx().request_repaint_after(REANALYSE_AFTER - waited);
+            }
+        }
+    }
+
+    /// The changeset whose moved code this page can show.
+    pub fn file_map_source(&self) -> Option<Source> {
+        match self.page {
+            Page::Review if self.review.sub == crate::review::Sub::Moves => self.review.source(),
+            Page::Compare => self.compare.as_ref().map(|c| Source::Compare(c.old, c.new)),
+            Page::Changes | Page::Settings => None,
+            _ => self.commit.map(Source::Commit),
+        }
+    }
+
+    /// How many blocks of code that changeset moves, once it's known.
+    pub fn move_count(&self) -> Option<usize> {
+        self.analyses.ready(self.file_map_source()?).map(|v| v.move_count())
+    }
+
+    /// Whether the page shows its moved code in place of a file. Commits
+    /// that move nothing show their files, without leaving it for the next.
+    pub fn shows_map(&self) -> bool {
+        self.map_open && self.file_map_source().is_some() && self.move_count() != Some(0)
+    }
+
+    /// Shows where the code of the page's changeset moved.
+    pub fn open_file_map(&mut self) {
+        self.map_open = true;
+        self.picked.clear();
+    }
+
+    /// The moved code: a map of the files, and the two ends of a move.
+    pub fn file_map_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(source) = self.file_map_source() else {
+            crate::ui::panes::placeholder(ui, "Pick a commit to see the code it moves.");
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        let views = match self.analyses.get(source, move || ctx.request_repaint()) {
+            Analysis::Running => {
+                ui.centered_and_justified(|ui| ui.spinner());
+                return;
+            }
+            Analysis::Failed(e) => {
+                let e = format!("Could not diff this: {e}");
+                crate::ui::panes::placeholder(ui, &e);
+                return;
+            }
+            Analysis::Ready(v) => v.clone(),
+        };
+        // another changeset (or new views of it): build the view again
+        if !self.file_maps.get(&self.page).is_some_and(|(s, m)| *s == source && Arc::ptr_eq(&m.views, &views)) {
+            self.file_maps.insert(self.page, (source, crate::diff::file_map::FileMapView::new(views)));
+        }
+        let Some((_, m)) = self.file_maps.get_mut(&self.page) else { return };
+        m.font_size = self.settings.editor_font_size;
+        m.vim = self.settings.vim;
+        m.trace = self.settings.file_map_colours;
+        m.filters = self.settings.file_map_filters.clone();
+        if let Some(k) = self.map_keys.take() {
+            m.press(&k);
+        }
+        // it has the keyboard from a click in it until one elsewhere
+        let id = egui::Id::unique(("file-map-keys", self.page));
+        let area = ui.available_rect_before_wrap();
+        let focused = crate::ui::layout::keyboard_area(ui, id);
+        if ui.rect_contains_pointer(area) && ui.input(|i| i.pointer.primary_pressed()) {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        m.ui(ui, focused);
+        // (saved with the other settings when it changes)
+        self.settings.file_map_colours = m.trace;
+        self.settings.file_map_filters = m.filters.clone();
+        for r in m.take_requests() {
+            match r {
+                crate::diff::file_map::MapRequest::Open { path, side, line } => {
+                    // the diff of that file, in this changeset
+                    if self.page == Page::Review && self.review.sub == crate::review::Sub::Moves {
+                        self.review.file = Some(path);
+                        self.review.sub = crate::review::Sub::Diff;
+                        self.review.pending_line = Some((side, line));
+                    } else {
+                        self.open(FileSel { source, path: path.clone() });
+                        self.pending_goto = Some((path, side, line));
+                    }
+                }
             }
         }
     }
@@ -1214,6 +1511,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             s.reload_all();
         }
+        // F11: fullscreen (no title bar), and back
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
 
         // Ctrl+1 … Ctrl+7, before the diff view sees the keys
         for (i, &(page, ..)) in crate::ui::pages::PAGES.iter().enumerate() {
@@ -1222,11 +1524,17 @@ impl eframe::App for App {
                 s.go(page);
             }
         }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            s.toggle_repos();
+        }
         s.window_ui(ui);
 
         self.state.confirm_discard_ui(&ctx);
         self.state.confirm_amend_ui(&ctx);
         self.state.confirm_ui(&ctx);
+        if let Some(path) = self.state.switch_repo.take() {
+            self.switch_repo(path, &ctx);
+        }
         let busy = self.state.analyses.busy();
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
@@ -1262,7 +1570,7 @@ mod tests {
         fs::write(dir.join("a.txt"), "stashed\n").unwrap();
         git(&dir, &["stash", "-q"]);
         fs::write(dir.join("b.txt"), "local\n").unwrap();
-        let state = App::new(Repo::open(dir.to_str().unwrap()).unwrap()).state;
+        let state = App::new(Repo::open(dir.to_str().unwrap()).unwrap(), None).state;
         (dir, state)
     }
 
@@ -1340,7 +1648,7 @@ mod tests {
         fs::write(dir.join("a.txt"), "side\n").unwrap();
         git(&dir, &["commit", "-qam", "side"]);
         git(&dir, &["checkout", "-q", "main"]);
-        let mut s = App::new(Repo::open(dir.to_str().unwrap()).unwrap()).state;
+        let mut s = App::new(Repo::open(dir.to_str().unwrap()).unwrap(), None).state;
         s.go(Page::History);
         s.confirmed(Confirm::MergeBranch("side".into()));
         assert_eq!((s.page, s.merge_path.as_deref()), (Page::Changes, Some("a.txt")));
@@ -1349,5 +1657,83 @@ mod tests {
         assert!(s.merge_path.is_none());
         assert_eq!(s.file.as_ref().map(|f| f.source), Some(Source::Staged));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Commits a file, then moves a function from it into another one.
+    fn move_code(dir: &std::path::Path) {
+        let block = "fn moved_function(value: usize) -> usize {\n    let doubled = value * 2;\n    let shifted = doubled + 17;\n    shifted.saturating_sub(value)\n}\n";
+        fs::write(dir.join("from.rs"), format!("// from\n{block}")).unwrap();
+        fs::write(dir.join("to.rs"), "// to\n").unwrap();
+        git(dir, &["add", "from.rs", "to.rs"]);
+        git(dir, &["commit", "-qm", "before"]);
+        fs::write(dir.join("from.rs"), "// from\n").unwrap();
+        fs::write(dir.join("to.rs"), format!("// to\n{block}")).unwrap();
+        git(dir, &["commit", "-qm", "move", "from.rs", "to.rs"]);
+    }
+
+    /// Runs the page's analysis to the end.
+    fn analyse(s: &mut State) {
+        let source = s.file_map_source().unwrap();
+        while matches!(s.analyses.get(source, || {}), Analysis::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+            s.analyses.poll();
+        }
+    }
+
+    #[test]
+    fn code_movement_takes_the_place_of_the_diff() {
+        let (dir, mut s) = sample("moves");
+        move_code(&dir);
+        s.reload();
+        s.go(Page::History);
+        let head = s.repo.resolve("HEAD").unwrap();
+        s.pick_commit(head);
+        analyse(&mut s);
+        assert_eq!(s.move_count(), Some(1));
+        s.open_file_map();
+        assert!(s.shows_map());
+        // each page has its own
+        s.go(Page::Changes);
+        assert!(!s.shows_map());
+        s.go(Page::History);
+        assert!(s.shows_map());
+        // a commit that moves nothing shows its files, the next one that does, the map
+        let old = s.repo.resolve("old").unwrap();
+        s.pick_commit(old);
+        analyse(&mut s);
+        assert!(!s.shows_map());
+        s.pick_commit(head);
+        assert!(s.shows_map());
+        // picking a file goes back to its diff
+        s.open(FileSel { source: Source::Commit(head), path: "to.rs".into() });
+        assert!(!s.shows_map());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn switching_repositories_stays_on_the_page() {
+        let (dir, _) = sample("switch-a");
+        let (other, _) = sample("switch-b");
+        let mut app = App::new(Repo::open(dir.to_str().unwrap()).unwrap(), None);
+        app.ephemeral = true;
+        let s = &mut app.state;
+        s.go(Page::History);
+        s.pick_latest();
+        s.toggle_repos();
+        let ctx = egui::Context::default();
+        let path = other.canonicalize().unwrap();
+        app.switch_repo(path.clone(), &ctx);
+        let s = &mut app.state;
+        assert!(s.repos.is_current(&path) && s.repos_open);
+        assert_eq!((s.page, s.commit), (Page::History, s.repo.resolve("HEAD").ok()));
+        // unsaved edits hold it back
+        let mut edited = Buffer::new(Lines::split("x\n"), false);
+        edited.replace(0, 1, vec!["y\n".into()]);
+        s.parked.insert("b.txt".into(), edited);
+        app.switch_repo(dir.canonicalize().unwrap(), &ctx);
+        assert!(app.state.repos.is_current(&path) && app.state.error.is_some());
+        for d in [&dir, &other] {
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 }

@@ -15,11 +15,14 @@
 
 ## 📌 Description
 
-**graphite** is a fast, native git viewer written in **Rust**, built around
-[tree-diff](https://github.com/AndreiSaldorfean/tree-diff): diffs are aligned by
-the code's structure, so moved functions show up as moves instead of an
-unrelated deletion and insertion, and re-indented or re-flowed code is told
-apart from real changes.
+**graphite** is a fast, native git viewer written in **Rust**: diffs are plain
+line diffs that read like VS Code's, and moved code has its own place, the
+**Code movement** view: a map of which file each moved function came from
+and went to, and under it the file it left and the file it reached side by
+side, the moved block framed in each and joined by a ribbon, instead of an
+unrelated deletion and insertion. Diffs are plain `git diff` (histogram) and moves are git's own
+`--color-moved`, so they work for any language or text file; tree-sitter
+only colours the hunks (and never parses whole files).
 
 It is for looking at changes, not for running git: commit, rebase and push
 from your terminal; graphite picks the new state up when its window gets focus
@@ -37,14 +40,16 @@ its task needs on one screen, and is as you left it when you come back:
 | --- | --- |
 | **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them |
 | **History** | the commit graph; pick a commit for its message, files and diff |
-| **Review** | this branch against the one it would merge into: commits, diff, notes, AI chat |
+| **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
 | **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
 | **Stashes** | the stashes, each with its files and diff |
 | **Search** | text in the history's changes and messages, each match in its commit |
 
 - Commit graph of all branches; click a commit or a stash to see its changes
-- Side-by-side diffs from tree-diff: moves across and within files, token-level
-  highlights, whitespace-only and re-flowed lines marked as such
+- Side-by-side line diffs from `git diff` (histogram, like VS Code): changed lines that are
+  alike sit side by side with the words that differ marked. The file's
+  title is its name in bold, then its folder smaller and dimmer
+  (`frame.c  src/proto`), as in Code movement's cards and files
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
   single changes
 - **Vim keys** in the diff view: motions, counts, operators (`d c y`), insert
@@ -71,18 +76,72 @@ its task needs on one screen, and is as you left it when you come back:
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
 - **Inline blame** (a setting), like GitLens / gitsigns
+- **Changed whitespace** highlighted in the diff like changed words, as VS
+  Code does: re-indented lines show the indentation added or removed, a tab
+  swapped for spaces shows both. Optionally, whitespace drawn as faint `·`
+  (spaces) and `→` (tabs), like VS Code's Render Whitespace (Settings:
+  Off, the default, Boundary or All)
+- **Special characters** (the ¶ button over a diff, or Settings), like
+  Bitbucket: every space `·` and tab `→`, CRLF line endings `↵`, and the
+  characters you can't otherwise see, no-break spaces `°` and zero-width,
+  direction and control characters `▯`, on amber
 - **Branch Review**: review a local branch like a pull request before you
   push it. Pick the branch it would merge into (e.g. `develop`); the Commits
   and Diff tabs show what it brings in since the merge base. Leave inline
   **comments** and **tasks** on any line; open tasks hold back Merge until
-  they're resolved. Notes stay in `.git/graphite/review/`, never pushed.
+  they're resolved. **Merge…** asks how, as GitHub does: a merge commit,
+  **squash and merge** (one commit, its message editable; nothing changes
+  if it would conflict) or **rebase and merge** (the commits replayed on
+  the target, which fast-forwards; on conflicts, resolve, Continue and
+  Merge… again). Notes stay in `.git/graphite/review/`, never pushed.
+  Its **Code movement** tab takes the whole branch as one squashed commit
+  (merge base → head), so code cut in one commit and pasted in another
+  shows up as a move.
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
   leave its own inline notes.
-- Moved code shown as moved whatever the language, within a file or across
-  files, also when it changed a little on the way; **⇄ Moved Code** in the
+- Moved code found whatever the language, within a file or across files,
+  wherever git's `--color-moved` sees it (blocks of 20 letters and digits
+  or more, indentation may change), also when it changed a little on the
+  way; **⇄ Moved Code** in the
   History lists only the commits that move code
+- **Renamed files** show as one file, `R`, with where they came from after
+  the name (`io.c ← rx.c`), in a commit's files as in a comparison
+- **Code movement** (the row above the files of a commit, stash or
+  comparison that moves code, and a tab of the Review page; diffs show moved code as plain deletions and additions):
+  a file map, the files code left (before) and reached (after) as cards
+  listing the moved blocks by function name, a curve from each block's old
+  place to its new one. Under the map, the whole old file (left) and new
+  file (right): every block that moved between them framed on both sides
+  and joined by its own ribbon. Code moved inside one file keeps the two
+  sides aligned as the diff pairs them, a hatched gap opposite what only
+  one side has; across files, the picked move sits level. Clicking a block
+  or a ribbon focuses its move: its two ends glide level and the rest fades,
+  until you click elsewhere in the code or press `Esc`. Click a block or a
+  ribbon to pick it. A line edited on the way shows only its changed words
+  marked; a line only one end has is red or green (no `−` / `+`). A function renamed on the way moves
+  whole, its header an edited line, and each card names it as it was at
+  that end. **Colour each move** (or `t`) gives every move its
+  own colour, to follow reordered code. Above the files, the picked block's
+  line, highlighted like the code, and where it went, with each file's
+  icon. Click a move's row or curve to **compare** its two cards: the rest
+  of the map fades and the move's two rows sit level (the row clicked stays
+  where it was). Click a card's file name (or press `f` on a move) to
+  compare it with a card on the other side that its moves reach; click an empty spot or press `Esc` to see
+  every file again. Right-click a card for **Open Diff** (that file's
+  diff) or **Compare with**. **Filters** narrows the map down: hide
+  moves within a file (only code that went to another file), only moves
+  edited on the way, hide blocks under N lines (a lone brace, a
+  declaration), or only files and blocks whose names contain some text;
+  they're kept with the settings
+- **Repositories** (click the repository's name in the bar): every git
+  repository under a folder, listed beside the page as a folder tree
+  (repositories inside repositories too). Picking one, with a click or by
+  moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
+  `graphite <folder>` on a folder that isn't a repository opens it there, e.g.
+  `graphite tree-diff-test-suite/build` to step through the
+  [tree-diff test cases](https://github.com/AndreiSaldorfean/tree-diff-test-suite)
 
 Planned: more lazygit favourites. See the
 [changelog](CHANGELOG.md) for what's in each release.
@@ -98,7 +157,9 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
-| Anywhere | `Ctrl+1` … `Ctrl+7` go to a page, `F5` reload |
+| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in its diff, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a row: its move, its two rows level, the rest faded; click a card's file name: compare it; right-click a card: Open Diff, Compare with |
+| Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
+| Anywhere | `Ctrl+1` … `Ctrl+7` go to a page, `Ctrl+O` list the repositories, `F5` reload, `F11` fullscreen |
 
 ---
 
@@ -122,13 +183,12 @@ it.
 ## 🛠️ Build
 
 ```sh
-git clone --recursive git@github.com:AndreiSaldorfean/graphite.git
+git clone git@github.com:AndreiSaldorfean/graphite.git
 cd graphite
 cargo run --release -- /path/to/a/repo
 ```
 
-tree-diff is a git submodule in `deps/tree-diff`; if you cloned without
-`--recursive`, run `git submodule update --init`.
+graphite runs `git` for its diffs, so git needs to be on your PATH.
 
 To install it with its icon and launcher entry (Linux):
 

@@ -54,6 +54,19 @@ pub struct Settings {
     pub blame: bool,
     /// the code assistant for AI review
     pub assistant: crate::review::assistant::Config,
+    /// the folder the list of repositories looks in (empty: the current
+    /// repository's parent folder)
+    pub repos_root: String,
+    /// the File map gives every move its own colour
+    pub file_map_colours: bool,
+    /// which moves Code movement shows
+    pub file_map_filters: crate::diff::map::Filters,
+    /// how the Branch Review merges (the last one picked)
+    pub review_merge_method: crate::review::MergeMethod,
+    /// which whitespace the code marks (· and →)
+    pub whitespace: crate::diff::view::Whitespace,
+    /// show every space and tab, line endings and invisible characters
+    pub special_chars: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +84,12 @@ impl Default for Settings {
             text_contrast: false,
             blame: false,
             assistant: Default::default(),
+            repos_root: String::new(),
+            file_map_colours: false,
+            file_map_filters: Default::default(),
+            review_merge_method: Default::default(),
+            whitespace: Default::default(),
+            special_chars: false,
         }
     }
 }
