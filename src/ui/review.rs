@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
-mod impact;
+mod overview;
 
 use crate::app::{Confirm, Page, State};
 use crate::diff::analysis::State as Analysis;
@@ -80,7 +80,7 @@ impl State {
             });
         }
         match self.review.sub {
-            Sub::Impact => impact::show(self, ui, body, &c, &mut ops),
+            Sub::Overview => overview::show(self, ui, body, &c, &mut ops),
             Sub::Commits => self.review_commits(ui, body, &mut ops),
             Sub::Diff => self.review_diff(ui, body, &c, &mut ops),
             Sub::Moves => card(ui, "review-moves", body, |ui| self.file_map_ui(ui)),
@@ -210,7 +210,7 @@ impl State {
                     (Sub::Commits, format!("Commits  {}", r.total_commits), "What the branch adds, commit by commit"),
                     (Sub::Diff, format!("Diff  {}", r.files.len()), "Everything it changes, file by file"),
                     (Sub::Moves, moves, "Where code moved, and what was renamed, extracted or got another signature, over the whole branch as one squashed commit"),
-                    (Sub::Impact, "Impact".to_owned(), "Who uses the functions this branch changes, and what tests showed"),
+                    (Sub::Overview, "Overview".to_owned(), "Who uses the functions this branch changes, and what tests showed"),
                     (Sub::Notes, format!("Notes  {notes}"), "Every comment and task"),
                 ];
                 for (sub, label, tip) in tabs {
@@ -564,7 +564,7 @@ impl State {
             view.goto_line(n.side, n.line);
         }
         if let Some((side, line)) = self.review.pending_line.take() {
-            if self.review.sub == Sub::Impact {
+            if self.review.sub == Sub::Overview {
                 view.show_line(side, line);
             } else {
                 view.goto_line(side, line);

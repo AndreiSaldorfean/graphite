@@ -2,7 +2,7 @@
 //! renames, changed signatures, extracted and inlined functions. They join
 //! the moves in Code movement's map, so there is one list of them and one
 //! place to compare them. Based on the ideas of Brito and Valente's RAID
-//! (see docs/code-movement-and-impact.md).
+//! (see docs/code-movement-and-overview.md).
 use super::{analysis::Views, map::Kind, model::FileView};
 use std::collections::BTreeMap;
 

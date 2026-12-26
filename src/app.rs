@@ -432,7 +432,7 @@ impl App {
         if let Some(sub) = env("GRAPHITE_REVIEW") {
             state.go(Page::Review);
             state.review.sub = match sub.as_str() {
-                "impact" => crate::review::Sub::Impact,
+                "overview" => crate::review::Sub::Overview,
                 "commits" => crate::review::Sub::Commits,
                 "notes" => crate::review::Sub::Notes,
                 "moves" => crate::review::Sub::Moves,
@@ -1773,10 +1773,10 @@ impl eframe::App for App {
         if let Some(path) = self.state.switch_repo.take() {
             self.switch_repo(path, &ctx);
         }
-        let impact_busy = self.state.page == Page::Review
-            && self.state.review.sub == crate::review::Sub::Impact
+        let overview_busy = self.state.page == Page::Review
+            && self.state.review.sub == crate::review::Sub::Overview
             && matches!(self.state.review.overview.job, crate::review::overview::Job::Running(..));
-        let busy = impact_busy || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
+        let busy = overview_busy || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }
@@ -2034,15 +2034,15 @@ mod tests {
     }
 
     #[test]
-    fn impact_renders_and_drops_stale_evidence() {
+    fn overview_renders_and_drops_stale_evidence() {
         use crate::review::{Sub, overview::Job};
-        let (dir, mut s) = sample("impact");
+        let (dir, mut s) = sample("overview");
         let ctx = egui::Context::default();
         crate::settings::apply_fonts(&ctx, &s.settings);
         s.go(Page::Review);
         s.review.saved.target = "old".into();
         s.review.refresh(&s.repo);
-        s.review.sub = Sub::Impact;
+        s.review.sub = Sub::Overview;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             s.analyses.poll();
@@ -2057,7 +2057,7 @@ mod tests {
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Changed functions")));
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "impact did not become ready");
+            assert!(std::time::Instant::now() < deadline, "overview did not become ready");
             std::thread::sleep(Duration::from_millis(5));
         }
         s.review.overview.import.text = "earlier snapshot".into();
@@ -2074,9 +2074,9 @@ mod tests {
     }
 
     #[test]
-    fn impact_shows_code_in_the_diff_view() {
+    fn overview_shows_code_in_the_diff_view() {
         use crate::review::{Sub, overview::Job};
-        let (dir, mut s) = sample("impact-code");
+        let (dir, mut s) = sample("overview-code");
         let filler = "\n".repeat(200);
         let work = |x: i32| format!("{filler}pub fn work() -> i32 {{\n    {x}\n}}\n");
         fs::write(dir.join("work.rs"), work(1)).unwrap();
@@ -2092,7 +2092,7 @@ mod tests {
         s.review.saved.target = "before".into();
         s.review.refresh(&s.repo);
         s.review.file = Some("elsewhere.rs".into());
-        s.review.sub = Sub::Impact;
+        s.review.sub = Sub::Overview;
         let frame = |s: &mut State| {
             s.analyses.poll();
             let raw = egui::RawInput {
@@ -2108,7 +2108,7 @@ mod tests {
                 if matches!(s.review.overview.job, Job::Ready(_)) && s.review.overview.browser.item.is_some() {
                     break;
                 }
-                assert!(std::time::Instant::now() < deadline, "impact did not become ready");
+                assert!(std::time::Instant::now() < deadline, "overview did not become ready");
                 std::thread::sleep(Duration::from_millis(5));
             }
             frame(s);

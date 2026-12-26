@@ -1,4 +1,4 @@
-//! The Impact tab: the functions a branch changes, who uses each, and what
+//! The Overview tab: the functions a branch changes, who uses each, and what
 //! recorded test runs showed. Where their code came from is Code movement's
 //! business, and every other change is in Diff.
 mod graph;
@@ -56,8 +56,8 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
     let ctx = ui.ctx().clone();
     let views = match state.analyses.get(source, move || ctx.request_repaint()) {
         Analysis::Ready(v) => v.clone(),
-        Analysis::Running => return card(ui, "impact-wait", rect, |ui| placeholder(ui, "Preparing the diff…")),
-        Analysis::Failed(e) => return card(ui, "impact-error", rect, |ui| placeholder(ui, e)),
+        Analysis::Running => return card(ui, "overview-wait", rect, |ui| placeholder(ui, "Preparing the diff…")),
+        Analysis::Failed(e) => return card(ui, "overview-error", rect, |ui| placeholder(ui, e)),
     };
     let ids = [base, head];
     let dir = state.repo.git_dir();
@@ -71,13 +71,13 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
     workspace.job.poll();
     let data = match &workspace.job {
         Job::Ready(d) => d,
-        Job::Failed(e) => return card(ui, "impact-error", rect, |ui| placeholder(ui, e)),
-        _ => return card(ui, "impact-wait", rect, |ui| placeholder(ui, "Finding who uses the changed functions…")),
+        Job::Failed(e) => return card(ui, "overview-error", rect, |ui| placeholder(ui, e)),
+        _ => return card(ui, "overview-wait", rect, |ui| placeholder(ui, "Finding who uses the changed functions…")),
     };
     // a function that only moved or got another name does what it did
     let listed: Vec<usize> = (0..data.items.len()).filter(|&id| !data.items[id].mechanical && !data.graph.roots[id].is_empty()).collect();
-    let [left, right] = split(ui, &mut state.sizes, "impact", rect, Part::Left, 320., 200.0..=660.0);
-    card(ui, "impact-list", left, |ui| {
+    let [left, right] = split(ui, &mut state.sizes, "overview", rect, Part::Left, 320., 200.0..=660.0);
+    card(ui, "overview-list", left, |ui| {
         let q = workspace.query.trim().to_lowercase();
         let visible: Vec<usize> = listed
             .iter()
@@ -128,7 +128,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                 }
             }
         }
-        egui::ScrollArea::vertical().id_salt("impact-groups").auto_shrink(false).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("overview-groups").auto_shrink(false).show(ui, |ui| {
             if groups.is_empty() {
                 ui.add_space(24.);
                 ui.vertical_centered(|ui| {
@@ -154,10 +154,10 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
     let (top, bottom) = if workspace.behavior || workspace.selected.is_none() {
         (right, None)
     } else {
-        let [top, bottom] = split(ui, &mut state.sizes, "impact-code", right, Part::Top, 0.42, 140.0..=f32::INFINITY);
+        let [top, bottom] = split(ui, &mut state.sizes, "overview-code", right, Part::Top, 0.42, 140.0..=f32::INFINITY);
         (top, Some(bottom))
     };
-    card(ui, "impact-details", top, |ui| {
+    card(ui, "overview-details", top, |ui| {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 42.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add_space(12.);
             segment(ui, &mut workspace.behavior, false, "Function", "The picked function, who uses it and what it uses", c);
@@ -166,7 +166,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
         rule(ui);
         egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.;
-            egui::ScrollArea::vertical().id_salt(("impact-detail", workspace.behavior, workspace.selected)).auto_shrink(false).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("overview-detail", workspace.behavior, workspace.selected)).auto_shrink(false).show(ui, |ui| {
                 if workspace.behavior {
                     runs(ui, &mut workspace.import, ids);
                     return;
@@ -329,7 +329,7 @@ fn code(state: &mut State, ui: &mut Ui, rect: egui::Rect, s: Shown, ids: [git2::
         state.review.overview.code.file = Some(path.clone());
     }
     let status = state.review.files.iter().find(|f| f.path == path).map_or(' ', |f| f.status);
-    card(ui, "impact-code", rect, |ui| {
+    card(ui, "overview-code", rect, |ui| {
         file_bar(ui, FileBar { path: &path, status, unsaved: false, at: None, of: 0 }, |ui| {
             if s.outside {
                 ui.label(RichText::new("Not changed by this branch").small().color(c.fg_dim));
@@ -345,7 +345,7 @@ fn code(state: &mut State, ui: &mut Ui, rect: egui::Rect, s: Shown, ids: [git2::
     });
 }
 
-/// Trades the Diff tab's file for Impact's, and back.
+/// Trades the Diff tab's file for Overview's, and back.
 fn swap(r: &mut crate::review::Review) {
     std::mem::swap(&mut r.file, &mut r.overview.code.file);
     std::mem::swap(&mut r.view, &mut r.overview.code.view);

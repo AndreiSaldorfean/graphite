@@ -1,4 +1,4 @@
-# Code movement and Impact
+# Code movement and Overview
 
 What Graphite shows beyond a line diff, how it finds it, and the research
 the ideas come from.
@@ -7,7 +7,7 @@ the ideas come from.
 | --- | --- |
 | Which lines changed? | **Diff** |
 | Where did this code go, and was it edited on the way? | **Code movement** |
-| Who may notice this change? | **Review → Impact** |
+| Who may notice this change? | **Review → Overview** |
 
 ## Code movement
 
@@ -69,9 +69,9 @@ a missing mark as proof that nothing was refactored.
   call and a transfer back into the caller suggest inlining. Always check
   the original fragment, call site and surrounding control flow.
 
-## Impact
+## Overview
 
-**Review → Impact** compares the branch head with its merge base. It lists
+**Review → Overview** compares the branch head with its merge base. It lists
 the changed functions, and for the picked one shows who uses it. Moves that
 change nothing are in Code movement, and every changed file is in Diff.
 
@@ -142,11 +142,11 @@ establish that the conclusion is correct. Suggestions stay in chat until
 you choose **Add comment** or **Create task**. Only tasks you create can
 block a merge. Unmatched paths and invalid lines cannot become notes.
 Changing the comparison clears the current chat, pending suggestions,
-Impact and imported test runs. Saved notes stay with their branch.
+Overview and imported test runs. Saved notes stay with their branch.
 
 ### Compare test runs
 
-Select **Impact → Test runs → Copy a template**, fill in both reports and paste
+Select **Overview → Test runs → Copy a template**, fill in both reports and paste
 the JSON into the input. Click **Compare**. Graphite runs no
 checkout or test commands for this feature. Only import results you trust.
 
@@ -216,7 +216,7 @@ from your own test harness. A case may include this optional field.
 
 Names pair the observations across revisions, even if source lines changed.
 An empty array means no hits. Each probe accepts up to 4,096 hits per case.
-Impact lists probes for matching paths, sides and changed
+Overview lists probes for matching paths, sides and changed
 lines. **Test runs** shows all supplied probes, including any outside the
 diff. **Values seen** aggregates matching successful, non-flaky
 cases by test and probe locations. It reports constants, observed ranges,
@@ -275,7 +275,7 @@ Follow the first question through the PR head.
   inside a literal, indentation, renamed files, duplicate functions, same-name
   paths, stale replies and a binary-only change. Require every changed span or
   file event to remain reachable. Check line indexing on both sides.
-- **Comprehension.** Compare Diff alone with Diff and Impact on matched, unfamiliar
+- **Comprehension.** Compare Diff alone with Diff and Overview on matched, unfamiliar
   patches. Alternate which view participants see first and avoid repeating the
   same patch for a participant. Ask reviewers to predict a specific outcome,
   locate the supporting code, identify callers and find a seeded defect.
@@ -286,7 +286,7 @@ Follow the first question through the PR head.
 
 ## Research credits
 
-These works informed Code movement and Impact. Their authors are credited for their
+These works informed Code movement and Overview. Their authors are credited for their
 research. The design choices and the example above are Graphite-specific.
 No endorsement or contribution to the existing implementation is implied.
 
@@ -306,7 +306,7 @@ No endorsement or contribution to the existing implementation is implied.
   [CG-Diff](https://arxiv.org/abs/2609.32057). Call paths can orient reviewers.
   Preserve changes outside functions and avoid repeated nodes.
 - **Impact beyond the diff.** Quinn Hanam, Ali Mesbah and Reid Holmes,
-  [Aiding Code Change Understanding with Semantic Change Impact Analysis](https://people.ece.ubc.ca/~amesbah/resources/papers/icsme19.pdf).
+  [Aiding Code Change Understanding with Semantic Change Overview Analysis](https://people.ece.ubc.ca/~amesbah/resources/papers/icsme19.pdf).
   SEMCIA studied JavaScript. A Rust implementation needs its own evaluation.
 - **Behavioral hypotheses.** Massimiliano Menarini, Yan Yan and William G. Griswold,
   [Semantics-Assisted Code Review](https://par.nsf.gov/servlets/purl/10061392).

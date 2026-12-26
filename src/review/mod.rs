@@ -81,7 +81,7 @@ pub enum Sub {
     /// where code moved, over the whole branch
     Moves,
     /// what the changed functions affect
-    Impact,
+    Overview,
     /// every comment and task, to jump to
     Notes,
 }
