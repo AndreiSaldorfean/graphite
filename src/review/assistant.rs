@@ -5,8 +5,9 @@
 //! in the repository's working tree, with read-only tools: it reads the
 //! diff itself with git. Claude Code keeps the conversation through its
 //! session id; other assistants get the conversation so far in each prompt.
-//! The assistant can suggest inline notes for approval by ending its answer with
-//! a `graphite-notes` JSON block, which is taken out of the shown text.
+//! The assistant answers in Markdown, and leaves inline notes by ending its
+//! answer with a `graphite-notes` JSON block, which is taken out of the shown
+//! text and put on the diff.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -104,6 +105,9 @@ pub struct Message {
     pub evidence: Vec<super::overview::Location>,
     pub role: Role,
     pub text: String,
+    /// the notes it left on the diff: their ids, and whether it called them
+    /// something to fix before merging
+    pub notes: Vec<(u64, bool)>,
 }
 
 /// A note the assistant asked to put on the diff.
@@ -170,7 +174,7 @@ pub struct Context<'a> {
 const NOTES_FENCE: &str = "graphite-notes";
 
 /// The prompt that starts a review (the first message).
-pub const REVIEW_REQUEST: &str = "Review these changes. Point out bugs, risky spots and anything unclear, then give a short summary of what the branch does.";
+pub const REVIEW_REQUEST: &str = "Review these changes. Leave every finding (bugs, risky spots, anything unclear) as an inline note on its line, and write a short Markdown report: what the branch does, then the findings in order of importance.";
 
 impl Chat {
     pub fn busy(&self) -> bool {
@@ -197,7 +201,7 @@ impl Chat {
             p.push_str(&format!("\n## Reviewer's message\n\n{}\n", text.trim()));
             p
         };
-        self.messages.push(Message { evidence: vec![], role: Role::You, text: text.trim().to_string() });
+        self.messages.push(Message { evidence: vec![], role: Role::You, text: text.trim().to_string(), notes: vec![] });
         let (tx, rx) = channel();
         let (config, session) = (config.clone(), self.session.clone());
         std::thread::spawn(move || {
@@ -218,12 +222,12 @@ impl Chat {
                     self.session = a.session;
                 }
                 let (text, notes) = split_notes(&a.text);
-                self.messages.push(Message { evidence: std::mem::take(&mut self.evidence), role: Role::Assistant, text });
+                self.messages.push(Message { evidence: std::mem::take(&mut self.evidence), role: Role::Assistant, text, notes: vec![] });
                 notes
             }
             Err(e) => {
                 self.evidence.clear();
-                self.messages.push(Message { evidence: vec![], role: Role::Error, text: e });
+                self.messages.push(Message { evidence: vec![], role: Role::Error, text: e, notes: vec![] });
                 Vec::new()
             }
         }
@@ -245,7 +249,8 @@ fn notes_section(notes: &[Note]) -> String {
         let kind = match (n.kind, n.resolved) {
             (NoteKind::Task, true) => "task, resolved",
             (NoteKind::Task, false) => "task, open",
-            (NoteKind::Comment, _) => "comment",
+            (NoteKind::Comment, true) => "comment, resolved",
+            (NoteKind::Comment, false) => "comment",
         };
         let who = if n.author == super::Author::You { "reviewer" } else { "you, earlier" };
         let side = if n.side == 0 { "old" } else { "new" };
@@ -275,12 +280,15 @@ fn context_prompt(ctx: &Context) -> String {
     p.push('\n');
     p.push_str(&notes_section(ctx.notes));
     p.push_str(&format!(
-        "\n## Leaving inline notes\n\nYou can suggest notes on specific lines of the diff. To do that, end your answer with one fenced block \
+        "\n## Format of your answers\n\nWrite your answer as a Markdown report: it is shown rendered, in a narrow panel. Use headings, short bullet lists, \
+         `code` for names and fenced blocks for code; keep tables to two or three narrow columns.\n\n\
+         ## Leaving inline notes\n\nBy default, put every remark about specific code on its line as an inline note, without being asked and without asking first: \
+         the notes you give are added to the diff right away. The report then only sums them up. To leave notes, end your answer with one fenced block \
          tagged `{NOTES_FENCE}` holding a JSON array, for example:\n\n```{NOTES_FENCE}\n\
-         [{{\"path\": \"src/main.rs\", \"line\": 42, \"side\": \"new\", \"kind\": \"task\", \"text\": \"This unwrap panics on empty input.\"}}]\n```\n\n\
-         `line` is the 1-based line number in the file on that side (`new`: the branch, `old`: the merge base). `kind` is `task` for something \
-         that must be fixed before merging, or `comment` for a remark. Leave the block out if you have no line-specific notes. \
-         Write the rest of your answer as plain Markdown.\n"
+         [{{\"path\": \"src/main.rs\", \"line\": 42, \"side\": \"new\", \"kind\": \"task\", \"text\": \"`unwrap()` panics on empty input.\"}}]\n```\n\n\
+         `line` is the 1-based line number in the file on that side (`new`: the branch, `old`: the merge base); check it against the file, not the diff. \
+         `kind` is `task` for something that must be fixed before merging, or `comment` for a remark. `text` is Markdown. Don't repeat a note that is already there. \
+         Leave the block out if you have no line-specific notes.\n"
     ));
     p
 }
@@ -290,11 +298,11 @@ pub fn split_notes(answer: &str) -> (String, Vec<Suggested>) {
     let open = format!("```{NOTES_FENCE}");
     let Some(start) = answer.find(&open) else { return (answer.trim().to_string(), Vec::new()) };
     let after = &answer[start + open.len()..];
-    let (json, rest) = match after.find("```") {
-        Some(end) => (&after[..end], &after[end + 3..]),
-        None => (after, ""),
-    };
-    let Ok(notes) = serde_json::from_str::<Vec<Suggested>>(json.trim()) else {return (answer.trim().to_string(),Vec::new())};
+    // read the array itself, not up to the next fence: a note can hold one
+    let mut json = serde_json::Deserializer::from_str(after).into_iter::<Vec<Suggested>>();
+    let Some(Ok(notes)) = json.next() else { return (answer.trim().to_string(), Vec::new()) };
+    let rest = after[json.byte_offset()..].trim_start();
+    let rest = rest.strip_prefix("```").unwrap_or(rest);
     let text = format!("{}{}", &answer[..start], rest).trim().to_string();
     (text, notes)
 }
@@ -378,6 +386,14 @@ mod tests {
         assert_eq!(notes[0].side(), 1);
         assert_eq!(notes[0].kind(), NoteKind::Task);
         assert_eq!(notes[0].line, 3);
+    }
+
+    #[test]
+    fn notes_can_hold_code_blocks() {
+        let answer = "Report.\n```graphite-notes\n[{\"path\":\"a.c\",\"line\":1,\"text\":\"Use\\n```c\\nf();\\n```\"}]\n```\nEnd.";
+        let (text, notes) = split_notes(answer);
+        assert_eq!(text, "Report.\n\nEnd.");
+        assert_eq!(notes[0].text, "Use\n```c\nf();\n```");
     }
 
     #[test]

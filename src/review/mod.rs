@@ -203,6 +203,8 @@ pub struct Review {
     pub overview: overview::Workspace,
     pub chat: assistant::Chat,
     pub chat_open: bool,
+    /// what the Markdown on this page has laid out
+    pub markdown: egui_commonmark::CommonMarkCache,
     pub error: Option<String>,
     /// read the branch again before drawing (after a reload)
     pub stale: bool,
@@ -244,6 +246,7 @@ impl Review {
             overview: Default::default(),
             chat: assistant::Chat::default(),
             chat_open: false,
+            markdown: Default::default(),
             error: None,
             stale: true,
             start_ai: false,
@@ -444,6 +447,26 @@ impl Review {
         id
     }
 
+    /// Puts the notes the assistant suggested on their lines, as comments:
+    /// what holds back Merge is the reviewer's to decide. The ones whose
+    /// line isn't in `views` stay suggestions.
+    pub fn apply_suggestions(&mut self, views: &crate::diff::analysis::Views) {
+        for s in std::mem::take(&mut self.chat.suggestions) {
+            let Some((path, line_text)) = s.anchor(views) else {
+                self.chat.suggestions.push(s);
+                continue;
+            };
+            let (side, line, text) = (s.side(), s.line - 1, s.text.trim().to_owned());
+            let same = self.notes_in(&path).find(|n| n.side == side && n.line == line && n.text == text).map(|n| n.id);
+            let id = same.unwrap_or_else(|| self.add_note(&path, side, line, line_text, NoteKind::Comment, Author::Assistant, text));
+            if let Some(m) = self.chat.messages.iter_mut().rfind(|m| m.role == assistant::Role::Assistant)
+                && !m.notes.iter().any(|n| n.0 == id)
+            {
+                m.notes.push((id, s.kind() == NoteKind::Task));
+            }
+        }
+    }
+
     pub fn note_mut(&mut self, id: u64) -> Option<&mut Note> {
         self.saved.notes.iter_mut().find(|n| n.id == id)
     }
@@ -513,6 +536,28 @@ mod tests {
         assert!(r.changed_since_viewed("a.rs"));
         r.set_viewed("a.rs", false);
         assert!(!r.changed_since_viewed("a.rs"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn suggestions_become_comments_on_their_lines() {
+        use assistant::{Message, Role, Suggested};
+        let dir = std::env::temp_dir().join(format!("graphite-suggest-test-{}", std::process::id()));
+        let views = crate::diff::analysis::tests::views_of(&[("a.rs", "fn a() {}\n")], &[("a.rs", "fn a() {}\nfn b() {}\n")]);
+        let mut r = Review::new(dir.clone());
+        r.loaded_for = Some("feat".into());
+        r.chat.messages.push(Message { evidence: vec![], role: Role::Assistant, text: "ok".into(), notes: vec![] });
+        let s = |line: usize, kind: &str| Suggested { path: "a.rs".into(), line, side: "new".into(), kind: kind.into(), text: " No caller. ".into() };
+        r.chat.suggestions = vec![s(2, "task"), s(2, "comment"), s(9, "comment")];
+        r.apply_suggestions(&views);
+        let n = &r.saved.notes[..];
+        assert_eq!(n.len(), 1, "the same remark once");
+        assert_eq!((n[0].line, n[0].line_text.as_str(), n[0].kind, n[0].author, n[0].text.as_str()), (1, "fn b() {}", NoteKind::Comment, Author::Assistant, "No caller."));
+        assert_eq!(r.open_tasks(), 0, "only the reviewer holds back Merge");
+        assert_eq!(r.chat.messages[0].notes, [(n[0].id, true)]);
+        assert_eq!(r.chat.suggestions, [s(9, "comment")], "no such line: it stays in the chat");
+        r.apply_suggestions(&views);
+        assert_eq!((r.saved.notes.len(), r.chat.suggestions.len()), (1, 1));
         let _ = std::fs::remove_dir_all(dir);
     }
 
