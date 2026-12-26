@@ -3,18 +3,21 @@
 //! came in with, and authors their pictures.
 //!
 //! Which pull request a merge or squash commit belongs to is known in two
-//! ways: from the message the site wrote ("Merge pull request #12 from…",
+//! ways (the commits a merge brought in follow from it, see `members`): from the message the site wrote ("Merge pull request #12 from…",
 //! "Title (#12)"), which works offline, and from the site's list of merged
 //! pull requests, which also knows commits whose message was edited, and the
-//! pull request's title. Everything asked over the network is read only, runs
+//! pull request's title. For a commit neither explains (rebased, or in an open
+//! pull request) the site is asked when it's opened. Everything asked over the network is read only, runs
 //! on one background thread, and is kept under `~/.cache/graphite`.
 
 mod client;
 pub mod faces;
+mod members;
 mod remote;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -53,18 +56,24 @@ pub struct Link {
     pub title: Option<String>,
     pub url: String,
     pub site: &'static str,
+    /// the commit is one of those in it, not what it was merged as
+    pub inside: bool,
 }
 
 impl Link {
     pub fn hover_text(&self) -> String {
         let title = self.title.as_ref().map_or(String::new(), |t| format!(": {t}"));
-        format!("Pull request #{}{title}\nClick to open it on {}", self.number, self.site)
+        let what = if self.inside { "Part of pull request" } else { "Pull request" };
+        format!("{what} #{}{title}\nClick to open it on {}", self.number, self.site)
     }
 
     pub fn open(&self, ctx: &egui::Context) {
         ctx.open_url(egui::OpenUrl::new_tab(&self.url));
     }
 }
+
+/// What the site said of one commit: its pull request's number and title.
+type Single = Option<(u64, String)>;
 
 /// What was learned about a repository, kept on disk.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -104,6 +113,8 @@ pub enum Status {
 enum Msg {
     Known(Known),
     Face(String, faces::Picture),
+    /// the way in, for more questions
+    Client(Arc<client::Client>),
     Done(Status),
 }
 
@@ -134,11 +145,22 @@ pub struct Forge {
     /// the history (its newest commit and length) last asked about, and when
     asked: Option<((Option<Oid>, usize), Instant)>,
     again: bool,
+    git_dir: PathBuf,
+    /// the pull request of commits that came in by a merge commit
+    members: HashMap<Oid, u64>,
+    finding: Option<Receiver<HashMap<Oid, u64>>>,
+    /// the branches they were found for, and whether to find them again
+    tips: u64,
+    find_again: bool,
+    client: Option<Arc<client::Client>>,
+    /// commits the site was asked about one by one: number and title
+    singles: HashMap<Oid, Single>,
+    asking: Option<(Oid, Receiver<Single>)>,
 }
 
 impl Forge {
     /// Reads what was kept about the repository; asks nothing yet.
-    pub fn new(remotes: &[(String, String)], workdir: PathBuf) -> Self {
+    pub fn new(remotes: &[(String, String)], workdir: PathBuf, git_dir: PathBuf) -> Self {
         let mut remote = remote::pick(remotes);
         // screenshots and tests: ask this address instead of the real site
         if let (Some(r), Ok(at)) = (&mut remote, std::env::var("GRAPHITE_FORGE"))
@@ -148,21 +170,55 @@ impl Forge {
         }
         let known = remote.as_ref().and_then(|r| read_known(&r.cache_name())).unwrap_or_default();
         let account = remote.as_ref().and_then(|r| accounts().remove(&r.host)).unwrap_or_default();
-        let mut f = Self { remote, status: Status::Idle, saved: account.clone(), account, workdir, known: Known::default(), by_commit: HashMap::new(), by_number: HashMap::new(), rx: None, asked: None, again: false };
+        let mut f = Self {
+            remote,
+            status: Status::Idle,
+            saved: account.clone(),
+            account,
+            workdir,
+            known: Known::default(),
+            by_commit: HashMap::new(),
+            by_number: HashMap::new(),
+            rx: None,
+            asked: None,
+            again: false,
+            git_dir,
+            members: HashMap::new(),
+            finding: None,
+            tips: 0,
+            find_again: true,
+            client: None,
+            singles: HashMap::new(),
+            asking: None,
+        };
         f.learn(known);
         f
     }
 
     fn learn(&mut self, known: Known) {
+        // another merge commit may be known for a pull request's
+        self.find_again |= known.prs != self.known.prs;
         self.by_commit = known.prs.iter().enumerate().filter_map(|(i, p)| Some((prefix(Oid::from_str(&p.commit).ok()?), i))).collect();
         self.by_number = known.prs.iter().enumerate().map(|(i, p)| (p.number, i)).collect();
         self.known = known;
     }
 
-    /// The pull request a commit was merged or squashed from.
+    /// The pull request a commit came in with.
     pub fn link(&self, id: Oid, summary: &str) -> Option<Link> {
+        self.merged_as(id, summary).or_else(|| {
+            let remote = self.remote.as_ref()?;
+            let (number, title) = match self.members.get(&id) {
+                Some(&n) => (n, self.by_number.get(&n).map(|&i| self.known.prs[i].title.clone())),
+                None => self.singles.get(&id)?.clone().map(|(n, t)| (n, Some(t)))?,
+            };
+            Some(Link { number, title, url: remote.pr_url(number), site: remote.kind.label(), inside: true })
+        })
+    }
+
+    /// The pull request a commit was merged or squashed from.
+    fn merged_as(&self, id: Oid, summary: &str) -> Option<Link> {
         let remote = self.remote.as_ref()?;
-        let link = |number: u64, title: Option<String>| Link { number, title, url: remote.pr_url(number), site: remote.kind.label() };
+        let link = |number: u64, title: Option<String>| Link { number, title, url: remote.pr_url(number), site: remote.kind.label(), inside: false };
         if let Some(&i) = self.by_commit.get(&prefix(id)) {
             let p = &self.known.prs[i];
             return Some(link(p.number, Some(p.title.clone())));
@@ -179,18 +235,75 @@ impl Forge {
     }
 
     pub fn busy(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.finding.is_some() || self.asking.is_some()
     }
 
     /// Ask the site again, even if nothing changed here.
     pub fn refresh(&mut self) {
+        self.singles.clear();
         self.again = true;
+    }
+
+    /// The branches, as they are now.
+    pub fn set_tips<'a>(&mut self, tips: impl Iterator<Item = &'a Oid>) {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        // in any order
+        let tips = tips.fold(0u64, |h, id| h.wrapping_add(hasher.hash_one(id)));
+        self.find_again |= tips != self.tips;
+        self.tips = tips;
+    }
+
+    /// Finds, in the background, the commits merged pull requests brought in.
+    fn find_members(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.finding {
+            match rx.try_recv() {
+                Ok(m) => self.members = m,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.finding = None;
+        }
+        let Some(remote) = &self.remote else { return };
+        if !std::mem::take(&mut self.find_again) {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.finding = Some(rx);
+        let (kind, dir, ctx) = (remote.kind, self.git_dir.clone(), ctx.clone());
+        let listed: HashMap<Prefix, u64> = self.by_commit.iter().map(|(&c, &i)| (c, self.known.prs[i].number)).collect();
+        std::thread::spawn(move || {
+            let number = |id: Oid, summary: &str| listed.get(&prefix(id)).copied().or_else(|| kind.number_in(summary).filter(|(_, sure)| *sure).map(|(n, _)| n));
+            if let Ok(m) = members::find(&dir, number) {
+                let _ = tx.send(m);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Asks the site about a commit on show that has no pull request yet, one
+    /// at a time. `spare`: not worth one of the few requests allowed without
+    /// a sign-in.
+    pub fn ask(&mut self, ctx: &egui::Context, id: Oid, spare: bool) {
+        let Some(client) = &self.client else { return };
+        if self.asking.is_some() || self.finding.is_some() || self.singles.contains_key(&id) || (spare && !client.signed_in()) {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.asking = Some((id, rx));
+        let (client, ctx) = (client.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(client.pr_of(id));
+            ctx.request_repaint();
+        });
     }
 
     /// Takes in what arrived, and asks the site when the history changed.
     /// `on`: the user lets graphite connect.
     pub fn update(&mut self, ctx: &egui::Context, on: bool, commits: &[crate::repo::Commit]) {
+        self.find_members(ctx);
         if !on {
+            self.client = None;
             if self.asked.take().is_some() {
                 self.rx = None;
                 self.status = Status::Idle;
@@ -243,10 +356,20 @@ impl Forge {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some((id, rx)) = &self.asking {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                answer => {
+                    self.singles.insert(*id, answer.ok().flatten());
+                    self.asking = None;
+                }
+            }
+        }
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
                 Ok(Msg::Known(k)) => self.learn(k),
                 Ok(Msg::Face(email, picture)) => faces::add(ctx, email, picture),
+                Ok(Msg::Client(c)) => self.client = Some(c),
                 Ok(Msg::Done(s)) => {
                     self.status = s;
                     self.rx = None;
@@ -325,7 +448,7 @@ mod tests {
     use super::*;
 
     fn forge(url: &str, known: Known) -> Forge {
-        let mut f = Forge { remote: Remote::parse(url), status: Status::Idle, account: Account::default(), saved: Account::default(), workdir: PathBuf::new(), known: Known::default(), by_commit: HashMap::new(), by_number: HashMap::new(), rx: None, asked: None, again: false };
+        let mut f = Forge::new(&[("origin".into(), url.into())], PathBuf::new(), PathBuf::new());
         assert!(f.remote.is_some());
         f.learn(known);
         f
@@ -354,5 +477,14 @@ mod tests {
         assert_eq!(f.link(a, "Merge pull request #4 from o/x").unwrap().number, 4);
         // newer than the list
         assert_eq!(f.link(a, "Fix it (#10)").unwrap().number, 10);
+
+        // a commit inside one; what the commit itself was merged as goes first
+        let mut f = f;
+        f.members = HashMap::from([(a, 3), (b, 3)]);
+        f.singles = HashMap::from([(Oid::ZERO_SHA1, Some((5, "Open".into())))]);
+        let l = f.link(a, "Fix it (#4)").unwrap();
+        assert_eq!((l.number, l.title.as_deref(), l.inside), (3, Some("Title 3"), true));
+        assert_eq!(f.link(b, "x").map(|l| (l.number, l.inside)), Some((9, false)));
+        assert_eq!(f.link(Oid::ZERO_SHA1, "x").unwrap().title.as_deref(), Some("Open"));
     }
 }

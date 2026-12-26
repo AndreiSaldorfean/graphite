@@ -594,7 +594,7 @@ impl State {
         let analyses = Analyses::new(repo.git_dir());
         let review = crate::review::Review::new(repo.git_dir());
         let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
-        let forge = crate::forge::Forge::new(&repo.remotes(), repo_workdir.clone());
+        let forge = crate::forge::Forge::new(&repo.remotes(), repo_workdir.clone(), repo.git_dir());
         State {
             repo,
             branch: String::new(),
@@ -695,6 +695,7 @@ impl State {
             let input: Vec<_> = self.commits.iter().map(|c| (c.id, c.parents.clone())).collect();
             self.rows = graph::layout(&input);
             self.refs = self.repo.refs()?;
+            self.forge.set_tips(self.refs.keys());
             self.stashes = self.repo.stashes()?;
             self.status = self.repo.status()?;
             self.branch = self.repo.head_name();
@@ -1395,6 +1396,10 @@ impl State {
                     continue;
                 }
                 Request::Save => self.save(),
+                Request::ShowCommit(id) => {
+                    self.show_in_history(id);
+                    return;
+                }
                 Request::ToggleSpecial => {
                     self.settings.special_chars = !self.settings.special_chars;
                     Ok(())
@@ -1672,6 +1677,18 @@ impl State {
             let ctx = ctx.clone();
             if let Some(b) = self.blames.get(key, || d.analysed_text(side), move || ctx.request_repaint()) {
                 d.blame[side] = Some(b);
+            }
+        }
+        // the pull requests of the lines the cursor and the pointer are on
+        d.blame_prs.clear();
+        for o in d.blamed() {
+            let Ok(id) = Oid::from_str(&o.id) else { continue };
+            match self.forge.link(id, &o.summary) {
+                Some(pr) => {
+                    d.blame_prs.insert(id, pr);
+                }
+                None if !o.uncommitted() => self.forge.ask(ctx, id, true),
+                None => {}
             }
         }
     }

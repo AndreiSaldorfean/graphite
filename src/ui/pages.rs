@@ -241,6 +241,9 @@ impl State {
         let info = self.repo.commit(id);
         let (author, email, time) = info.as_ref().map_or_else(Default::default, |i| (i.author.clone(), i.email.clone(), i.time));
         let pr = info.as_ref().filter(|_| stash.is_none()).and_then(|i| self.forge.link(id, &i.summary));
+        if pr.is_none() && stash.is_none() {
+            self.forge.ask(ui.ctx(), id, false);
+        }
         let title = match (&stash, info) {
             (Some((_, message)), _) => message.clone(),
             (None, Some(i)) => i.summary,

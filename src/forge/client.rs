@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ pub struct Job {
     pub known: Known,
 }
 
-struct Client {
+pub struct Client {
     agent: ureq::Agent,
     remote: Remote,
     auth: Auth,
@@ -72,13 +73,14 @@ impl Job {
             }
         }
         let (client, how) = match self.connect() {
-            Ok(c) => c,
+            Ok((c, how)) => (Arc::new(c), how),
             Err(status) => {
                 send(Msg::Done(status));
                 return;
             }
         };
-        let signed_in = client.auth != Auth::None;
+        send(Msg::Client(client.clone()));
+        let signed_in = client.signed_in();
         let limit = |(yes, no): (usize, usize)| if signed_in { yes } else { no };
         let result = client.list_prs(&mut self.known, limit(PR_PAGES));
         if !send(Msg::Known(self.known.clone())) {
@@ -245,6 +247,30 @@ impl Client {
             401 | 403 | 404 => Err(Error::Refused),
             n => Err(Error::Other(format!("HTTP status {n}"))),
         }
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.auth != Auth::None
+    }
+
+    /// The pull request that has this commit, merged ones first: its number
+    /// and title. None also when the site can't tell (Bitbucket Cloud only
+    /// does with its "Pull Request Commit Links" app).
+    pub fn pr_of(&self, id: Oid) -> Option<(u64, String)> {
+        let base = self.remote.api_repo();
+        let v = match self.remote.kind {
+            Kind::GitHub => self.get(&format!("{base}/commits/{id}/pulls")),
+            Kind::BitbucketCloud => self.get(&format!("{base}/commit/{id}/pullrequests")),
+            Kind::BitbucketServer => self.get(&format!("{base}/commits/{id}/pull-requests")),
+        }
+        .ok()?;
+        let list = v.as_array().or_else(|| v["values"].as_array())?;
+        // GitHub also names pull requests of forks
+        let here = |p: &&Value| p["base"]["repo"]["full_name"].as_str().is_none_or(|n| n.eq_ignore_ascii_case(&self.remote.name()));
+        let merged = |p: &&Value| p["merged_at"].is_string() || p["state"] == "MERGED";
+        let p = list.iter().filter(here).find(merged).or_else(|| list.iter().find(here))?;
+        let number = if self.remote.kind == Kind::GitHub { &p["number"] } else { &p["id"] };
+        Some((number.as_u64()?, p["title"].as_str().unwrap_or_default().to_string()))
     }
 
     /// Reads the merged pull requests, latest first, until they're all known.
@@ -522,6 +548,25 @@ mod tests {
         assert_eq!(face("12+dee@users.noreply.github.com"), Some(Some(format!("{at}/pictures/u/12?s=128"))));
         assert_eq!(face("bot@x"), Some(None)); // no account: not asked again for a week
         assert_eq!(face("local@x"), None); // not pushed: asked again next time
+    }
+
+    #[test]
+    fn one_commit() {
+        let (a, b) = (id('a'), id('b'));
+        let path = |p: String| -> &'static str { Box::leak(p.into_boxed_str()) };
+        let pr = |n: u64, repo: &str, merged: Value| json!({"number": n, "title": format!("T{n}"), "merged_at": merged, "base": {"repo": {"full_name": repo}}});
+        let (at, _) = site(vec![
+            (path(format!("/repos/o/r/commits/{a}/pulls")), json!([pr(1, "fork/r", json!("x")), pr(2, "O/r", Value::Null), pr(3, "O/r", json!("x"))])),
+            (path(format!("/repos/o/r/commits/{b}/pulls")), json!([])),
+            (path(format!("/repositories/o/r/commit/{a}/pullrequests")), json!({"values": [{"id": 4, "title": "T4"}]})),
+            (path(format!("/projects/K/repos/r/commits/{a}/pull-requests")), json!({"values": [{"id": 5, "title": "T5", "state": "DECLINED"}, {"id": 6, "title": "T6", "state": "MERGED"}]})),
+        ]);
+        let ask = |url: &str, id: Oid| client(url, &at, Auth::None).pr_of(id).map(|(n, _)| n);
+        assert_eq!(ask("git@github.com:o/r.git", a), Some(3));
+        assert_eq!(ask("git@github.com:o/r.git", b), None);
+        assert_eq!(ask("git@github.com:o/r.git", id('c')), None);
+        assert_eq!(ask("git@bitbucket.org:o/r.git", a), Some(4));
+        assert_eq!(ask("ssh://git@git.corp.com:7999/K/r.git", a), Some(6));
     }
 
     #[test]

@@ -450,20 +450,27 @@ pub fn commit_row(ui: &mut Ui, commit: &crate::repo::Commit, pr: Option<&Link>, 
 }
 
 /// The pull request a commit came in with, "#12": a click opens it. Returns
-/// its width.
+/// its width. Quiet on the commits inside one, so that merges stand out.
 pub fn pr_chip(ui: &Ui, p: &egui::Painter, left_center: Pos2, pr: &Link, commit: git2::Oid) -> f32 {
     let c = Colors::of(ui);
-    let g = p.layout_no_wrap(format!("#{}", pr.number), FontId::proportional(11.5), c.accent_fg);
-    let r = Rect::from_min_size(left_center - Vec2::new(0.0, 8.5), Vec2::new(g.size().x + 14.0, 17.0));
+    let r = Rect::from_min_size(left_center - Vec2::new(0.0, 8.5), Vec2::new(pr_chip_width(p, pr), 17.0));
     let resp = ui.interact(r.intersect(p.clip_rect()), ui.scope_id().with(("pull-request", commit)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let on = resp.hovered();
-    p.rect_filled(r, 8.5, c.accent_fg.gamma_multiply(if on { 0.3 } else { 0.12 }));
-    p.rect_stroke(r, 8.5, Stroke::new(1.0, c.accent_fg.gamma_multiply(if on { 1.0 } else { 0.45 })), egui::StrokeKind::Inside);
-    p.galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, c.accent_fg);
+    let quiet = pr.inside && !on;
+    if !quiet {
+        p.rect_filled(r, 8.5, c.accent_fg.gamma_multiply(if on { 0.3 } else { 0.12 }));
+    }
+    let line = if quiet { c.border } else { c.accent_fg.gamma_multiply(if on { 1.0 } else { 0.45 }) };
+    p.rect_stroke(r, 8.5, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    p.text(r.center(), Align2::CENTER_CENTER, format!("#{}", pr.number), FontId::proportional(11.5), if quiet { c.fg_dim } else { c.accent_fg });
     if resp.on_hover_text(pr.hover_text()).clicked() {
         pr.open(ui.ctx());
     }
     r.width()
+}
+
+pub fn pr_chip_width(p: &egui::Painter, pr: &Link) -> f32 {
+    p.layout_no_wrap(format!("#{}", pr.number), FontId::proportional(11.5), Color32::WHITE).size().x + 14.0
 }
 
 /// Someone's picture, or until there is one their initials on a disc, always

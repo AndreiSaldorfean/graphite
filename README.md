@@ -95,7 +95,10 @@ its task needs on one screen, and is as you left it when you come back:
 - **GitHub and Bitbucket** (Cloud and Data Center): merge and squash commits
   show the pull request they came from, `#12`; click it, in any list of
   commits or over the commit, to open its description and review comments in
-  the browser. Hover it for the title. Authors have their pictures from there.
+  the browser. Hover it for the title. The commits a pull request brought in
+  show its number too, more quietly, and so does inline blame: click it at the
+  end of the line, or right-click any line to open its pull request or show
+  its commit in the History. Authors have their pictures from there.
   The numbers come from the commit messages, even offline, and from the site's
   list of merged pull requests, which also knows reworded commits. Private
   repositories use the sign-in of the GitHub CLI or git's saved password, or
