@@ -42,7 +42,7 @@ All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-26
 
 ### Changed
 - **Pages instead of docked panes.** A bar at the top names them: Changes,
@@ -328,6 +328,7 @@ The first release.
   view.
 - App icon and desktop entry for Linux launchers.
 
+[0.6.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.6.0
 [0.5.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.3.0
