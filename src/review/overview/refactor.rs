@@ -10,11 +10,11 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
     }
     let mut exact = HashMap::<_, [Vec<_>; 2]>::new();
     let mut places = HashMap::<_, [Vec<_>; 2]>::new();
-    let mut index = 0;
+    let mut funcs = Vec::new();
     for s in sources.iter().take_while(|s| !s.outside) {
         for (f, &owner) in s.functions.iter().zip(&s.owners) {
-            let node = index;
-            index += 1;
+            let node = funcs.len();
+            funcs.push(f);
             if f.global {
                 continue;
             }
@@ -48,6 +48,15 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
         let ([a], [b]) = (old.as_slice(), new.as_slice()) else {
             continue;
         };
+        if let (Some(x), Some(y)) = (graph.nodes[*a].item, graph.nodes[*b].item)
+            && x == y
+            && items[x].movement.is_none()
+            && graph.roots[x].len() == 2
+            && let Some(label) = funcs[*a].binding_rename(funcs[*b])
+        {
+            items[x].refactoring = Some(label);
+            items[x].mechanical = true;
+        }
         let unique = |node: usize, kind: &str| {
             let targets: HashSet<_> = graph.nodes[node]
                 .dependencies
@@ -85,6 +94,11 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
             _ => "Possible replacement with edits",
         };
         let label = format!("{action} · {} → {}", a.name, b.name);
+        let changes = if clean {
+            Vec::new()
+        } else {
+            residual(funcs[u], funcs[v], &a.site, &b.site)
+        };
         for (id, other, site) in [(x, y, &b.site), (y, x, &a.site)] {
             let item = &mut items[id];
             if item.movement.is_none() {
@@ -95,6 +109,7 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
                     });
             }
             item.refactoring = Some(label.clone());
+            item.residual = changes.clone();
             if id != other {
                 item.related.push(("Paired definition".into(), site.clone()));
                 edges[id].push(other);
@@ -162,4 +177,38 @@ pub(super) fn classify(sources: &[Source], views: &Views, result: &mut Overview,
             }
         }
     }
+}
+
+// Align definitions after masking only the function name. Keep the original
+// line on each side so every preview can navigate to the unmodified snapshot.
+fn residual(old: &super::Function, new: &super::Function, a: &Location, b: &Location) -> Vec<(Location, String)> {
+    let (Some((ap, asuf)), Some((bp, bsuf))) = (&old.declaration, &new.declaration) else {
+        return vec![];
+    };
+    let (left, right) = (format!("{ap}{}{asuf}", old.name), format!("{bp}{}{bsuf}", new.name));
+    let lines = [left.lines().collect::<Vec<_>>(), right.lines().collect::<Vec<_>>()];
+    let (lhs, rhs) = (format!("{ap}<name>{asuf}"), format!("{bp}<name>{bsuf}"));
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(10))
+        .diff_lines(&lhs, &rhs);
+    diff.iter_all_changes()
+        .filter_map(|change| {
+            let (site, line) = match change.tag() {
+                similar::ChangeTag::Equal => return None,
+                similar::ChangeTag::Delete => (a, change.old_index()?),
+                similar::ChangeTag::Insert => (b, change.new_index()?),
+            };
+            let start = site.start + line;
+            let text = lines[site.side].get(line)?.chars().take(240).collect();
+            Some((
+                Location {
+                    start,
+                    end: start + 1,
+                    ..site.clone()
+                },
+                text,
+            ))
+        })
+        .take(12)
+        .collect()
 }

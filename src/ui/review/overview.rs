@@ -134,16 +134,17 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                     &data.groups
                 };
                 for (g, group) in groups.iter().enumerate() {
-                    if !group.iter().any(|&i| matches(i)) {
+                    let Some(&first_id) = group.iter().find(|&&id| matches(id)) else {
                         continue;
-                    }
-                    let first = &data.items[group[0]];
+                    };
+                    let first = &data.items[first_id];
+                    let count = group.iter().filter(|&&id| matches(id)).count();
                     let linked = g < data.connected;
                     if !workspace.flat {
                         let label = if linked {
-                            format!("{} · {} related", first.title, group.len())
+                            format!("{} · {} related", first.title, count)
                         } else {
-                            format!("{} · {}", first.kind, group.len())
+                            format!("{} · {}", first.kind, count)
                         };
                         ui.add_space(6.);
                         ui.label(RichText::new(label).strong().color(c.accent_fg));
@@ -313,9 +314,19 @@ fn details(ui: &mut Ui, item: &Item, views: &Views, c: &Colors, ops: &mut Vec<Op
             }
         }
     }
+    if !item.residual.is_empty() {
+        ui.strong("Remaining edits");
+        ui.small("Compared after masking the function name. First 12 differing lines.");
+        for (loc, text) in &item.residual {
+            if ui.link(loc.label()).clicked() {
+                ops.push(Op::Source(loc.clone()));
+            }
+            ui.label(RichText::new(text).monospace().color([c.deleted, c.added][loc.side]));
+        }
+    }
     if !item.related.is_empty() || !item.outside.is_empty() {
         ui.separator();
-        ui.strong("Call relationships");
+        ui.strong("Related definitions and calls");
         ui.small("Syntax matches only. Duplicate targets are omitted. Calls through macros and dynamic dispatch may be missing.");
         for (why, loc) in &item.related {
             ui.horizontal_wrapped(|ui| {

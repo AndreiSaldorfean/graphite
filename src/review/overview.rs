@@ -47,6 +47,7 @@ pub struct Item {
     pub outside: Vec<String>,
     pub mechanical: bool,
     pub refactoring: Option<String>,
+    pub residual: Vec<(Location, String)>,
 }
 
 impl Item {
@@ -440,8 +441,7 @@ fn unchanged_callers(
             return TreeWalkResult::Abort;
         }
         for f in &mut fs {
-            f.body = String::new();
-            f.declaration = None;
+            f.discard_pairing_data();
         }
         let owners = vec![None; fs.len()];
         let functions = Arc::new(fs);
@@ -685,6 +685,10 @@ mod tests {
             for name in ["before", "after"] {
                 let item = d.items.iter().find(|i| i.title == name).unwrap();
                 assert_eq!(item.mechanical, clean);
+                assert_eq!(item.residual.is_empty(), clean);
+                if !clean {
+                    assert!(item.residual.iter().any(|(l, t)| l.side == 1 && t.contains("n+2")));
+                }
                 assert!(item.refactoring.as_ref().unwrap().contains("before → after"));
             }
             assert!(!d.items.iter().find(|i| i.title == "caller").unwrap().mechanical);
@@ -763,5 +767,28 @@ mod tests {
             false,
         );
         assert!(d.items.iter().any(|i| i.kind == "Possible inline"));
+    }
+
+    #[test]
+    fn distinguishes_binding_renames_from_literal_and_logic_edits() {
+        for (path, a, b) in [
+            ("a.rs", "fn value(x:i32)->i32{x+1}\n", "fn value(y:i32)->i32{y+1}\n"),
+            (
+                "a.c",
+                "int value(){int x=4;return x+1;}\n",
+                "int value(){int y=4;return y+1;}\n",
+            ),
+        ] {
+            let d = analyze(&[(path, a)], &[(path, b)], false);
+            assert!(d.items[0].refactoring.as_deref().unwrap().contains("x → y"));
+            let d = analyze(&[(path, a)], &[(path, &b.replace("+1", "+2"))], false);
+            assert!(!d.items[0].mechanical);
+        }
+        let d = analyze(
+            &[("a.rs", "fn f(x:i32){emit(x,\"x\");}\n")],
+            &[("a.rs", "fn f(y:i32){emit(y,\"y\");}\n")],
+            false,
+        );
+        assert!(d.items[0].refactoring.is_none());
     }
 }

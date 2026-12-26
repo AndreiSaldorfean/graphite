@@ -18,6 +18,8 @@ pub struct Function {
     pub declaration: Option<(String, String)>,
     pub body: String,
     locals: std::collections::HashSet<String>,
+    offset: usize,
+    identifiers: Vec<(std::ops::Range<usize>, bool)>,
 }
 
 pub fn supported(path: &str) -> bool {
@@ -135,7 +137,57 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
             body.utf8_text(src).ok()?.into()
         },
         locals: Default::default(),
+        offset: start,
+        identifiers: vec![],
     })
+}
+
+impl Function {
+    pub fn discard_pairing_data(&mut self) {
+        self.identifiers = Vec::new();
+        self.declaration = None;
+        self.body = String::new();
+    }
+
+    /// Check identifier positions in the syntax tree as well as every byte
+    /// between them. A literal or comment containing the same spelling is
+    /// never erased by a textual substitution.
+    pub fn binding_rename(&self, other: &Self) -> Option<String> {
+        if self.qualified != other.qualified || self.identifiers.len() != other.identifiers.len() {
+            return None;
+        }
+        let full = |f: &Self| {
+            let (a, b) = f.declaration.as_ref()?;
+            Some(format!("{a}{}{b}", f.name))
+        };
+        let (old, new) = (full(self)?, full(other)?);
+        let mut ids = self.identifiers.iter().rev().zip(other.identifiers.iter().rev());
+        let (mut i, mut j) = (0, 0);
+        let mut pair = None;
+        let mut unchanged = std::collections::HashSet::new();
+        for ((a, decl), (b, decl2)) in &mut ids {
+            if decl != decl2 || old.get(i..a.start)? != new.get(j..b.start)? {
+                return None;
+            }
+            let (x, y) = (old.get(a.clone())?, new.get(b.clone())?);
+            if x != y {
+                match pair {
+                    None if *decl => pair = Some((x, y)),
+                    Some(p) if p == (x, y) && !decl => {}
+                    _ => return None,
+                }
+            } else {
+                unchanged.insert(x);
+            }
+            i = a.end;
+            j = b.end;
+        }
+        let (x, y) = pair?;
+        if old.get(i..)? != new.get(j..)? || unchanged.contains(x) || unchanged.contains(y) {
+            return None;
+        }
+        Some(format!("Possible binding rename · {x} → {y}"))
+    }
 }
 
 pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
@@ -164,11 +216,15 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
             let name = node.utf8_text(src).ok()?;
             let fun = &mut functions[i];
             let field_is = |key| parent.child_by_field_name(key) == Some(node);
-            if matches!(
+            let binding = matches!(
                 parent.kind(),
                 "parameter" | "parameter_declaration" | "let_declaration" | "init_declarator" | "declaration"
-            ) && (field_is("pattern") || field_is("declarator"))
-            {
+            ) && (field_is("pattern") || field_is("declarator"));
+            if fun.declaration.is_some() {
+                fun.identifiers
+                    .push((node.start_byte() - fun.offset..node.end_byte() - fun.offset, binding));
+            }
+            if binding {
                 fun.locals.insert(name.to_owned());
             } else if !fun.global
                 && !field_is("function")
