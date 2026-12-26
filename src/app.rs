@@ -430,6 +430,7 @@ impl App {
         if let Some(sub) = env("GRAPHITE_REVIEW") {
             state.go(Page::Review);
             state.review.sub = match sub.as_str() {
+                "overview" => crate::review::Sub::Overview,
                 "commits" => crate::review::Sub::Commits,
                 "notes" => crate::review::Sub::Notes,
                 "moves" => crate::review::Sub::Moves,
@@ -1574,6 +1575,11 @@ impl State {
         m.vim = self.settings.vim;
         m.trace = self.settings.file_map_colours;
         m.filters = self.settings.file_map_filters.clone();
+        if self.page == Page::Review && self.review.sub == crate::review::Sub::Moves
+            && let Some(id) = self.review.overview.focus_move.take()
+        {
+            m.reveal_move(id);
+        }
         if let Some(k) = self.map_keys.take() {
             m.press(&k);
         }
@@ -1745,7 +1751,10 @@ impl eframe::App for App {
         if let Some(path) = self.state.switch_repo.take() {
             self.switch_repo(path, &ctx);
         }
-        let busy = self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
+        let overview_busy = self.state.page == Page::Review
+            && self.state.review.sub == crate::review::Sub::Overview
+            && matches!(self.state.review.overview.job, crate::review::overview::Job::Running(..));
+        let busy = overview_busy || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }
@@ -1954,6 +1963,46 @@ mod tests {
         // picking a file goes back to its diff
         s.open(FileSel { source: Source::Commit(head), path: "to.rs".into() });
         assert!(!s.shows_map());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overview_renders_and_drops_stale_evidence() {
+        use crate::review::{Sub, overview::Job};
+        let (dir, mut s) = sample("overview");
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        s.go(Page::Review);
+        s.review.saved.target = "old".into();
+        s.review.refresh(&s.repo);
+        s.review.sub = Sub::Overview;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            s.analyses.poll();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 760.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| s.review_ui(ui, ui.available_rect_before_wrap()));
+            out.textures_delta.clear();
+            if let Job::Ready(data) = &s.review.overview.job {
+                assert_eq!(data.items.len(), 2);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Source changes")));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "overview did not become ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.review.overview.import.text = "earlier snapshot".into();
+        s.review.chat.suggestions.push(crate::review::assistant::Suggested {
+            path: "a.txt".into(), line: 1, side: "new".into(), kind: "task".into(), text: "Check".into(),
+        });
+        assert_eq!(s.review.open_tasks(), 0);
+        git(&dir, &["commit", "-qam", "changed"]);
+        s.review.refresh(&s.repo);
+        assert!(matches!(s.review.overview.job, Job::Idle));
+        assert!(s.review.overview.import.text.is_empty());
+        assert!(s.review.chat.suggestions.is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 

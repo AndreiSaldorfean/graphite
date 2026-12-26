@@ -4,6 +4,8 @@
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
+mod overview;
+
 use crate::app::{Confirm, Page, State};
 use crate::diff::analysis::State as Analysis;
 use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
@@ -25,6 +27,11 @@ const AI: Color32 = Color32::from_rgb(0xc0, 0x8b, 0xfa);
 enum Op {
     Target(String),
     OpenCommit(git2::Oid),
+    Source(crate::review::overview::Location),
+    Move(usize),
+    Explain(String, Vec<crate::review::overview::Location>),
+    Accept(usize, NoteKind),
+    Dismiss(usize),
     File(String),
     StartReview,
     Send,
@@ -43,10 +50,6 @@ fn file_name(path: &str) -> &str {
 
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
-}
-
-fn line_of(segs: &[crate::diff::model::Seg]) -> String {
-    segs.iter().map(|s| s.0.as_str()).collect()
 }
 
 impl State {
@@ -77,6 +80,7 @@ impl State {
             });
         }
         match self.review.sub {
+            Sub::Overview => overview::show(self, ui, body, &c, &mut ops),
             Sub::Commits => self.review_commits(ui, body, &mut ops),
             Sub::Diff => self.review_diff(ui, body, &c, &mut ops),
             Sub::Moves => card(ui, "review-moves", body, |ui| self.file_map_ui(ui)),
@@ -89,7 +93,45 @@ impl State {
         for op in ops {
             match op {
                 Op::Target(t) => self.review.set_target(&self.repo, t),
-                Op::OpenCommit(id) => self.pick_commit(id),
+                Op::OpenCommit(id) => {
+                    self.review.sub = Sub::Commits;
+                    self.pick_commit(id);
+                }
+                Op::Source(loc) => {
+                    let Some(v) = self.review.source().and_then(|s| self.analyses.ready(s)) else {continue};
+                    let Some(f) = v.files.iter().find(|f| [f.old_path.as_ref(), f.new_path.as_ref()][loc.side] == Some(&loc.path)) else {continue};
+                    self.review.file = f.new_path.clone().or_else(|| f.old_path.clone());
+                    self.review.pending_jump = None;
+                    self.review.pending_line = (loc.end > 0).then_some((loc.side,loc.start));
+                    self.review.sub = Sub::Diff;
+                }
+                Op::Move(id) => {
+                    self.review.overview.focus_move = Some(id);
+                    self.review.sub = Sub::Moves;
+                }
+                Op::Explain(prompt, evidence) => {
+                    self.review.chat_open = true;
+                    if !self.review.chat.busy() {
+                        self.send_to_assistant(prompt, ctx);
+                        self.review.chat.evidence = evidence;
+                    }
+                }
+                Op::Accept(i, kind) => {
+                    if let Some(s) = self.review.chat.suggestions.get(i)
+                        && let Some(v) = self.review.source().and_then(|s| self.analyses.ready(s))
+                        && let Some((path,line_text)) = s.anchor(v)
+                    {
+                        let s = self.review.chat.suggestions.remove(i);
+                        let (side,line,text) = (s.side(),s.line-1,s.text.trim().to_owned());
+                        if !self.review.notes_in(&path).any(|n| n.side==side && n.line==line && n.text==text && n.kind==kind) {
+                            let id=self.review.add_note(&path,side,line,line_text,kind,Author::Assistant,text);
+                            self.review.jump_to(id);
+                        }
+                    }
+                }
+                Op::Dismiss(i) => {
+                    if i < self.review.chat.suggestions.len() { self.review.chat.suggestions.remove(i); }
+                }
                 Op::File(path) => {
                     self.review.file = Some(path);
                     self.review.sub = Sub::Diff;
@@ -129,30 +171,12 @@ impl State {
         r.chat.send(&self.settings.assistant, workdir, text, &cx, move || ctx.request_repaint());
     }
 
-    /// Puts the notes the assistant asked for on the diff.
     fn poll_assistant(&mut self) {
-        let suggested = self.review.chat.poll();
-        if suggested.is_empty() {
-            return;
-        }
-        let views = self.review.source().and_then(|s| self.analyses.ready(s).cloned());
-        for s in suggested {
-            let Some(f) = self.review.files.iter().find(|f| f.path == s.path || f.path.ends_with(&format!("/{}", s.path))) else { continue };
-            let path = f.path.clone();
-            let side = s.side();
-            let line = s.line.saturating_sub(1);
-            let text = views
-                .as_ref()
-                .and_then(|v| v.find(&path).map(|i| &v.files[i]))
-                .and_then(|f| if side == 0 { f.old_lines.get(line) } else { f.new_lines.get(line) })
-                .map(|segs| line_of(segs))
-                .unwrap_or_default();
-            let note = s.text.trim().to_string();
-            // asking again shouldn't pile up the same notes
-            if self.review.notes_in(&path).any(|n| n.side == side && n.line == line && n.text == note) {
-                continue;
+        let chat = &mut self.review.chat;
+        for s in chat.poll() {
+            if !chat.suggestions.contains(&s) {
+                chat.suggestions.push(s);
             }
-            self.review.add_note(&path, side, line, text, s.kind(), Author::Assistant, note);
         }
     }
 
@@ -183,6 +207,7 @@ impl State {
                 let r = &mut self.review;
                 let notes = r.saved.notes.len();
                 let tabs = [
+                    (Sub::Overview, "Overview".to_owned(), "Review related changes, callers and test evidence"),
                     (Sub::Commits, format!("Commits  {}", r.total_commits), "What the branch adds, commit by commit"),
                     (Sub::Diff, format!("Diff  {}", r.files.len()), "Everything it changes, file by file"),
                     (Sub::Moves, moves, "Where code moved, over the whole branch as one squashed commit: also from one commit to another"),
@@ -965,6 +990,29 @@ impl State {
                     ui.label(RichText::new(who).strong().color(color));
                 });
                 markdown(ui, &m.text, c);
+                for (i,loc) in m.evidence.iter().enumerate() {
+                    let tag = format!("[E{}]",i+1);
+                    if m.text.contains(&tag) && ui.link(format!("{tag} {}",loc.label())).clicked() {
+                        ops.push(Op::Source(loc.clone()));
+                    }
+                }
+            }
+            let views = self.review.source().and_then(|s| self.analyses.ready(s));
+            for (i,s) in self.review.chat.suggestions.iter().enumerate() {
+                ui.separator();
+                ui.label(&s.text);
+                if let Some(v) = views {
+                    if s.anchor(v).is_some() {
+                        let loc=crate::review::overview::Location {path:s.path.clone(), side:s.side(),start:s.line-1,end:s.line};
+                        if ui.link(loc.label()).clicked() {ops.push(Op::Source(loc));}
+                        if s.kind()==NoteKind::Task {ui.small("Suggested task · requires your approval");}
+                        ui.horizontal_wrapped(|ui|{
+                            if ui.small_button("Add comment").clicked(){ops.push(Op::Accept(i,NoteKind::Comment));}
+                            if ui.small_button("Create task").clicked(){ops.push(Op::Accept(i,NoteKind::Task));}
+                        });
+                    } else {ui.small("Unverified location · kept in chat only");}
+                } else {ui.small("Waiting for the diff…");}
+                if ui.small_button("Dismiss").clicked(){ops.push(Op::Dismiss(i));}
             }
             if self.review.chat.busy() {
                 ui.add_space(6.0);

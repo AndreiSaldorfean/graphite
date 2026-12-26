@@ -300,6 +300,16 @@ impl FileMapView {
     }
 
     /// Selects a move: the move view shows it.
+    pub fn reveal_move(&mut self, change: usize) {
+        if self.filters != self.applied {
+            self.refilter();
+        }
+        self.clear_focus();
+        self.select(change);
+        self.reveal = true;
+        self.focus_move = true;
+    }
+
     pub fn select(&mut self, change: usize) {
         if self.map.change(change).is_some() {
             self.selected = Some(change);
