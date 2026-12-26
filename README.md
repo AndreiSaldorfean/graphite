@@ -17,7 +17,7 @@
 
 **graphite** is a fast, native git viewer written in **Rust**: diffs are plain
 line diffs that read like VS Code's, and moved code has its own place, the
-**Code movement** tab: a map of which file each moved function came from
+**Code movement** view: a map of which file each moved function came from
 and went to, and under it the file it left and the file it reached side by
 side, the moved block framed in each and joined by a ribbon, instead of an
 unrelated deletion and insertion. Diffs are plain `git diff` (histogram) and moves are git's own
@@ -33,11 +33,23 @@ staging, unstaging, discarding, editing and amending.
 
 ## 🚀 Features
 
+Everything is on a page of its own, named in the bar at the top. A page has all
+its task needs on one screen, and is as you left it when you come back:
+
+| Page | What's on it |
+| --- | --- |
+| **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them |
+| **History** | the commit graph; pick a commit for its message, files and diff |
+| **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
+| **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
+| **Stashes** | the stashes, each with its files and diff |
+| **Search** | text in the history's changes and messages, each match in its commit |
+
 - Commit graph of all branches; click a commit or a stash to see its changes
 - Side-by-side line diffs from `git diff` (histogram, like VS Code): changed lines that are
-  alike sit side by side with the words that differ marked. Each side's
-  title is the file name in bold, then its folder smaller and dimmer
-  (`frame.c  src/proto`), as in the Code movement tab's cards and files
+  alike sit side by side with the words that differ marked. The file's
+  title is its name in bold, then its folder smaller and dimmer
+  (`frame.c  src/proto`), as in Code movement's cards and files
 - **Local changes**: staged and unstaged files, stage / unstage whole files or
   single changes
 - **Vim keys** in the diff view: motions, counts, operators (`d c y`), insert
@@ -50,8 +62,8 @@ staging, unstaging, discarding, editing and amending.
   staged changes into any commit (Shift+A), like lazygit
 - Select several files, stage or **discard** them together (with a
   confirmation)
-- A VS Code-like look: dark and light themes, list or tree views with file
-  type icons, panes you can move, split and close, and a settings pane
+- Dark and light themes, and list or tree views with file type icons. Drag the
+  gap between two panels to resize them
 
 - **Merge editor** for conflicts from a merge, rebase, cherry-pick or revert:
   Incoming and Current side by side, the editable Result below, one-click
@@ -59,7 +71,7 @@ staging, unstaging, discarding, editing and amending.
   Merge (or Continue / Abort). Start a merge from the graph's menu too.
 - **Remove from a commit**: a file or a single change, kept as a local change
   or deleted for good; later commits are replayed on top
-- **Compare** any two branches, tags or commits (Graph → Compare…, or a
+- **Compare** any two branches, tags or commits (the Compare page, or a
   commit's menu), either since they diverged like GitHub or tree against tree
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
@@ -82,9 +94,9 @@ staging, unstaging, discarding, editing and amending.
   if it would conflict) or **rebase and merge** (the commits replayed on
   the target, which fast-forwards; on conflicts, resolve, Continue and
   Merge… again). Notes stay in `.git/graphite/review/`, never pushed.
-  **Squash view** shows the whole branch as one commit (merge base → head)
-  in the Commit pane and opens it in Code movement, so code cut in one
-  commit and pasted in another shows up as a move.
+  Its **Code movement** tab takes the whole branch as one squashed commit
+  (merge base → head), so code cut in one commit and pasted in another
+  shows up as a move.
 - **AI Review**: connect Claude Code, Codex or any command in Settings, then
   chat with it beside the diff. It reads the changes with git (read-only),
   takes your comments and tasks into account, sums the branch up, and can
@@ -92,12 +104,12 @@ staging, unstaging, discarding, editing and amending.
 - Moved code found whatever the language, within a file or across files,
   wherever git's `--color-moved` sees it (blocks of 20 letters and digits
   or more, indentation may change), also when it changed a little on the
-  way; **⇄ Moved Code** in the graph
-  lists only the commits that move code
+  way; **⇄ Moved Code** in the
+  History lists only the commits that move code
 - **Renamed files** show as one file, `R`, with where they came from after
   the name (`io.c ← rx.c`), in a commit's files as in a comparison
-- **Code movement** (first row of the files of a commit that moves code;
-  the Diff tab itself shows moved code as plain deletions and additions):
+- **Code movement** (the row above the files of a commit, stash or
+  comparison that moves code, and a tab of the Review page; diffs show moved code as plain deletions and additions):
   a file map, the files code left (before) and reached (after) as cards
   listing the moved blocks by function name, a curve from each block's old
   place to its new one. Under the map, the whole old file (left) and new
@@ -117,13 +129,14 @@ staging, unstaging, discarding, editing and amending.
   of the map fades and the move's two rows sit level (the row clicked stays
   where it was). Click a card's file name (or press `f` on a move) to
   compare it with a card on the other side that its moves reach; click an empty spot or press `Esc` to see
-  every file again. Right-click a card for **Open Diff** (that file in the
-  Diff tab) or **Compare with**. **Filters** narrows the map down: hide
+  every file again. Right-click a card for **Open Diff** (that file's
+  diff) or **Compare with**. **Filters** narrows the map down: hide
   moves within a file (only code that went to another file), only moves
   edited on the way, hide blocks under N lines (a lone brace, a
   declaration), or only files and blocks whose names contain some text;
   they're kept with the settings
-- **Repositories**: every git repository under a folder, as a folder tree
+- **Repositories** (click the repository's name in the bar): every git
+  repository under a folder, listed beside the page as a folder tree
   (repositories inside repositories too). Picking one, with a click or by
   moving onto it with `↑ ↓` / `j k`, makes it the working repository at once.
   `graphite <folder>` on a folder that isn't a repository opens it there, e.g.
@@ -144,9 +157,9 @@ Planned: more lazygit favourites. See the
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
-| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in the Diff tab, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a row: its move, its two rows level, the rest faded; click a card's file name: compare it; right-click a card: Open Diff, Compare with |
+| Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in its diff, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a row: its move, its two rows level, the rest faded; click a card's file name: compare it; right-click a card: Open Diff, Compare with |
 | Repositories | `↑ ↓` / `j k` go to (and open) the next repository, `← →` / `h l` fold and unfold, `Enter` folds a folder |
-| Anywhere | `F5` reload, `F11` fullscreen |
+| Anywhere | `Ctrl+1` … `Ctrl+7` go to a page, `Ctrl+O` list the repositories, `F5` reload, `F11` fullscreen |
 
 ---
 
@@ -190,4 +203,6 @@ cargo install --path .          # puts `graphite` on your PATH
 
 MIT, see [LICENSE](LICENSE). File type icons are VS Code's
 [Seti](https://github.com/jesseweed/seti-ui) icon theme (MIT, see
-[assets/seti/LICENSE.txt](assets/seti/LICENSE.txt)).
+[assets/seti/LICENSE.txt](assets/seti/LICENSE.txt)). The interface font is
+[Inter](https://rsms.me/inter/) (OFL, see
+[assets/inter/LICENSE.txt](assets/inter/LICENSE.txt)).

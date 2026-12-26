@@ -75,6 +75,8 @@ pub struct Saved {
 pub enum Sub {
     Commits,
     Diff,
+    /// where code moved, over the whole branch
+    Moves,
     /// every comment and task, to jump to
     Notes,
 }
@@ -182,6 +184,8 @@ pub struct Review {
     pub files: Vec<ChangedFile>,
     /// each changed file's version at the branch head (see `Saved::viewed`)
     pub versions: std::collections::HashMap<String, String>,
+    /// the files in the order the Diff tab lists them
+    pub order: Vec<String>,
     /// the file the Diff tab shows
     pub file: Option<String>,
     pub view: Option<(String, DiffView)>,
@@ -201,6 +205,8 @@ pub struct Review {
     pub filter: Filter,
     /// put the diff's cursor on this note's line once its file is open
     pub pending_jump: Option<u64>,
+    /// or on this (side, line), e.g. where a move ended up
+    pub pending_line: Option<(usize, usize)>,
     /// the squashed commit's message, while the merge dialog is open
     pub merge_message: String,
     /// branch the saved notes belong to, so a checkout loads the right ones
@@ -221,6 +227,7 @@ impl Review {
             behind: 0,
             files: Vec::new(),
             versions: std::collections::HashMap::new(),
+            order: Vec::new(),
             file: None,
             view: None,
             sub: Sub::Diff,
@@ -235,6 +242,7 @@ impl Review {
             start_ai: false,
             filter: Filter::All,
             pending_jump: None,
+            pending_line: None,
             merge_message: String::new(),
             loaded_for: None,
             git_dir,
@@ -290,7 +298,7 @@ impl Review {
     }
 
     /// The usual branch to merge into, when none was picked yet.
-    fn default_target(repo: &Repo, current: &str) -> String {
+    pub fn default_target(repo: &Repo, current: &str) -> String {
         let all = Self::targets(repo, current);
         for want in ["develop", "dev", "main", "master", "origin/develop", "origin/dev", "origin/main", "origin/master"] {
             if all.iter().any(|b| b == want) {

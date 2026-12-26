@@ -1,23 +1,26 @@
-//! The Branch Review pane: the checked-out branch against a target branch,
+//! The Review page: the checked-out branch against a target branch,
 //! as a pull request would show it, with Commits and Diff tabs, inline
 //! comments and tasks on the diff, and an AI review chat beside it.
 
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
-use crate::app::{Comparison, Confirm, Selection, State, Tab};
+use crate::app::{Confirm, Page, State};
 use crate::diff::analysis::State as Analysis;
 use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
 use crate::review::assistant::{self, Role};
 use crate::review::{Author, Draft, Filter, NoteKind, Sub};
+use crate::ui::pages::{FileBar, file_bar, pane_title};
 use crate::ui::panes::placeholder;
-use crate::ui::theme::Colors;
+use crate::ui::layout::{self, Part, card, split};
+use crate::ui::theme::{Colors, bold};
 use crate::ui::widgets::{self, FileRow, Icon, file_row, paint_icon};
 
+// marks on dark; chips darken them in the light theme
 const TASK: Color32 = Color32::from_rgb(0xe5, 0xa5, 0x4b);
 const COMMENT: Color32 = Color32::from_rgb(0x4d, 0xaa, 0xfc);
 const AI: Color32 = Color32::from_rgb(0xc0, 0x8b, 0xfa);
 
-/// Something the pane's widgets asked for, done once they're drawn.
+/// Something the page's widgets asked for, done once they're drawn.
 enum Op {
     Target(String),
     OpenCommit(git2::Oid),
@@ -31,8 +34,6 @@ enum Op {
     Jump(u64),
     /// mark a file reviewed or not
     Viewed(String, bool),
-    /// the whole branch as one squashed commit, in the Code movement tab
-    Squash,
 }
 
 fn file_name(path: &str) -> &str {
@@ -48,7 +49,7 @@ fn line_of(segs: &[crate::diff::model::Seg]) -> String {
 }
 
 impl State {
-    pub fn review_ui(&mut self, ui: &mut Ui) {
+    pub fn review_ui(&mut self, ui: &mut Ui, rect: egui::Rect) {
         if self.review.stale {
             self.review.stale = false;
             self.review.refresh(&self.repo);
@@ -60,24 +61,25 @@ impl State {
             ops.push(Op::StartReview);
         }
 
-        self.review_header(ui, &c, &mut ops);
+        let [head, mut body] = layout::strip(rect, 68.0);
+        card(ui, "review-head", head, |ui| self.review_header(ui, &c, &mut ops));
         if let Some(e) = self.review.error.clone() {
-            placeholder(ui, &e);
+            card(ui, "review-error", body, |ui| placeholder(ui, &e));
             self.review_ops(ops, ui.ctx());
             return;
         }
         if self.review.chat_open {
-            egui::Panel::right("review-chat")
-                .resizable(true)
-                .default_size(380.0)
-                .size_range(260.0..=900.0)
-                .frame(egui::Frame::NONE.fill(c.sidebar_bg).inner_margin(Margin::same(10)))
-                .show(ui, |ui| self.chat_ui(ui, &c, &mut ops));
+            let [left, chat] = split(ui, &mut self.sizes, "review-chat", body, Part::Right, 380.0, 260.0..=900.0);
+            body = left;
+            card(ui, "review-chat", chat, |ui| {
+                egui::Frame::NONE.inner_margin(Margin::same(12)).show(ui, |ui| self.chat_ui(ui, &c, &mut ops));
+            });
         }
         match self.review.sub {
-            Sub::Commits => self.review_commits(ui, &c, &mut ops),
-            Sub::Diff => self.review_diff(ui, &c, &mut ops),
-            Sub::Notes => self.review_notes(ui, &c, &mut ops),
+            Sub::Commits => self.review_commits(ui, body, &c, &mut ops),
+            Sub::Diff => self.review_diff(ui, body, &c, &mut ops),
+            Sub::Moves => card(ui, "review-moves", body, |ui| self.file_map_ui(ui)),
+            Sub::Notes => card(ui, "review-notes", body, |ui| self.review_notes(ui, &c, &mut ops)),
         }
         self.review_ops(ops, ui.ctx());
     }
@@ -86,13 +88,7 @@ impl State {
         for op in ops {
             match op {
                 Op::Target(t) => self.review.set_target(&self.repo, t),
-                Op::OpenCommit(id) => {
-                    self.select(Selection::Commit(id));
-                    if self.commit != Some(id) {
-                        self.select_commit_files(id);
-                    }
-                    self.show = Some(Tab::Commit);
-                }
+                Op::OpenCommit(id) => self.pick_commit(id),
                 Op::File(path) => {
                     self.review.file = Some(path);
                     self.review.sub = Sub::Diff;
@@ -117,20 +113,7 @@ impl State {
                     self.review.merge_message = crate::review::squash_message(&self.review.branch, &self.review.commits);
                     self.confirm = Some(Confirm::MergeReview { branch: self.review.branch.clone(), target: self.review.target.clone() });
                 }
-                Op::Squash => self.squash_view(),
             }
-        }
-    }
-
-    /// Shows the branch as if its commits were squashed into one: the
-    /// merge base against the head, in the Commit pane and in Code
-    /// movement, where moves between commits show up as moves.
-    fn squash_view(&mut self) {
-        let r = &self.review;
-        let (Some(base), Some(head)) = (r.base, r.head) else { return };
-        self.start_compare(Comparison { old: base, new: head, old_name: r.target.clone(), new_name: r.branch.clone(), since_base: true });
-        if self.compare.as_ref().is_some_and(|c| c.old == base && c.new == head) {
-            self.open_file_map();
         }
     }
 
@@ -175,24 +158,37 @@ impl State {
     // ------------------------------------------------------------ header
 
     fn review_header(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        ui.spacing_mut().item_spacing.y = 4.0;
         let open_tasks = self.review.open_tasks();
         let ai_ready = self.settings.assistant.ready();
         let busy = self.review.chat.busy();
         let branch = self.review.branch.clone();
-        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 10, top: 6, bottom: 6 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 10, top: 10, bottom: 6 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 // branch → target
                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 paint_icon(ui.painter(), ir, Icon::Branch, c.fg_dim);
-                chip(ui, &branch, c.accent, c);
+                chip(ui, &branch, c.accent_fg, c);
                 ui.label(RichText::new("→").color(c.fg_dim)).on_hover_text("would be merged into");
                 self.target_picker(ui, ops);
                 ui.add_space(12.0);
+                // counted over the whole branch, as if it were one commit
+                let ctx = ui.ctx().clone();
+                let moves = match self.review.source().map(|s| self.analyses.get(s, move || ctx.request_repaint())) {
+                    Some(Analysis::Ready(v)) => format!("Code movement  {}", v.move_count()),
+                    _ => "Code movement".into(),
+                };
                 let r = &mut self.review;
                 let notes = r.saved.notes.len();
-                for (sub, label) in [(Sub::Commits, format!("Commits  {}", r.total_commits)), (Sub::Diff, format!("Diff  {}", r.files.len())), (Sub::Notes, format!("Notes  {notes}"))] {
-                    if tab_button(ui, &label, r.sub == sub, c).clicked() {
+                let tabs = [
+                    (Sub::Commits, format!("Commits  {}", r.total_commits), "What the branch adds, commit by commit"),
+                    (Sub::Diff, format!("Diff  {}", r.files.len()), "Everything it changes, file by file"),
+                    (Sub::Moves, moves, "Where code moved, over the whole branch as one squashed commit: also from one commit to another"),
+                    (Sub::Notes, format!("Notes  {notes}"), "Every comment and task"),
+                ];
+                for (sub, label, tip) in tabs {
+                    if tab_button(ui, &label, r.sub == sub, c).on_hover_text(tip).clicked() {
                         r.sub = sub;
                     }
                 }
@@ -212,7 +208,7 @@ impl State {
                     } else {
                         let resp = ui.add(egui::Button::new(RichText::new("✦ AI Review").color(c.fg_dim)).frame(false)).on_hover_text("Connect Claude Code, Codex or another assistant in Settings → AI Review");
                         if resp.clicked() {
-                            self.show = Some(Tab::Settings);
+                            self.go(Page::Settings);
                         }
                     }
                     let local_target = self.repo.resolve(&format!("refs/heads/{}", self.review.target)).is_ok();
@@ -228,15 +224,6 @@ impl State {
                     };
                     if ui.add_enabled(can_merge, egui::Button::new("Merge…")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
                         ops.push(Op::Merge);
-                    }
-                    let can_squash = self.review.total_commits > 0 && self.review.base.is_some();
-                    let tip = if can_squash {
-                        "Show the whole branch as one squashed commit in Code movement, to catch code moved from one commit to another"
-                    } else {
-                        "Nothing to squash"
-                    };
-                    if ui.add_enabled(can_squash, egui::Button::new("Squash view")).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                        ops.push(Op::Squash);
                     }
                     if open_tasks > 0 {
                         let text = format!("{open_tasks} open task{}", if open_tasks == 1 { "" } else { "s" });
@@ -271,8 +258,6 @@ impl State {
                 ui.label(RichText::new(info.join("  ·  ")).small().color(c.fg_dim));
             }
         });
-        let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(line, 0.0, c.border);
     }
 
     fn target_picker(&mut self, ui: &mut Ui, ops: &mut Vec<Op>) {
@@ -302,7 +287,31 @@ impl State {
 
     // ------------------------------------------------------------ commits
 
-    fn review_commits(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+    /// What the branch adds: a table, or beside the commit picked in it.
+    fn review_commits(&mut self, ui: &mut Ui, rect: egui::Rect, c: &Colors, ops: &mut Vec<Op>) {
+        // the branch may have been rewritten since
+        if self.commit.is_some_and(|id| !self.review.commits.iter().any(|(x, _)| x.id == id)) {
+            self.close_commit();
+        }
+        let Some(picked) = self.commit else {
+            card(ui, "review-commits", rect, |ui| self.commits_table(ui, c, ops));
+            return;
+        };
+        self.commit_page(ui, rect, "review", |s, ui| {
+            let now = crate::review::now_secs();
+            pane_title(ui, "Commits", |_| {});
+            egui::ScrollArea::vertical().id_salt("review-commit-list").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (commit, _) in &s.review.commits {
+                    if widgets::commit_row(ui, commit, now, commit.id == picked).clicked() {
+                        ops.push(Op::OpenCommit(commit.id));
+                    }
+                }
+            });
+        });
+    }
+
+    fn commits_table(&self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
         let r = &self.review;
         if r.commits.is_empty() {
             placeholder(ui, &format!("{} has no commits that {} doesn't have.", r.branch, r.target));
@@ -312,7 +321,7 @@ impl State {
         egui::ScrollArea::vertical().id_salt("review-commits").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             // column header
-            let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+            let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
             let cols = columns(hr);
             let p = ui.painter_at(hr);
             for (x, label) in [(cols[1], "Commit"), (cols[2], "Title"), (cols[3], "Description"), (cols[4], "Author"), (cols[5], "Date")] {
@@ -320,10 +329,10 @@ impl State {
             }
             p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, c.border));
             for (commit, body) in &r.commits {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
                 let p = ui.painter_at(rect);
                 if resp.hovered() {
-                    p.rect_filled(rect, 0.0, c.list_hover);
+                    p.rect_filled(widgets::row_shape(rect), 6.0, c.list_hover);
                 }
                 let cols = columns(rect);
                 let y = rect.center().y;
@@ -350,82 +359,80 @@ impl State {
 
     // ------------------------------------------------------------ diff
 
-    fn review_diff(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+    fn review_diff(&mut self, ui: &mut Ui, rect: egui::Rect, c: &Colors, ops: &mut Vec<Op>) {
         if self.review.files.is_empty() {
-            placeholder(ui, "No changes between the branch and its merge base.");
+            card(ui, "review-empty", rect, |ui| placeholder(ui, "No changes between the branch and its merge base."));
             return;
         }
-        egui::Panel::left("review-files")
-            .resizable(true)
-            .default_size(240.0)
-            .size_range(140.0..=600.0)
-            .frame(egui::Frame::NONE.fill(c.sidebar_bg))
-            .show(ui, |ui| self.review_files(ui, c, ops));
-        self.review_view(ui, c);
+        let [list, diff] = split(ui, &mut self.sizes, "review-files", rect, Part::Left, 280.0, 180.0..=600.0);
+        card(ui, "review-files", list, |ui| self.review_files(ui, c, ops));
+        card(ui, "review-diff", diff, |ui| {
+            self.review_file_bar(ui, c, ops);
+            self.review_view(ui, c);
+        });
+    }
+
+    /// The open file, with Viewed at hand, and the way to the next one.
+    fn review_file_bar(&self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        let r = &self.review;
+        let Some(path) = r.file.as_deref() else { return };
+        let status = r.files.iter().find(|f| f.path == path).map_or('M', |f| f.status);
+        let at = r.order.iter().position(|p| p == path);
+        let step = file_bar(ui, FileBar { path, status, unsaved: false, at, of: r.order.len() }, |ui| {
+            let mut done = r.is_viewed(path);
+            let text = RichText::new("Viewed").color(if done { c.added } else { c.fg });
+            if ui.checkbox(&mut done, text).on_hover_text("Mark this file as reviewed").changed() {
+                ops.push(Op::Viewed(path.to_string(), done));
+            }
+        });
+        if let Some(p) = step.and_then(|i| r.order.get(i)) {
+            ops.push(Op::File(p.clone()));
+        }
     }
 
     fn review_files(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
-        let r = &self.review;
         let id = Id::unique("review-files-list");
-        let focused = ui.memory(|m| m.has_focus(id));
-        ui.add_space(4.0);
-        let viewed = r.files.iter().filter(|f| r.is_viewed(&f.path)).count();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("   FILES CHANGED  {}", r.files.len())).small().color(c.fg_dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.0);
+        let focused = layout::keyboard_area(ui, id);
+        let tree = self.settings.file_view == crate::settings::FileView::Tree;
+        let mut toggle_view = false;
+        let mut toggles = Vec::new();
+        let mut order: Vec<String> = Vec::new();
+        {
+            let r = &self.review;
+            let viewed = r.files.iter().filter(|f| r.is_viewed(&f.path)).count();
+            pane_title(ui, "Files", |ui| {
+                let (icon, tip) = if tree { (Icon::List, "View as List") } else { (Icon::Tree, "View as Tree") };
+                if widgets::icon_button(ui, icon, tip).clicked() {
+                    toggle_view = true;
+                }
                 let color = if viewed == r.files.len() { c.added } else { c.fg_dim };
                 ui.label(RichText::new(format!("{viewed} / {} viewed", r.files.len())).small().color(color));
             });
-        });
-        ui.add_space(2.0);
-        egui::ScrollArea::vertical().id_salt("review-files-scroll").auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for f in &r.files {
-                let selected = r.file.as_deref() == Some(f.path.as_str());
-                let renamed = f.old_path.as_deref().map(|o| crate::ui::panes::renamed_from(o, &f.path, parent(&f.path)));
-                let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail: renamed.as_deref().unwrap_or(parent(&f.path)), status: f.status, depth: 0, selected, focused, actions: &[], stripe: None });
-                // how many notes, and if a task is open
-                let notes: Vec<_> = r.notes_in(&f.path).collect();
-                if !notes.is_empty() {
-                    let open = notes.iter().any(|n| n.kind == NoteKind::Task && !n.resolved);
-                    let p = ui.painter();
-                    let color = if open { TASK } else { COMMENT };
-                    widgets::tinted_badge(p, egui::pos2(resp.rect.right() - 26.0, resp.rect.center().y), &notes.len().to_string(), color, c);
-                }
-                // the "viewed" box, in the row's left margin
-                let done = r.is_viewed(&f.path);
-                let changed = r.changed_since_viewed(&f.path);
-                let boxr = egui::Rect::from_center_size(egui::pos2(resp.rect.left() + 11.0, resp.rect.center().y), Vec2::splat(12.0));
-                let hit = ui.interact(boxr.expand(3.0), Id::unique(("review-viewed", f.path.as_str())), Sense::click());
-                let tip = if done {
-                    "Reviewed. Click to mark it not reviewed"
-                } else if changed {
-                    "Changed since you reviewed it. Click to mark it reviewed again"
+            egui::ScrollArea::vertical().id_salt("review-files-scroll").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if tree {
+                    let mut files: Vec<&crate::repo::ChangedFile> = r.files.iter().collect();
+                    files.sort_by(|a, b| a.path.cmp(&b.path));
+                    self.files_tree(ui, c, &files, "", 0, focused, id, ops, &mut toggles, &mut order);
                 } else {
-                    "Mark as reviewed (unchecks itself if a later commit changes the file)"
-                };
-                let hit = hit.on_hover_text(tip);
-                let p = ui.painter();
-                if done {
-                    // reviewed files step back, like GitHub's "Viewed"
-                    p.rect_filled(resp.rect, 0.0, c.editor_bg.gamma_multiply(0.45));
-                    p.rect_filled(boxr, 2.0, c.added);
-                    p.line_segment([boxr.left_center() + Vec2::new(2.5, 0.0), boxr.center_bottom() + Vec2::new(-1.0, -3.0)], Stroke::new(1.6, Color32::BLACK));
-                    p.line_segment([boxr.center_bottom() + Vec2::new(-1.0, -3.0), boxr.right_top() + Vec2::new(-2.5, 3.0)], Stroke::new(1.6, Color32::BLACK));
-                } else {
-                    let color = if changed { TASK } else if hit.hovered() || resp.hovered() { c.fg } else { c.fg_dim.gamma_multiply(0.7) };
-                    p.rect_stroke(boxr, 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                    for f in &r.files {
+                        self.review_file_row(ui, c, f, 0, parent(&f.path), focused, id, ops);
+                        order.push(f.path.clone());
+                    }
                 }
-                if hit.clicked() {
-                    ops.push(Op::Viewed(f.path.clone(), !done));
-                } else if resp.clicked() {
-                    ui.memory_mut(|m| m.request_focus(id));
-                    ops.push(Op::File(f.path.clone()));
-                }
+            });
+        }
+        if toggle_view {
+            use crate::settings::FileView;
+            self.settings.file_view = if tree { FileView::List } else { FileView::Tree };
+        }
+        for k in toggles {
+            if !self.collapsed.remove(&k) {
+                self.collapsed.insert(k);
             }
-        });
-        // ↑ / ↓ move between files while the list has the keyboard; Space marks one reviewed
+        }
+        // ↑ / ↓ move between the files shown while the list has the keyboard; Space marks one reviewed
+        let r = &self.review;
         if focused
             && ui.input(|i| i.key_pressed(egui::Key::Space))
             && let Some(p) = r.file.clone()
@@ -434,21 +441,98 @@ impl State {
         }
         if focused {
             let (up, down) = ui.input(|i| (i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)));
-            let at = r.file.as_ref().and_then(|p| r.files.iter().position(|f| &f.path == p));
+            let at = r.file.as_ref().and_then(|p| order.iter().position(|f| f == p));
             let next = match (at, up, down) {
                 (Some(i), true, _) if i > 0 => Some(i - 1),
-                (Some(i), _, true) if i + 1 < r.files.len() => Some(i + 1),
+                (Some(i), _, true) if i + 1 < order.len() => Some(i + 1),
+                (None, _, true) if !order.is_empty() => Some(0),
                 _ => None,
             };
             if let Some(i) = next {
-                ops.push(Op::File(r.files[i].path.clone()));
+                ops.push(Op::File(order[i].clone()));
             }
+        }
+        self.review.order = order;
+    }
+
+    /// The files under folder `dir` (sorted by path): sub-folders first, then files.
+    #[allow(clippy::too_many_arguments)]
+    fn files_tree(&self, ui: &mut Ui, c: &Colors, files: &[&crate::repo::ChangedFile], dir: &str, depth: usize, focused: bool, list: Id, ops: &mut Vec<Op>, toggles: &mut Vec<String>, order: &mut Vec<String>) {
+        let rest = |p: &str| -> String { if dir.is_empty() { p.to_string() } else { p[dir.len() + 1..].to_string() } };
+        let mut subdirs: Vec<String> = files.iter().filter_map(|f| rest(&f.path).split_once('/').map(|(d, _)| d.to_string())).collect();
+        subdirs.dedup();
+        for sub in subdirs {
+            let full = if dir.is_empty() { sub.clone() } else { format!("{dir}/{sub}") };
+            let inside: Vec<&crate::repo::ChangedFile> = files.iter().copied().filter(|f| f.path.starts_with(&format!("{full}/"))).collect();
+            let key = format!("review-files:{full}");
+            let open = !self.collapsed.contains(&key);
+            // all reviewed: the folder says so
+            let done = inside.iter().all(|f| self.review.is_viewed(&f.path));
+            let resp_clicked = widgets::dir_row(ui, &sub, depth, open, if done { Some(c.added) } else { None });
+            if resp_clicked {
+                toggles.push(key);
+            }
+            if open {
+                self.files_tree(ui, c, &inside, &full, depth + 1, focused, list, ops, toggles, order);
+            }
+        }
+        for f in files.iter().filter(|f| !rest(&f.path).contains('/')) {
+            self.review_file_row(ui, c, f, depth, "", focused, list, ops);
+            order.push(f.path.clone());
+        }
+    }
+
+    /// A file of the review: viewed box, name, note count.
+    #[allow(clippy::too_many_arguments)]
+    fn review_file_row(&self, ui: &mut Ui, c: &Colors, f: &crate::repo::ChangedFile, depth: usize, detail: &str, focused: bool, list: Id, ops: &mut Vec<Op>) {
+        let r = &self.review;
+        let selected = r.file.as_deref() == Some(f.path.as_str());
+        let renamed = f.old_path.as_deref().map(|o| crate::ui::panes::renamed_from(o, &f.path, detail));
+        let detail = renamed.as_deref().unwrap_or(detail);
+        let (resp, _) = file_row(ui, FileRow { path: &f.path, name: file_name(&f.path), detail, status: f.status, depth, selected, focused, actions: &[], stripe: None });
+        // how many notes, and if a task is open
+        let notes: Vec<_> = r.notes_in(&f.path).collect();
+        if !notes.is_empty() {
+            let open = notes.iter().any(|n| n.kind == NoteKind::Task && !n.resolved);
+            let color = if open { TASK } else { COMMENT };
+            widgets::tinted_badge(ui.painter(), egui::pos2(resp.rect.right() - 32.0, resp.rect.center().y), &notes.len().to_string(), color, c);
+        }
+        // the "viewed" box, just left of the file icon
+        let done = r.is_viewed(&f.path);
+        let changed = r.changed_since_viewed(&f.path);
+        let x = resp.rect.left() + 17.0 + depth as f32 * 12.0;
+        let boxr = egui::Rect::from_center_size(egui::pos2(x, resp.rect.center().y), Vec2::splat(12.0));
+        let hit = ui.interact(boxr.expand(3.0), Id::unique(("review-viewed", f.path.as_str())), Sense::click());
+        let tip = if done {
+            "Reviewed. Click to mark it not reviewed"
+        } else if changed {
+            "Changed since you reviewed it. Click to mark it reviewed again"
+        } else {
+            "Mark as reviewed (unchecks itself if a later commit changes the file)"
+        };
+        let hit = hit.on_hover_text(tip);
+        let p = ui.painter();
+        if done {
+            // reviewed files step back, like GitHub's "Viewed"
+            p.rect_filled(resp.rect, 0.0, c.panel.gamma_multiply(0.45));
+            p.rect_filled(boxr, 2.0, c.added);
+            p.line_segment([boxr.left_center() + Vec2::new(2.5, 0.0), boxr.center_bottom() + Vec2::new(-1.0, -3.0)], Stroke::new(1.6, Color32::BLACK));
+            p.line_segment([boxr.center_bottom() + Vec2::new(-1.0, -3.0), boxr.right_top() + Vec2::new(-2.5, 3.0)], Stroke::new(1.6, Color32::BLACK));
+        } else {
+            let color = if changed { TASK } else if hit.hovered() || resp.hovered() { c.fg } else { c.fg_dim.gamma_multiply(0.7) };
+            p.rect_stroke(boxr, 2.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+        }
+        if hit.clicked() {
+            ops.push(Op::Viewed(f.path.clone(), !done));
+        } else if resp.clicked() {
+            ui.memory_mut(|m| m.request_focus(list));
+            ops.push(Op::File(f.path.clone()));
         }
     }
 
     fn review_view(&mut self, ui: &mut Ui, c: &Colors) {
         let (Some(source), Some(path)) = (self.review.source(), self.review.file.clone()) else {
-            placeholder(ui, "Pick a file");
+            placeholder(ui, "Pick a file to see its changes.");
             return;
         };
         if self.review.view.as_ref().is_some_and(|(p, _)| *p != path) {
@@ -474,6 +558,7 @@ impl State {
             };
             let mut view = DiffView::new(views, idx, DiffKind::Commit, None);
             view.commentable = true;
+            view.labels = self.review.base.map(|b| [crate::app::merge_base_label(b, &self.review.target), self.review.branch.clone()]);
             let lines = [view.lines(0).to_vec(), view.lines(1).to_vec()];
             self.review.reanchor(&path, [&lines[0], &lines[1]]);
             self.review.view = Some((path.clone(), view));
@@ -499,6 +584,9 @@ impl State {
             && let Some(n) = self.review.saved.notes.iter().find(|n| n.id == id && n.path == path)
         {
             view.goto_line(n.side, n.line);
+        }
+        if let Some((side, line)) = self.review.pending_line.take() {
+            view.goto_line(side, line);
         }
         view.notes = marks;
         view.font_size = self.settings.editor_font_size;
@@ -567,7 +655,7 @@ impl State {
                 .show(ui.ctx(), |ui| {
                     ui.set_clip_rect(clip);
                     egui::Frame::NONE
-                        .fill(c.editor_bg)
+                        .fill(c.raised)
                         .stroke(Stroke::new(1.0, c.border))
                         .corner_radius(CornerRadius::same(6))
                         .shadow(egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(90) })
@@ -876,6 +964,7 @@ impl State {
     // ------------------------------------------------------------ chat
 
     fn chat_ui(&mut self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
+        ui.spacing_mut().item_spacing.y = 4.0;
         let kind = self.settings.assistant.kind.label();
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("✦ AI Review · {kind}")).strong().color(c.fg));
@@ -944,6 +1033,11 @@ fn columns(r: egui::Rect) -> [f32; 6] {
 
 /// A small rounded label.
 fn chip(ui: &mut Ui, text: &str, color: Color32, c: &Colors) -> egui::Response {
+    let color = match color {
+        TASK if !c.dark => c.modified,
+        COMMENT if !c.dark => c.ref_branch,
+        _ => color,
+    };
     let font = FontId::proportional(11.0);
     let g = ui.painter().layout_no_wrap(text.to_string(), font, color);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 12.0, 18.0), Sense::hover());
@@ -959,8 +1053,8 @@ fn avatar(ui: &mut Ui, letter: &str, color: Color32) {
 }
 
 fn tab_button(ui: &mut Ui, label: &str, active: bool, c: &Colors) -> egui::Response {
-    let font = FontId::proportional(13.0);
-    let color = if active { c.fg } else { c.tab_inactive_fg };
+    let font = if active { bold(13.0) } else { FontId::proportional(13.0) };
+    let color = if active { c.fg } else { c.fg_dim };
     let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 26.0), Sense::click());
     if resp.hovered() && !active {

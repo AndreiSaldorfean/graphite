@@ -1,4 +1,4 @@
-//! The Repositories pane's model: the git repositories under a folder, as a
+//! The list of repositories: the git repositories under a folder, as a
 //! tree of folders, found on a background thread.
 //!
 //! A folder is a repository when it holds `.git` (a folder, or a file as in

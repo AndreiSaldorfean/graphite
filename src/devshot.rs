@@ -1,17 +1,18 @@
 //! Scripted screenshots for development: open a commit and file, feed Vim
 //! keys, save the window as a PPM image and quit.
 //!
-//! GRAPHITE_SHOT=out.ppm GRAPHITE_COMMIT=<rev> [GRAPHITE_FILE=<path>] [GRAPHITE_KEYS=']c<C-d>']
-//! [GRAPHITE_FILEMAP=1: open the File map tab of the commit; GRAPHITE_MAP_KEYS=']m]m': keys for it]
+//! GRAPHITE_SHOT=out.ppm [GRAPHITE_SHOW=<page>] [GRAPHITE_COMMIT=<rev>|local] [GRAPHITE_FILE=<path>] [GRAPHITE_KEYS=']c<C-d>']
+//! [GRAPHITE_FILEMAP=1: show the code the commit moves; GRAPHITE_MAP_KEYS=']m]m': keys for it]
 //! [GRAPHITE_MAP_FILTERS=other,edited,min:3,text:foo: its filters]
 //! [GRAPHITE_SPECIAL=1: whitespace and special characters shown]
+//! [GRAPHITE_REPOS=1: the repositories listed beside the page]
 
 use eframe::egui::{self, ViewportCommand};
 
 use crate::diff::view::DiffView;
 
 pub struct Shot {
-    pub commit: String,
+    pub commit: Option<String>,
     pub file: Option<String>,
     keys: Option<String>,
     out: String,
@@ -25,7 +26,7 @@ impl Shot {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Some(Self {
             out: var("GRAPHITE_SHOT")?,
-            commit: var("GRAPHITE_COMMIT").unwrap_or_else(|| "HEAD".into()),
+            commit: var("GRAPHITE_COMMIT"),
             file: var("GRAPHITE_FILE"),
             keys: var("GRAPHITE_KEYS"),
             frames: 0,
@@ -34,7 +35,7 @@ impl Shot {
         })
     }
 
-    pub fn frame(&mut self, ctx: &egui::Context, diff: Option<&mut DiffView>) {
+    pub fn frame(&mut self, ctx: &egui::Context, diff: Option<&mut DiffView>, busy: bool) {
         ctx.request_repaint();
         self.frames += 1;
         match diff {
@@ -46,6 +47,9 @@ impl Shot {
             // keys wait for the diff view; without keys, shoot anyway
             None if self.keys.is_some() => return,
             None => {}
+        }
+        if busy {
+            return;
         }
         // let focus, layout and any re-analysis settle
         let started = *self.started.get_or_insert_with(std::time::Instant::now);

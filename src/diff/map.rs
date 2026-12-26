@@ -1,7 +1,7 @@
 //! The changeset's moved code: blocks of lines that left one place and came
 //! back in another (same file or another one), as `git diff --color-moved`
 //! finds them (see `git`), for any language and without parsing. The data
-//! behind the Code movement tab and its move view.
+//! behind Code movement and its move view.
 
 use super::git::Moved;
 use super::model::FileView;
@@ -67,7 +67,7 @@ pub struct FileMap {
     pub hidden: std::collections::HashSet<usize>,
 }
 
-/// Which moves the Code movement tab shows.
+/// Which moves Code movement shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Filters {

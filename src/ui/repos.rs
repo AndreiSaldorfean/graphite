@@ -1,11 +1,12 @@
-//! The Repositories pane: the git repositories under a folder as a tree, like
+//! The repositories beside a page: the git repositories under a folder as a tree, like
 //! a file explorer. The row under the cursor is the working repository: a
 //! click, or moving with ↑↓ / j k, switches to it at once.
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Align, Align2, EventFilter, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use eframe::egui::{self, Align, Align2, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Ui, Vec2};
 
+use super::pages::pane_title;
 use super::theme::Colors;
 use super::widgets::{self, Icon, icon_button, paint_icon};
 use crate::app::State;
@@ -29,11 +30,20 @@ impl State {
         if std::mem::take(&mut self.repos.focus) {
             ui.memory_mut(|m| m.request_focus(pane));
         }
-        let focused = ui.memory(|m| m.has_focus(pane));
+        let focused = super::layout::keyboard_area(ui, pane);
 
-        // toolbar: the folder searched, up, refresh; then the filter
+        // the folder searched, up, refresh; then the filter
         let mut new_root: Option<PathBuf> = None;
-        egui::Frame::NONE.inner_margin(Margin { left: 10, right: 6, top: 6, bottom: 4 }).show(ui, |ui| {
+        let title = match self.repos.tree.as_ref().map(crate::repos::Node::repo_count) {
+            Some(n) => format!("Repositories  {n}"),
+            None => "Repositories".into(),
+        };
+        pane_title(ui, &title, |ui| {
+            if icon_button(ui, Icon::Close, "Close (Ctrl+O)").clicked() {
+                self.toggle_repos();
+            }
+        });
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Refresh, "Look for repositories again").clicked() {
                     new_root = Some(self.repos.root.clone());
@@ -48,7 +58,7 @@ impl State {
                     new_root = Some(expand_home(self.repos.root_input.trim()));
                 }
             });
-            ui.add_space(2.0);
+            ui.add_space(6.0);
             ui.add(egui::TextEdit::singleline(&mut self.repos.filter).id_salt("repos-filter").hint_text("Filter, e.g. 05 or moved").desired_width(f32::INFINITY));
         });
         if let Some(root) = new_root {
@@ -87,7 +97,6 @@ impl State {
 
         // keyboard: ↑↓ / j k move (and switch), ← → / h l fold, Enter toggles
         if focused {
-            ui.memory_mut(|m| m.set_focus_lock_filter(pane, EventFilter { vertical_arrows: true, horizontal_arrows: true, escape: true, ..Default::default() }));
             let key = |k: egui::Key| ui.input(|i| i.key_pressed(k));
             let (up, down) = (key(egui::Key::ArrowUp) || key(egui::Key::K), key(egui::Key::ArrowDown) || key(egui::Key::J));
             let (left, right) = (key(egui::Key::ArrowLeft) || key(egui::Key::H), key(egui::Key::ArrowRight) || key(egui::Key::L));
@@ -133,11 +142,11 @@ fn repo_row(ui: &mut Ui, r: &Row, cursor: bool, focused: bool, current: bool) ->
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), widgets::ROW_H), Sense::click());
     let p = ui.painter_at(rect);
     if cursor {
-        p.rect_filled(rect, 0.0, if focused { c.list_active } else { c.list_inactive });
+        p.rect_filled(widgets::row_shape(rect), 6.0, if focused { c.list_active } else { c.list_inactive });
     } else if resp.hovered() {
-        p.rect_filled(rect, 0.0, c.list_hover);
+        p.rect_filled(widgets::row_shape(rect), 6.0, c.list_hover);
     }
-    let x = rect.left() + 6.0 + r.depth as f32 * 12.0;
+    let x = rect.left() + 10.0 + r.depth as f32 * 12.0;
     let y = rect.center().y;
     let chevron = Rect::from_center_size(Pos2::new(x + 8.0, y), Vec2::splat(16.0));
     if r.folder {

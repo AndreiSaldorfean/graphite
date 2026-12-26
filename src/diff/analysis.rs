@@ -131,6 +131,11 @@ impl Analyses {
         updated
     }
 
+    /// Whether an analysis is under way.
+    pub fn busy(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.ready.clear();
         self.failed.clear();
@@ -229,7 +234,7 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
 /// `git`) re-paired, so changed lines that are alike sit side by side with
 /// the words that differ marked, and lines with nothing alike on the other
 /// side stand alone (any diff marks the lines carry are dropped). No
-/// labels, no moves (the Code movement tab has those).
+/// labels, no moves (Code movement has those).
 pub fn plain_diff(f: &FileView) -> FileView {
     use super::moved::{ALIKE, Word, likeness, plain, refine, squash, tag_words, word_ops_exact};
     let text = |l: &Vec<Seg>| l.iter().map(|s| s.0.as_str()).collect::<String>();

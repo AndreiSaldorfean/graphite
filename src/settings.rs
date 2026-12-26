@@ -1,4 +1,4 @@
-//! User settings and the saved pane layout, as JSON files under
+//! User settings and the saved panel sizes, as JSON files under
 //! `~/.config/graphite`, plus installed fonts (via fontconfig).
 
 use std::path::PathBuf;
@@ -54,12 +54,12 @@ pub struct Settings {
     pub blame: bool,
     /// the code assistant for AI review
     pub assistant: crate::review::assistant::Config,
-    /// the folder the Repositories pane lists (empty: the current
+    /// the folder the list of repositories looks in (empty: the current
     /// repository's parent folder)
     pub repos_root: String,
     /// the File map gives every move its own colour
     pub file_map_colours: bool,
-    /// which moves the Code movement tab shows
+    /// which moves Code movement shows
     pub file_map_filters: crate::diff::map::Filters,
     /// how the Branch Review merges (the last one picked)
     pub review_merge_method: crate::review::MergeMethod,
@@ -200,9 +200,16 @@ pub fn text_options(s: &Settings, dark: bool) -> TextOptions {
 pub fn apply_fonts(ctx: &egui::Context, s: &Settings) {
     let mut defs = FontDefinitions::default();
     // file type icons, in their own family so text never picks them up
-    use crate::ui::file_icons;
+    use crate::ui::{file_icons, theme};
     defs.font_data.insert(file_icons::FAMILY.into(), FontData::from_static(file_icons::FONT).into());
     defs.families.insert(FontFamily::Name(file_icons::FAMILY.into()), vec![file_icons::FAMILY.into()]);
+    // Inter for the interface: its regular face, and a semibold for titles
+    let title = FontFamily::Name(theme::BOLD.into());
+    let fallbacks = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    defs.font_data.insert("inter".into(), FontData::from_static(include_bytes!("../assets/inter/Inter-Regular.ttf")).into());
+    defs.font_data.insert("inter-semibold".into(), FontData::from_static(include_bytes!("../assets/inter/Inter-SemiBold.ttf")).into());
+    defs.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());
+    defs.families.insert(title.clone(), std::iter::once("inter-semibold".to_string()).chain(fallbacks).collect());
     for (key, family, target) in [("editor", &s.editor_font, FontFamily::Monospace), ("ui", &s.ui_font, FontFamily::Proportional)] {
         if family.is_empty() {
             continue;
@@ -215,6 +222,10 @@ pub fn apply_fonts(ctx: &egui::Context, s: &Settings) {
             data.tweak.coords = VariationCoords::new([("wght", 400.0)]);
         }
         defs.font_data.insert(key.into(), data.into());
+        if target == FontFamily::Proportional {
+            // titles follow the chosen font too
+            defs.families.entry(title.clone()).or_default().insert(0, key.into());
+        }
         defs.families.entry(target).or_default().insert(0, key.into());
     }
     for data in defs.font_data.values_mut() {

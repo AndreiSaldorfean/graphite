@@ -1,6 +1,9 @@
-//! The workbench look: theme colours, painted icons, list widgets, panes.
+//! What the window looks like: pages made of cards, their lists and panes,
+//! theme colours, painted icons.
 
 pub mod file_icons;
+pub mod layout;
+pub mod pages;
 pub mod panes;
 pub mod repos;
 pub mod review;

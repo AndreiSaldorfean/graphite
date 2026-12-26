@@ -7,6 +7,24 @@ All notable changes to graphite are listed here. The format follows
 ## [Unreleased]
 
 ### Changed
+- **Pages instead of docked panes.** A bar at the top names them: Changes,
+  History, Review, Compare, Stashes, Search and Settings (Ctrl+1 to Ctrl+7).
+  Each has all its task needs on one screen and keeps what it showed while
+  you're on another. There are no tabs to open, close, drag or stack any more;
+  drag the gap between two panels to resize them (double-click it to undo).
+  A layout saved by an earlier version is no longer used.
+- **History** shows the graph over the whole window. Pick a commit and the
+  graph moves aside for its message, files and diff; × brings it back.
+- **Compare** has its two pickers on the page instead of in a dialog, and
+  starts with the checked-out branch against its usual target.
+- **Search** opens the first match by itself, with the commit around it.
+- Commits of a review open inside the review.
+- Conflicts open in the merge editor right on the Changes page.
+- A bar over every diff names the file and steps to the previous / next one.
+  It can stage, unstage or discard the file, or mark it viewed in a review.
+- A new look: graphite greys with the logo's violet, panels as rounded cards,
+  the Inter font, author initials, a smoother graph, clearer empty pages.
+  Text colours meet WCAG AA contrast in both themes.
 - Diffs come from plain `git diff`, and moved code from git's
   `--color-moved` (zebra, indentation changes allowed), within a file and
   across files, instead of tree-diff. The diff algorithm is pinned to
@@ -18,31 +36,40 @@ All notable changes to graphite are listed here. The format follows
   before; **⇄ Moved Code** rescans the history once. The tree-diff
   submodule is gone: a plain `git clone` builds.
 
+### Fixed
+- After staging a file, the next one is selected, not the one before it.
+- The Accept buttons of the merge editor no longer show code through them.
+- A review's diff no longer names an unrelated branch that happens to sit at
+  the merge base.
+- The keys of the file lists and of the repositories work: they lost the
+  keyboard right after a click.
+- A long squash message no longer pushes the merge dialog off the window.
+
 ### Added
-- **Code movement** tab. On top, a file map: the files code moved out of
-  (before) and into (after) as cards listing the moved blocks, named by
-  the functions in them (tree-sitter, from the moved lines alone), with a
-  curve from each block's old place to its new one; an edited move has an
-  "edited" pill. Click a row or a curve (or step with `]m` / `[m`) and,
-  under the map, the file the code left (left) and the file it reached
-  (right) sit side by side, whole. Every block that moved between the two
-  is framed on both sides and joined by its own ribbon; the picked one
-  sits level, and clicking another block or ribbon slides the left file to
-  it. Lines that changed on the way are red and green with the words that
-  differ marked. Moves are found on lines, whatever the language, also between
-  files and when the code changed a little on the way. Opens from a
-  **Code movement · N moves** row above the files of a commit that moves
-  code.
-- **Repositories** pane (first in the activity bar): the git repositories
-  under a folder as a tree that folds by folder, with a filter. Click a
-  repository, or move onto it with `↑ ↓` / `j k`, and it becomes the working
-  repository at once: graph, changes and diff all switch to it, and its
-  latest commit opens when it has no local changes. Unsaved edits hold the
-  switch back. The folder is remembered; by default it is the one the
-  current repository is in.
+- **Code movement**, in place of a commit's diff. On top, a file map: the
+  files code moved out of (before) and into (after) as cards listing the moved
+  blocks, named by the functions in them (tree-sitter, from the moved lines
+  alone), with a curve from each block's old place to its new one; an edited
+  move has an "edited" pill. Click a row or a curve (or step with `]m` / `[m`)
+  and, under the map, the file the code left (left) and the file it reached
+  (right) sit side by side, whole. Every block that moved between the two is
+  framed on both sides and joined by its own ribbon; the picked one sits
+  level, and clicking another block or ribbon slides the left file to it.
+  Lines that changed on the way are red and green with the words that differ
+  marked. Moves are found on lines, whatever the language, also between files
+  and when the code changed a little on the way. Opens from a **Code
+  movement** row above the files of a commit, stash or comparison that moves
+  code, and stays open from commit to commit.
+- **Repositories** (click the repository's name in the bar, or Ctrl+O): a list
+  beside the page, with the git repositories under a folder as a tree that
+  folds by folder, with a filter. Click a repository, or move onto it with `↑
+  ↓` / `j k`, and it becomes the working repository at once: the page you are
+  on switches to it, and its latest commit opens if one was open. Unsaved
+  edits hold the switch back. The folder is remembered; by default it is the
+  one the current repository is in.
 - `graphite <folder>` on a folder that isn't a repository but holds some
-  opens its first repository, with the Repositories pane in front.
-- **Branch Review** pane (activity bar): the checked-out branch against a
+  opens its first repository, with the list beside it.
+- **Branch Review** (the Review page): the checked-out branch against a
   target branch you pick (local or remote), from their merge base like a
   pull request. **Commits** lists what the branch adds (hash, title,
   description, author, date; click one to open it); **Diff** has the changed
@@ -63,6 +90,9 @@ All notable changes to graphite are listed here. The format follows
 - A **viewed** checkbox on each file of the review (or Space in the list),
   with a "2 / 13 viewed" count. A file that a later commit changes unchecks
   itself, and its box turns orange until you look at it again.
+- The review's changed files follow the list / tree switch too (button at
+  the top of the file list): folders fold, and turn green once every file
+  in them is viewed.
 - **AI Review**: Settings → AI Review connects Claude Code (`claude -p`, read
   tools only), Codex (`codex exec --sandbox read-only`) or any command
   (prompt on stdin, answer on stdout). Its button opens a chat beside the

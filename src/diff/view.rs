@@ -154,6 +154,9 @@ pub struct DiffView {
     dragging: bool,
     /// inline notes can be added (Branch Review)
     pub commentable: bool,
+    /// what the two sides are called, where the revisions' own names mislead
+    /// (a merge base that is also some branch's tip)
+    pub labels: Option<[String; 2]>,
     /// lines with notes, marked in the gutter
     pub notes: Vec<NoteMark>,
     /// the line whose "+" (add a note) the pointer is on
@@ -260,6 +263,7 @@ impl DiffView {
             clipboard: None,
             dragging: false,
             commentable: false,
+            labels: None,
             notes: Vec::new(),
             hovered_add: None,
             menu_line: None,
@@ -408,15 +412,9 @@ impl DiffView {
         }
     }
 
-    /// The tab title: file name and what is compared.
-    pub fn title(&self) -> String {
-        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        let what = match self.kind {
-            DiffKind::Unstaged => "Unstaged",
-            DiffKind::Staged => "Staged",
-            DiffKind::Commit => self.views.new_label.as_str(),
-        };
-        format!("{name} · {what}{}", if self.dirty() { " ●" } else { "" })
+    /// Where the cursor is: (side, line), as `goto_line` takes it.
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.side, self.cur[self.side].line)
     }
 
     pub fn status(&self) -> Status {
@@ -545,7 +543,7 @@ impl DiffView {
         let cw = ui.fonts_mut(|f| f.glyph_width(&font, 'M'));
         let rh = (self.font_size * 1.45).round();
         let pal = Palette::new(ui.visuals().dark_mode);
-        let (head_h, status_h) = (22.0, 0.0);
+        let (head_h, status_h) = (26.0, 0.0);
         let body = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top() + head_h),
             Pos2::new(rect.right() - RULER, rect.bottom() - status_h),
@@ -1296,13 +1294,17 @@ impl DiffView {
         let view = self.view();
         let head = Rect::from_min_max(rect.min, Pos2::new(rect.right(), m.body.top()));
         painter.rect_filled(head, 0.0, pal.header);
-        // each side: its file's title, then the revision (or why there's
-        // no file), quieter
-        let mut new_rest = format!("· {}", self.views.new_label);
+        let [old_label, new_label] = match &self.labels {
+            Some([old, new]) => [old, new],
+            None => [&self.views.old_label, &self.views.new_label],
+        };
+        // the page names the file; only a rename needs both titles here
+        let renamed = view.old_path != view.new_path && view.old_path.is_some() && view.new_path.is_some();
+        let mut new_rest = new_label.clone();
         if self.dirty() {
             new_rest.push_str("  ● unsaved");
         }
-        let sides = [(&view.old_path, format!("· {}", self.views.old_label), "(new file)"), (&view.new_path, new_rest, "(deleted)")];
+        let sides = [(&view.old_path, old_label.clone(), "(new file)"), (&view.new_path, new_rest, "(deleted)")];
         // which side of git this is: a coloured chip at the right
         let chip = match self.kind {
             DiffKind::Staged => Some(("STAGED  HEAD → index", pal.staged)),
@@ -1325,8 +1327,8 @@ impl DiffView {
             let pos = Pos2::new(m.pane_x(side) + 10.0, head.center().y);
             match path {
                 Some(path) => {
-                    let x = file_title(&p, pos, path, 13.5, pal.fg, pal.header_fg);
-                    p.text(Pos2::new(x + 7.0, pos.y), Align2::LEFT_CENTER, rest, FontId::proportional(12.0), pal.header_fg.gamma_multiply(0.85));
+                    let x = if renamed { file_title(&p, pos, path, 13.0, pal.fg, pal.header_fg) + 10.0 } else { pos.x };
+                    p.text(Pos2::new(x, pos.y), Align2::LEFT_CENTER, rest, FontId::proportional(12.0), pal.header_fg);
                 }
                 None => {
                     p.text(pos, Align2::LEFT_CENTER, *missing, FontId::proportional(12.5), pal.header_fg);
@@ -2065,21 +2067,22 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 
 impl Palette {
     pub(crate) fn new(dark: bool) -> Self {
+        let c = crate::ui::theme::Colors::new(dark);
         if dark {
             Self {
-                bg: Color32::from_rgb(0x1f, 0x1f, 0x1f),
-                fg: Color32::from_rgb(0xcc, 0xcc, 0xcc),
-                header: Color32::from_rgb(0x1f, 0x1f, 0x1f),
-                header_fg: Color32::from_rgb(0xa9, 0xa9, 0xa9),
-                border: Color32::from_rgb(0x2b, 0x2b, 0x2b),
-                line_no: Color32::from_rgb(0x6e, 0x76, 0x81),
+                bg: c.panel,
+                fg: c.fg,
+                header: c.panel,
+                header_fg: c.fg_dim,
+                border: c.border,
+                line_no: Color32::from_rgb(0x7d, 0x86, 0x99),
                 anno: Color32::from_rgb(0x99, 0x99, 0x99),
                 cursor: rgba(0xae, 0xaf, 0xad, 0xa0),
                 cursor_line: rgba(0xff, 0xff, 0xff, 0x0a),
-                del_line: rgba(255, 0, 0, 40),
-                ins_line: rgba(155, 185, 85, 40),
-                del_text: rgba(255, 0, 0, 70),
-                ins_text: rgba(156, 204, 44, 70),
+                del_line: rgba(248, 81, 96, 34),
+                ins_line: rgba(63, 185, 120, 32),
+                del_text: rgba(248, 81, 96, 74),
+                ins_text: rgba(63, 185, 120, 66),
                 // GitLens' trailing blame grey
                 blame: Color32::from_rgb(0x6e, 0x76, 0x81),
                 mov_text: rgba(167, 139, 250, 82),
@@ -2090,9 +2093,9 @@ impl Palette {
                 ruler_ins: rgba(88, 160, 60, 200),
                 ruler_view: rgba(121, 121, 121, 80),
                 button_hover: rgba(128, 128, 128, 64),
-                selection: Color32::from_rgb(0x26, 0x4f, 0x78),
-                staged: Color32::from_rgb(0x81, 0xb8, 0x8b),
-                unstaged: Color32::from_rgb(0xe2, 0xc0, 0x8d),
+                selection: Color32::from_rgb(0x3a, 0x35, 0x70),
+                staged: c.staged(),
+                unstaged: c.unstaged(),
                 note_task: Color32::from_rgb(0xe5, 0xa5, 0x4b),
                 note_comment: Color32::from_rgb(0x4d, 0xaa, 0xfc),
                 del_word: rgba(255, 40, 40, 107),
@@ -2105,19 +2108,19 @@ impl Palette {
             }
         } else {
             Self {
-                bg: Color32::WHITE,
-                fg: Color32::from_rgb(0x1f, 0x1f, 0x1f),
-                header: Color32::WHITE,
-                header_fg: Color32::from_rgb(0x61, 0x61, 0x61),
-                border: Color32::from_rgb(0xe5, 0xe5, 0xe5),
+                bg: c.panel,
+                fg: c.fg,
+                header: c.panel,
+                header_fg: c.fg_dim,
+                border: c.border,
                 line_no: Color32::from_rgb(0x6e, 0x76, 0x81),
                 anno: Color32::from_rgb(0x80, 0x80, 0x80),
                 cursor: rgba(0x00, 0x00, 0x00, 0x70),
                 cursor_line: rgba(0, 0, 0, 0x08),
-                del_line: rgba(255, 0, 0, 30),
-                ins_line: rgba(155, 185, 85, 50),
-                del_text: rgba(255, 0, 0, 60),
-                ins_text: rgba(156, 204, 44, 90),
+                del_line: rgba(224, 49, 66, 26),
+                ins_line: rgba(34, 160, 90, 28),
+                del_text: rgba(224, 49, 66, 60),
+                ins_text: rgba(34, 160, 90, 66),
                 blame: Color32::from_rgb(0x8f, 0x96, 0xa0),
                 mov_text: rgba(124, 58, 237, 50),
                 mov_border: Color32::from_rgb(0x7c, 0x3a, 0xed),
@@ -2127,9 +2130,9 @@ impl Palette {
                 ruler_ins: rgba(88, 140, 60, 200),
                 ruler_view: rgba(100, 100, 100, 60),
                 button_hover: rgba(0, 0, 0, 30),
-                selection: Color32::from_rgb(0xad, 0xd6, 0xff),
-                staged: Color32::from_rgb(0x58, 0x7c, 0x0c),
-                unstaged: Color32::from_rgb(0x89, 0x55, 0x03),
+                selection: Color32::from_rgb(0xcf, 0xc6, 0xff),
+                staged: c.staged(),
+                unstaged: c.unstaged(),
                 note_task: Color32::from_rgb(0xb2, 0x6b, 0x00),
                 note_comment: Color32::from_rgb(0x00, 0x5f, 0xb8),
                 del_word: rgba(255, 0, 0, 80),
@@ -2155,7 +2158,7 @@ impl Palette {
                 "str" => 0xce9178,
                 "esc" => 0xd7ba7d,
                 "num" => 0xb5cea8,
-                "com" => 0x6a9955,
+                "com" => 0x7ca968,
                 "var" | "par" | "prop" | "attr" => 0x9cdcfe,
                 "const" => 0x4fc1ff,
                 "lbl" => 0xc8c8c8,

@@ -1,4 +1,4 @@
-//! The Code movement tab: the files code moves out of (left) and into
+//! Code movement: the files code moves out of (left) and into
 //! (right), as cards listing the moved blocks, each named by its first
 //! telling line and joined by a curve to where it went; below them the
 //! picked move, side by side. Files no code moves in or out of aren't shown.
@@ -210,7 +210,7 @@ fn distance_to_curve(p: Pos2, from: Pos2, to: Pos2) -> f32 {
 /// What the File map asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MapRequest {
-    /// open `path` in the Diff tab at `line` (0-based) of `side` (0 old, 1 new)
+    /// open `path` in its diff at `line` (0-based) of `side` (0 old, 1 new)
     Open { path: String, side: usize, line: usize },
 }
 
@@ -704,7 +704,7 @@ impl FileMapView {
         let Some((key, row)) = self.menu else { return };
         let Some(card) = lay.cards.iter().find(|c| c.key() == key) else { return };
         let name = card.path.rsplit('/').next().unwrap_or(&card.path).to_string();
-        if ui.button(format!("Open Diff of {name}")).on_hover_text("This file's diff in the Diff tab").clicked() {
+        if ui.button(format!("Open Diff of {name}")).on_hover_text("This file's own diff").clicked() {
             // at the clicked row's move, else the card's first
             let side = if key.0 == Side::Old { 0 } else { 1 };
             let line = row.or(card.rows.first().map(|r| r.change)).and_then(|c| self.map.change(c)).map_or(0, |c| if side == 0 { c.old.start } else { c.new.start });
@@ -815,7 +815,7 @@ impl FileMapView {
         }
     }
 
-    /// Asks to open a move's code in the Diff tab: its new place, or its
+    /// Asks to open a move's code in its diff: its new place, or its
     /// old one (`Side::Old`).
     pub fn open(&mut self, change: usize, side: Side) {
         let Some(c) = self.map.change(change) else { return };
@@ -828,7 +828,7 @@ impl FileMapView {
 
     fn draw_title(&self, p: &egui::Painter, rect: Rect, pal: &Palette, right: f32) {
         let y = rect.top() + TITLE_H / 2.0;
-        let title = p.text(Pos2::new(rect.left() + PAD, y), Align2::LEFT_CENTER, "Code movement", FontId::proportional(15.0), pal.fg);
+        let title = p.text(Pos2::new(rect.left() + PAD, y), Align2::LEFT_CENTER, "Code movement", crate::ui::theme::bold(13.5), pal.fg);
         let what = match self.focus {
             Some(pair) => {
                 let name = |k: CardKey| self.map.files.get(k.1).and_then(|f| if k.0 == Side::Old { f.old_path.clone() } else { f.new_path.clone() }).unwrap_or_default();
@@ -897,8 +897,9 @@ impl FileMapView {
             p.add(CubicBezierShape::from_points_stroke(bezier(at(c.from), at(c.to)), false, Color32::TRANSPARENT, Stroke::new(w, color)));
         }
 
-        let card_bg = if pal.dark { Color32::from_rgb(0x25, 0x25, 0x26) } else { Color32::from_rgb(0xf3, 0xf3, 0xf3) };
-        let card_border = if pal.dark { Color32::from_rgb(0x3c, 0x3c, 0x3c) } else { Color32::from_rgb(0xd4, 0xd4, 0xd4) };
+        let theme = crate::ui::theme::Colors::new(pal.dark);
+        let card_bg = theme.raised;
+        let card_border = theme.input_border;
         let selected_fg = if pal.dark { Color32::from_rgb(0xd8, 0xcc, 0xff) } else { Color32::from_rgb(0x5b, 0x21, 0xb6) };
         let moved_fg = if pal.dark { Color32::from_rgb(0xc4, 0xb5, 0xfd) } else { Color32::from_rgb(0x6d, 0x28, 0xd9) };
         let edited_fg = if pal.dark { Color32::from_rgb(0x79, 0xb8, 0xff) } else { Color32::from_rgb(0x09, 0x69, 0xda) };
