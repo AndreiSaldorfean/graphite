@@ -15,8 +15,13 @@ All notable changes to graphite are listed here. The format follows
   A layout saved by an earlier version is no longer used.
 - **History** shows the graph over the whole window. Pick a commit and the
   graph moves aside for its message, files and diff; × brings it back.
-- **Compare** has its two pickers on the page instead of in a dialog, and
-  starts with the checked-out branch against its usual target.
+- **Compare** is laid out like the Review page. Pick From and To on the page
+  instead of in a dialog (it starts with the checked-out branch and its usual
+  target), then turn between **Commits**, **Diff**, **Code movement** and
+  **Raw diff**, the whole patch as text with a Copy patch button. It always
+  shows the plain difference between the two, with the lines added and
+  deleted: the "Since they diverged" mode and the lists of commits ahead and
+  behind are gone. Commits open inside the page, with their files and diff.
 - **Search** opens the first match by itself, with the commit around it.
 - Commits of a review open inside the review.
 - Conflicts open in the merge editor right on the Changes page.

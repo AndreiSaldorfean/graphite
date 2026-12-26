@@ -83,6 +83,7 @@ fn changed_file(d: &git2::DiffDelta) -> ChangedFile {
     }
 }
 
+#[derive(Clone)]
 pub struct ChangedFile {
     pub path: String,
     pub status: char,

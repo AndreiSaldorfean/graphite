@@ -96,11 +96,29 @@ pub enum Confirm {
 pub struct Comparison {
     pub old: Oid,
     pub new: Oid,
-    /// what the user picked (the old side may be the merge base of it)
+    /// what the user picked
     pub old_name: String,
     pub new_name: String,
-    /// old is the merge base (GitHub's base...compare)
-    pub since_base: bool,
+}
+
+impl Comparison {
+    /// The diff of the two, as they are.
+    pub fn source(&self) -> Source {
+        Source::Compare(self.old, self.new)
+    }
+}
+
+/// The Compare page's tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CompareTab {
+    /// what the new side has and the old one doesn't, commit by commit
+    Commits,
+    /// what differs, file by file
+    Diff,
+    /// where code moved between the two
+    Moves,
+    /// the whole patch as text
+    Raw,
 }
 
 /// A file of the selection, and which diff of it to show.
@@ -131,16 +149,23 @@ pub struct State {
     pub compare: Option<Comparison>,
     /// refs may have moved since: compare again when the page is opened
     compare_stale: bool,
-    /// the Compare page's pickers (base, compare), and its base mode
+    /// the Compare page's pickers: from, to
     pub compare_inputs: [String; 2],
-    pub compare_since_base: bool,
+    pub compare_tab: CompareTab,
+    /// its other tabs, as they were left
+    compare_places: HashMap<CompareTab, Place>,
     /// a commit picked with "Select for Compare"
     pub compare_mark: Option<Oid>,
-    /// the comparison's commits: (on the compare side only, on the base side
-    /// only), each with the total count (the lists stop at COMPARE_LOG)
-    pub compare_log: [(Vec<Commit>, usize); 2],
-    /// compared commits opened up to show their files
-    pub compare_open_commits: HashMap<Oid, Vec<ChangedFile>>,
+    /// the commits only the new side has, with their messages' bodies (at
+    /// most COMPARE_LOG), and how many there are
+    pub compare_log: Vec<(Commit, String)>,
+    pub compare_total: usize,
+    /// how many only the old side has
+    pub compare_behind: usize,
+    /// the files that differ
+    pub compare_files: Vec<ChangedFile>,
+    /// the patch as text
+    pub compare_raw: Option<crate::diff::raw::RawDiff>,
     /// merge editors of conflicted files (kept while switching files)
     pub merges: HashMap<String, crate::merge::editor::MergeEditor>,
     /// the conflicted file the Changes page shows, in the merge editor
@@ -369,21 +394,18 @@ impl App {
             }
         }
         if let Some(spec) = env("GRAPHITE_COMPARE") {
-            // "a...b": since their merge base; "a..b": a against b
-            let (old, new, base) = match spec.split_once("...") {
-                Some((a, b)) => (a.to_string(), b.to_string(), true),
-                None => {
-                    let (a, b) = spec.split_once("..").unwrap_or((spec.as_str(), "HEAD"));
-                    (a.to_string(), b.to_string(), false)
-                }
-            };
-            state.compare_revs(&old, &new, base);
-            // and open up this compared commit
-            if let Some(rev) = env("GRAPHITE_COMPARE_OPEN")
-                && let Ok(id) = state.repo.resolve(&rev)
-                && let Ok(files) = state.repo.changed_files(id)
-            {
-                state.compare_open_commits.insert(id, files);
+            let (old, new) = spec.split_once("..").unwrap_or((spec.as_str(), "HEAD"));
+            state.compare_revs(old, new);
+            match env("GRAPHITE_COMPARE_TAB").as_deref() {
+                Some("commits") => state.show_compare_tab(CompareTab::Commits),
+                Some("moves") => state.show_compare_tab(CompareTab::Moves),
+                Some("raw") => state.show_compare_tab(CompareTab::Raw),
+                _ => {}
+            }
+            // and open one of its commits
+            if let Some(id) = env("GRAPHITE_COMPARE_OPEN").and_then(|rev| state.repo.resolve(&rev).ok()) {
+                state.show_compare_tab(CompareTab::Commits);
+                state.pick_commit(id);
             }
         }
         // screenshots: open the selected file at "side:line" (as a search result does)
@@ -579,10 +601,14 @@ impl State {
             compare: None,
             compare_stale: false,
             compare_inputs: [String::new(), String::new()],
-            compare_since_base: true,
+            compare_tab: CompareTab::Diff,
+            compare_places: HashMap::new(),
             compare_mark: None,
-            compare_log: [(Vec::new(), 0), (Vec::new(), 0)],
-            compare_open_commits: HashMap::new(),
+            compare_log: Vec::new(),
+            compare_total: 0,
+            compare_behind: 0,
+            compare_files: Vec::new(),
+            compare_raw: None,
             merges: HashMap::new(),
             merge_path: None,
             operation: None,
@@ -694,43 +720,65 @@ impl State {
         }
     }
 
+    /// Takes down what's on show, to find it that way again.
+    fn leave_place(&mut self) -> Place {
+        // not on screen yet: where it was about to go
+        let goto = self.pending_goto.take().map(|(_, side, line)| (side, line));
+        let cursor = goto.or(self.diff.as_ref().map(|(_, d)| d.cursor()));
+        self.close_diff();
+        Place {
+            commit: self.commit.take(),
+            files: std::mem::take(&mut self.files),
+            file: self.file.take(),
+            order: std::mem::take(&mut self.order),
+            picked: std::mem::take(&mut self.picked),
+            cursor,
+            map_open: std::mem::take(&mut self.map_open),
+        }
+    }
+
+    fn enter_place(&mut self, place: Place) {
+        self.commit = place.commit;
+        self.files = place.files;
+        self.file = place.file;
+        self.order = place.order;
+        self.picked = place.picked;
+        self.map_open = place.map_open;
+        self.pending_goto = self.file.as_ref().zip(place.cursor).map(|(f, (side, line))| (f.path.clone(), side, line));
+        self.reveal_commit = true;
+    }
+
+    /// Turns to a tab of the Compare page, as it was left.
+    pub fn show_compare_tab(&mut self, tab: CompareTab) {
+        if tab != self.compare_tab {
+            let left = self.leave_place();
+            self.compare_places.insert(self.compare_tab, left);
+            let back = self.compare_places.remove(&tab).unwrap_or_default();
+            self.enter_place(back);
+            self.compare_tab = tab;
+        }
+    }
+
     /// Turns to a page, which shows what it did when it was left.
     pub fn go(&mut self, page: Page) {
         if page != self.page {
-            let cursor = self.diff.as_ref().map(|(_, d)| d.cursor());
-            self.close_diff();
-            let left = Place {
-                commit: self.commit.take(),
-                files: std::mem::take(&mut self.files),
-                file: self.file.take(),
-                order: std::mem::take(&mut self.order),
-                picked: std::mem::take(&mut self.picked),
-                cursor,
-                map_open: std::mem::take(&mut self.map_open),
-            };
+            let left = self.leave_place();
             self.places.insert(self.page, left);
             let back = self.places.remove(&page).unwrap_or_default();
-            self.commit = back.commit;
-            self.files = back.files;
-            self.file = back.file;
-            self.order = back.order;
-            self.picked = back.picked;
-            self.map_open = back.map_open;
-            self.pending_goto = self.file.as_ref().zip(back.cursor).map(|(f, (side, line))| (f.path.clone(), side, line));
+            self.enter_place(back);
             self.page = page;
-            self.reveal_commit = true;
         }
         match page {
             Page::Changes if self.file.is_none() && self.merge_path.is_none() => self.first_change(),
             Page::Compare => {
                 if self.compare_inputs.iter().all(String::is_empty) {
-                    // what this branch has over the usual one to merge into
+                    // this branch against the usual one to merge into
                     self.compare_inputs = [crate::review::Review::default_target(&self.repo, &self.branch), self.branch.clone()];
                     self.compare_picked();
                 } else if std::mem::take(&mut self.compare_stale)
                     && let Some(c) = self.compare.clone()
                 {
-                    self.compare_revs(&c.old_name, &c.new_name, c.since_base);
+                    self.compare_revs(&c.old_name, &c.new_name);
                 }
             }
             Page::Stashes => self.check_stash(),
@@ -999,53 +1047,52 @@ impl State {
     pub fn compare_picked(&mut self) {
         let [a, b] = self.compare_inputs.clone();
         if !a.is_empty() && !b.is_empty() {
-            self.compare_revs(&a, &b, self.compare_since_base);
+            self.compare_revs(&a, &b);
         }
     }
 
-    /// Shows a comparison on the Compare page.
-    pub fn start_compare(&mut self, c: Comparison) {
-        self.compare_inputs = [c.old_name.clone(), c.new_name.clone()];
-        self.compare_since_base = c.since_base;
-        self.compare_stale = false;
-        self.go(Page::Compare);
-        // git log both ways between the two tips (not the merge base)
-        let old_tip = self.repo.resolve(&c.old_name).unwrap_or(c.old);
-        let log = |a: Oid, b: Oid| self.repo.log_between(a, b, COMPARE_LOG).unwrap_or_default();
-        self.compare_log = [log(c.new, old_tip), log(old_tip, c.new)];
-        if self.compare.as_ref().is_none_or(|o| o.old != c.old || o.new != c.new) {
-            self.compare_open_commits.clear();
-        }
-        match self.repo.compare_files(c.old, c.new) {
-            Ok(files) => {
-                let source = Source::Compare(c.old, c.new);
-                // comparing again keeps the open file
-                let same = self.file.as_ref().is_some_and(|s| s.source == source && files.iter().any(|f| f.path == s.path));
-                if !same {
-                    self.file = files.first().map(|f| FileSel { source, path: f.path.clone() });
-                }
-                self.files = files;
-                self.compare = Some(c);
-            }
-            Err(e) => self.error = Some(format!("comparing: {e:#}")),
-        }
-    }
-
-    /// Compares two revisions by name (`since_base`: from their merge base).
-    pub fn compare_revs(&mut self, old: &str, new: &str, since_base: bool) {
-        let resolved = self.repo.resolve(old).and_then(|a| self.repo.resolve(new).map(|b| (a, b)));
-        let (a, b) = match resolved {
+    /// Compares two revisions, by name, on the Compare page: their files as
+    /// they are, whatever either side did since they diverged.
+    pub fn compare_revs(&mut self, old: &str, new: &str) {
+        let found = (|| {
+            let (a, b) = (self.repo.resolve(old)?, self.repo.resolve(new)?);
+            let (log, total) = self.repo.log_between(b, a, COMPARE_LOG)?;
+            let (_, behind) = self.repo.log_between(a, b, 0)?;
+            anyhow::Ok((a, b, log, total, behind, self.repo.compare_files(a, b)?))
+        })();
+        let (a, b, log, total, behind, files) = match found {
             Ok(x) => x,
             Err(e) => {
                 self.error = Some(format!("comparing: {e:#}"));
                 return;
             }
         };
-        let base = if since_base { self.repo.merge_base(a, b) } else { Ok(a) };
-        match base {
-            Ok(base) => self.start_compare(Comparison { old: base, new: b, old_name: old.to_string(), new_name: new.to_string(), since_base }),
-            Err(e) => self.error = Some(format!("no common ancestor: {e:#}")),
+        self.compare_inputs = [old.to_string(), new.to_string()];
+        self.compare_stale = false;
+        self.go(Page::Compare);
+        let cmp = Comparison { old: a, new: b, old_name: old.to_string(), new_name: new.to_string() };
+        if self.compare.as_ref() != Some(&cmp) {
+            self.close_diff(); // it names the two sides
         }
+        self.compare_log = log.into_iter().map(|c| {
+            let body = self.repo.body(c.id);
+            (c, body)
+        }).collect();
+        (self.compare_total, self.compare_behind) = (total, behind);
+        // the Diff tab's files, open or not
+        let tab = self.compare_tab;
+        self.show_compare_tab(CompareTab::Diff);
+        let source = cmp.source();
+        // comparing again keeps the open file
+        if !self.file.as_ref().is_some_and(|s| s.source == source && files.iter().any(|f| f.path == s.path)) {
+            self.file = files.first().map(|f| FileSel { source, path: f.path.clone() });
+            self.pending_goto = None;
+            self.picked.clear();
+        }
+        self.files = files.clone();
+        self.compare_files = files;
+        self.show_compare_tab(tab);
+        self.compare = Some(cmp);
     }
 
     /// Opens the merge editor for a conflicted file.
@@ -1422,7 +1469,7 @@ impl State {
             if let Source::Compare(..) = sel.source
                 && let Some(c) = &self.compare
             {
-                view.labels = Some([if c.since_base { merge_base_label(c.old, &c.old_name) } else { c.old_name.clone() }, c.new_name.clone()]);
+                view.labels = Some([c.old_name.clone(), c.new_name.clone()]);
             }
             self.diff = Some((sel.clone(), view));
         }
@@ -1470,7 +1517,7 @@ impl State {
     pub fn file_map_source(&self) -> Option<Source> {
         match self.page {
             Page::Review if self.review.sub == crate::review::Sub::Moves => self.review.source(),
-            Page::Compare => self.compare.as_ref().map(|c| Source::Compare(c.old, c.new)),
+            Page::Compare if self.compare_tab != CompareTab::Commits => self.compare.as_ref().map(Comparison::source),
             Page::Changes | Page::Settings => None,
             _ => self.commit.map(Source::Commit),
         }
@@ -1485,6 +1532,12 @@ impl State {
     /// that move nothing show their files, without leaving it for the next.
     pub fn shows_map(&self) -> bool {
         self.map_open && self.file_map_source().is_some() && self.move_count() != Some(0)
+    }
+
+    /// Whether the moved code has a row over the page's files: a comparison
+    /// has a tab for it instead.
+    pub fn shows_map_row(&self) -> bool {
+        self.page != Page::Compare || self.compare_tab == CompareTab::Commits
     }
 
     /// Shows where the code of the page's changeset moved.
@@ -1544,6 +1597,9 @@ impl State {
                         self.review.sub = crate::review::Sub::Diff;
                         self.review.pending_line = Some((side, line));
                     } else {
+                        if self.page == Page::Compare && self.compare_tab == CompareTab::Moves {
+                            self.show_compare_tab(CompareTab::Diff);
+                        }
                         self.open(FileSel { source, path: path.clone() });
                         self.pending_goto = Some((path, side, line));
                     }
@@ -1622,7 +1678,7 @@ impl State {
         if self.page == Page::Compare
             && let Some(c) = self.compare.clone()
         {
-            self.compare_revs(&c.old_name, &c.new_name, c.since_base);
+            self.compare_revs(&c.old_name, &c.new_name);
         } else {
             self.compare_stale = true;
         }
@@ -1689,7 +1745,7 @@ impl eframe::App for App {
         if let Some(path) = self.state.switch_repo.take() {
             self.switch_repo(path, &ctx);
         }
-        let busy = self.state.analyses.busy();
+        let busy = self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }
@@ -1780,7 +1836,7 @@ mod tests {
         s.go(Page::History);
         let head = s.repo.resolve("HEAD").unwrap();
         s.pick_commit(head);
-        s.compare_revs("old", "main", true);
+        s.compare_revs("old", "main");
         assert_eq!(s.page, Page::Compare);
         assert_eq!(s.compare_inputs, ["old", "main"]);
         assert_eq!(s.files.len(), 2);
@@ -1789,9 +1845,46 @@ mod tests {
         s.open(second.clone());
         s.reload_all();
         assert_eq!(s.file.as_ref(), Some(&second));
-        // a compared commit opens on the History page
+        // each tab keeps what it showed; a compared commit opens in its own
+        s.show_compare_tab(CompareTab::Commits);
+        assert_eq!((s.compare_log.len(), s.compare_total, s.compare_behind), (1, 1, 0));
+        assert!(s.commit.is_none() && s.files.is_empty());
+        s.pick_commit(head);
+        s.reload_all();
+        assert_eq!((s.compare_tab, s.commit, s.files.len()), (CompareTab::Commits, Some(head), 2));
+        s.show_compare_tab(CompareTab::Diff);
+        assert_eq!((s.commit, s.file.as_ref()), (None, Some(&second)));
+        s.show_compare_tab(CompareTab::Commits);
+        assert_eq!(s.commit, Some(head));
+        // and in the History
         s.show_in_history(s.repo.resolve("old").unwrap());
         assert_eq!((s.page, s.commit), (Page::History, s.repo.resolve("old").ok()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn comparing_shows_the_files_as_they_are() {
+        let (dir, _) = sample("raw");
+        git(&dir, &["checkout", "-q", "-f", "-b", "side", "old"]);
+        fs::write(dir.join("c.txt"), "side\n").unwrap();
+        git(&dir, &["add", "c.txt"]);
+        git(&dir, &["commit", "-qm", "side"]);
+        let mut s = App::new(Repo::open(dir.to_str().unwrap()).unwrap(), None).state;
+        s.compare_revs("main", "side");
+        // main went on too: its files differ as well, its commit is only counted
+        let files: Vec<&str> = s.compare_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(files, ["a.txt", "b.txt", "c.txt"]);
+        let log: Vec<&str> = s.compare_log.iter().map(|(c, _)| c.summary.as_str()).collect();
+        assert_eq!((log, s.compare_behind), (vec!["side"], 1));
+        // the text is the same diff
+        let cmp = s.compare.clone().unwrap();
+        let mut raw = crate::diff::raw::RawDiff::start(dir.clone(), cmp.old, cmp.new, || {});
+        while raw.get().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let patch = raw.get().unwrap().as_ref().unwrap();
+        assert_eq!((patch.added, patch.deleted), (3, 2));
+        assert!(patch.text.contains("+++ b/c.txt"));
         fs::remove_dir_all(&dir).unwrap();
     }
 

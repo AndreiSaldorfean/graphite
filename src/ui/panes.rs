@@ -97,10 +97,6 @@ enum Op {
     OpenMerge(String),
     Continue,
     Abort,
-    /// open / close a compared commit's files
-    ToggleCompareCommit(git2::Oid),
-    /// show a commit on the History page
-    OpenCommit(git2::Oid),
     /// ask to take these files out of the commit
     RemoveFromCommit(git2::Oid, Vec<String>),
     /// a click, with Ctrl / Shift for multiple selection
@@ -134,7 +130,6 @@ impl State {
 
         let title = match self.page {
             Page::Changes => "Local changes".to_string(),
-            Page::Compare => "Compared".to_string(),
             _ => format!("Files  {}", self.files.len()),
         };
         pane_title(ui, &title, |ui| {
@@ -149,8 +144,9 @@ impl State {
 
         let mut ops = Vec::new();
         let mut order = Vec::new();
-        // where code moved, over the files: it's about all of them
-        if let Some(n) = self.move_count().filter(|&n| n > 0)
+        // where code moved, over the files: it's about all of them (a
+        // comparison has a tab for it)
+        if let Some(n) = self.move_count().filter(|&n| n > 0 && self.shows_map_row())
             && widgets::file_map_row(ui, n, self.shows_map(), focused).on_hover_text("The code moved here: where each block was, and where it went").clicked()
         {
             ops.push(Op::OpenFileMap);
@@ -163,9 +159,12 @@ impl State {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.commit {
                 _ if local => self.local_lists(ui, focused, &mut ops, &mut order),
-                _ if self.page == Page::Compare => self.compare_files_ui(ui, focused, &mut ops, &mut order),
                 Some(id) => self.file_rows(ui, &self.files, Source::Commit(id), "commit", &[], focused, &[], None, &mut ops, &mut order),
-                None => {}
+                None => {
+                    if let Some(cmp) = self.compare.as_ref().filter(|_| self.page == Page::Compare) {
+                        self.file_rows(ui, &self.files, cmp.source(), "compare", &[], focused, &[], None, &mut ops, &mut order);
+                    }
+                }
             }
             ui.add_space(8.0);
         });
@@ -195,18 +194,6 @@ impl State {
                 Op::RemoveFromCommit(target, paths) => {
                     self.confirm = Some(Confirm::RemoveFromCommit { target, removals: paths.into_iter().map(crate::repo::Removal::File).collect() });
                 }
-                Op::ToggleCompareCommit(id) => {
-                    if self.compare_open_commits.remove(&id).is_none() {
-                        match self.repo.changed_files(id) {
-                            Ok(files) => {
-                                self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
-                                self.compare_open_commits.insert(id, files);
-                            }
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
-                    }
-                }
-                Op::OpenCommit(id) => self.show_in_history(id),
                 Op::Continue => self.continue_operation(),
                 Op::Abort => self.confirm = Some(Confirm::Abort),
                 Op::OpenFileMap => self.open_file_map(),
@@ -684,102 +671,6 @@ impl State {
                 }
             });
         });
-    }
-
-    /// Two revisions compared: what against what, then the files.
-    fn compare_files_ui(&self, ui: &mut Ui, focused: bool, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        let Some(cmp) = &self.compare else { return };
-        let c = Colors::of(ui);
-        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 8, top: 2, bottom: 8 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            let what = if cmp.since_base {
-                format!("changes on {} since it branched off {} (merge base {})", cmp.new_name, cmp.old_name, &cmp.old.to_string()[..8])
-            } else {
-                format!("{} → {}", &cmp.old.to_string()[..8], &cmp.new.to_string()[..8])
-            };
-            ui.add(egui::Label::new(RichText::new(what).small().color(c.fg_dim)).wrap());
-            if let (Ok(a), Ok(b)) = (self.repo.resolve(&cmp.old_name), self.repo.resolve(&cmp.new_name))
-                && let Ok((ahead, behind)) = self.repo.ahead_behind(a, b)
-            {
-                let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
-                ui.label(RichText::new(format!("{} is {} ahead of {} and {behind} behind", cmp.new_name, commits(ahead), cmp.old_name)).small().color(c.fg_dim));
-            }
-        });
-        // git log: what each side has that the other doesn't
-        let ahead_hint = format!("on {}, not on {}", cmp.new_name, cmp.old_name);
-        let behind_hint = format!("on {}, not on {}", cmp.old_name, cmp.new_name);
-        let logs = [("Commits", "compare-ahead", &self.compare_log[0], ahead_hint, c.added), (&*format!("Only on {}", cmp.old_name), "compare-behind", &self.compare_log[1], behind_hint, c.deleted)];
-        for (i, (title, key, (commits, total), hint, color)) in logs.into_iter().enumerate() {
-            if i == 1 && *total == 0 {
-                continue; // nothing on the base side: no section
-            }
-            // the base side's commits start folded
-            let open = if i == 0 { !self.collapsed.contains(key) } else { self.collapsed.contains(key) };
-            let (toggle, _) = section_header(ui, title, *total, open, Accent { color: Some(color), hint: &hint }, &[]);
-            if toggle {
-                ops.push(Op::Toggle(key.into()));
-            }
-            if !open {
-                continue;
-            }
-            if commits.is_empty() {
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(23.0);
-                    ui.label(RichText::new("No commits.").color(c.fg_dim));
-                });
-                ui.add_space(5.0);
-            }
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            for commit in commits {
-                let files = self.compare_open_commits.get(&commit.id);
-                let resp = log_row(ui, commit, files.is_some(), now, Some(color));
-                if resp.clicked() {
-                    ops.push(Op::ToggleCompareCommit(commit.id));
-                }
-                resp.context_menu(|ui| {
-                    if ui.button("Open in History").clicked() {
-                        ops.push(Op::OpenCommit(commit.id));
-                        ui.close();
-                    }
-                    if ui.button("Copy Commit Hash").clicked() {
-                        ui.ctx().copy_text(commit.id.to_string());
-                        ui.close();
-                    }
-                });
-                if let Some(files) = files {
-                    let fkey = format!("compare-commit-{}", commit.id);
-                    ui.indent(fkey.clone(), |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        self.file_rows(ui, files, Source::Commit(commit.id), &fkey, &[], focused, &[], None, ops, order);
-                    });
-                }
-            }
-            if *total > commits.len() {
-                ui.horizontal(|ui| {
-                    ui.add_space(23.0);
-                    ui.label(RichText::new(format!("… and {} more", total - commits.len())).color(c.fg_dim));
-                });
-            }
-            ui.add_space(6.0);
-        }
-
-        // git diff: the whole change
-        let key = "compare";
-        let open = !self.collapsed.contains(key);
-        let (toggle, _) = section_header(ui, "Files changed", self.files.len(), open, Accent::default(), &[]);
-        if toggle {
-            ops.push(Op::Toggle(key.into()));
-        }
-        if self.files.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(23.0);
-                ui.label(RichText::new("No differences.").color(c.fg_dim));
-            });
-        } else if open {
-            self.file_rows(ui, &self.files, Source::Compare(cmp.old, cmp.new), key, &[], focused, &[], None, ops, order);
-        }
     }
 
     /// "Merge…" in the Branch Review: how to bring the branch into its
@@ -1272,7 +1163,6 @@ impl State {
         let mut reword = None;
         let mut move_commit = None;
         let mut compare: Option<(String, String)> = None;
-        let mut compare_base: Option<(String, String)> = None;
         let mut mark_for_compare = None;
         // dragging a commit along the branch: where each of the branch's
         // commits sits on it (newest 0), following first parents from HEAD
@@ -1415,8 +1305,8 @@ impl State {
                         if r.kind == RefKind::Head {
                             continue;
                         }
-                        if ui.button(format!("Compare {} with {}…", r.name, self.branch)).on_hover_text("What it changed since branching off").clicked() {
-                            compare_base = Some((self.branch.clone(), r.name.clone()));
+                        if ui.button(format!("Compare {} with {}", r.name, self.branch)).clicked() {
+                            compare = Some((self.branch.clone(), r.name.clone()));
                             ui.close();
                         }
                     }
@@ -1550,10 +1440,7 @@ impl State {
             self.compare_mark = Some(id);
         }
         if let Some((a, b)) = compare {
-            self.compare_revs(&a, &b, false);
-        }
-        if let Some((a, b)) = compare_base {
-            self.compare_revs(&a, &b, true);
+            self.compare_revs(&a, &b);
         }
         if let Some(rev) = pick {
             self.focus_query.clear();

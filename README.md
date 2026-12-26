@@ -41,7 +41,7 @@ its task needs on one screen, and is as you left it when you come back:
 | **Changes** | staged, unstaged and conflicted files, with the diff or merge editor beside them, and a box under them to commit (or amend) what is staged |
 | **History** | the commit graph; pick a commit for its message, files and diff; edit a commit's message, or move it up or down the branch |
 | **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
-| **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
+| **Compare** | what differs between two branches, tags or commits: pick From and To, then see the commits, the diff file by file, code movement, or the raw diff |
 | **Stashes** | the stashes, each with its files and diff; search them, and rename one (double-click, F2 or Rename) without moving it in the list |
 | **Search** | text in the history's changes and messages, each match in its commit |
 
@@ -83,7 +83,13 @@ its task needs on one screen, and is as you left it when you come back:
 - **Remove from a commit**: a file or a single change, kept as a local change
   or deleted for good; later commits are replayed on top
 - **Compare** any two branches, tags or commits (the Compare page, or a
-  commit's menu), either since they diverged like GitHub or tree against tree
+  commit's menu), laid out like the Review page. It shows the plain
+  difference between the two as they are, what `git diff A B` prints, with
+  the lines added and deleted. **Commits** lists what To has and From
+  doesn't, **Diff** each file side by side, **Code movement** the moved code,
+  and **Raw diff** the whole patch as text, to read, select or copy. When
+  From has commits of its own, a line at the top says so, as their changes
+  show as removed. (For what a branch did since it branched off, use Review)
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
 - **Inline blame** (a setting), like GitLens / gitsigns
@@ -119,8 +125,8 @@ its task needs on one screen, and is as you left it when you come back:
   History lists only the commits that move code
 - **Renamed files** show as one file, `R`, with where they came from after
   the name (`io.c ← rx.c`), in a commit's files as in a comparison
-- **Code movement** (the row above the files of a commit, stash or
-  comparison that moves code, and a tab of the Review page; diffs show moved code as plain deletions and additions):
+- **Code movement** (the row above the files of a commit or stash
+  that moves code, and a tab of the Review and Compare pages; diffs show moved code as plain deletions and additions):
   a file map, the files code left (before) and reached (after) as cards
   listing the moved blocks by function name, a curve from each block's old
   place to its new one. Under the map, the whole old file (left) and new

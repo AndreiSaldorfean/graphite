@@ -4,6 +4,8 @@
 //! GRAPHITE_SHOT=out.ppm [GRAPHITE_SHOW=<page>] [GRAPHITE_COMMIT=<rev>|local] [GRAPHITE_FILE=<path>] [GRAPHITE_KEYS=']c<C-d>']
 //! [GRAPHITE_FILEMAP=1: show the code the commit moves; GRAPHITE_MAP_KEYS=']m]m': keys for it]
 //! [GRAPHITE_MAP_FILTERS=other,edited,min:3,text:foo: its filters]
+//! [GRAPHITE_COMPARE=a..b: the Compare page; GRAPHITE_COMPARE_TAB=commits|diff|moves|raw: its tab,
+//!  GRAPHITE_COMPARE_OPEN=<rev>: a commit opened in it]
 //! [GRAPHITE_SPECIAL=1: whitespace and special characters shown]
 //! [GRAPHITE_REPOS=1: the repositories listed beside the page]
 //! [GRAPHITE_STASH_QUERY=text: the Stashes page searched; GRAPHITE_STASH_RENAME=text: its stash being renamed]

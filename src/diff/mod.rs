@@ -9,5 +9,6 @@ pub mod map;
 pub mod model;
 pub mod move_view;
 pub mod moved;
+pub mod raw;
 pub mod rows;
 pub mod view;
