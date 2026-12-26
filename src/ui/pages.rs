@@ -16,7 +16,7 @@ pub const PAGES: [(Page, Icon, &str, &str); 7] = [
     (Page::Changes, Icon::Changes, "Changes", "Stage, discard and edit local changes; resolve conflicts"),
     (Page::History, Icon::Graph, "History", "The commit graph, and any commit's changes"),
     (Page::Review, Icon::Review, "Review", "Review this branch before it's merged"),
-    (Page::Compare, Icon::Compare, "Compare", "Two branches, tags or commits against each other"),
+    (Page::Compare, Icon::Compare, "Compare", "What differs between two branches, tags or commits"),
     (Page::Stashes, Icon::Stash, "Stashes", "Stashed changes"),
     (Page::Search, Icon::Search, "Search", "Find when code or a message appeared in the history"),
     (Page::Settings, Icon::Settings, "Settings", "Theme, fonts, editor, AI review"),
@@ -207,49 +207,6 @@ impl State {
         });
     }
 
-    fn compare_page(&mut self, ui: &mut Ui, rect: Rect) {
-        let c = Colors::of(ui);
-        let [bar, body] = strip(rect, 52.0);
-        let mut changed = false;
-        card(ui, "compare-bar", bar, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.add_space(14.0);
-                for (i, label) in ["Base", "Compare"].into_iter().enumerate() {
-                    if i == 1 && icon_button(ui, Icon::Compare, "Swap the two sides").clicked() {
-                        self.compare_inputs.swap(0, 1);
-                        changed = true;
-                    }
-                    ui.label(RichText::new(label).color(c.fg_dim));
-                    let current = self.compare_inputs[i].clone();
-                    let shown = if current.is_empty() { "Pick a branch, tag or commit".to_string() } else { short(&current) };
-                    egui::ComboBox::from_id_salt(("compare", i)).width(240.0).height(440.0).truncate().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).selected_text(shown).show_ui(ui, |ui| {
-                        if let Some(Some(rev)) = self.rev_picker(ui, Some(&current), false) {
-                            self.compare_inputs[i] = rev;
-                            self.focus_query.clear();
-                            changed = true;
-                            ui.close();
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                changed |= ui
-                    .checkbox(&mut self.compare_since_base, "Since they diverged")
-                    .on_hover_text("On: only what Compare changed since it branched off Base, like a pull request.\nOff: everything that differs between the two.")
-                    .changed();
-            });
-        });
-        if changed {
-            self.compare_picked();
-        }
-        if self.compare.is_none() {
-            card(ui, "compare-empty", body, |ui| empty(ui, Icon::Compare, "Compare two revisions", "Pick a base and what to compare with it above: branches, tags or commits."));
-            return;
-        }
-        let [list, main] = split(ui, &mut self.sizes, "compare", body, Part::Left, 380.0, 240.0..=800.0);
-        card(ui, "compare-list", list, |ui| self.files_pane(ui));
-        card(ui, "compare-main", main, |ui| self.file_view(ui));
-    }
-
     fn search_page(&mut self, ui: &mut Ui, rect: Rect) {
         let [bar, body] = strip(rect, 52.0);
         card(ui, "search-bar", bar, |ui| self.search_bar(ui));
@@ -296,7 +253,7 @@ impl State {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
         widgets::avatar(ui.painter(), Pos2::new(rect.left() + 32.0, rect.center().y), 16.0, &author);
         let mut tools = ui.new_child(egui::UiBuilder::new().id_salt("commit-tools").max_rect(rect.shrink2(Vec2::new(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
-        if matches!(self.page, Page::History | Page::Review) {
+        if matches!(self.page, Page::History | Page::Review | Page::Compare) {
             close = icon_button(&mut tools, Icon::Close, "Close, back to the whole list").clicked();
         }
         if self.page != Page::History && stash.is_none() {
@@ -360,7 +317,7 @@ impl State {
 
     /// The open file: its name and the way to the next one, then its diff.
     /// Or the code moved in the whole commit or comparison.
-    fn file_view(&mut self, ui: &mut Ui) {
+    pub fn file_view(&mut self, ui: &mut Ui) {
         if self.shows_map() {
             self.file_map_ui(ui);
             return;
@@ -370,8 +327,7 @@ impl State {
             let list = match sel.source {
                 Source::Staged => &self.status.staged,
                 Source::Unstaged => &self.status.unstaged,
-                Source::Commit(id) => self.compare_open_commits.get(&id).filter(|_| self.page == Page::Compare).unwrap_or(&self.files),
-                Source::Compare(..) => &self.files,
+                Source::Commit(_) | Source::Compare(..) => &self.files,
             };
             let status = list.iter().find(|f| f.path == sel.path).map(|f| f.status);
             let at = self.order.iter().position(|o| *o == sel);
@@ -407,11 +363,6 @@ impl State {
         }
         self.diff_ui(ui);
     }
-}
-
-/// A full hash cut short; names as they are.
-fn short(rev: &str) -> String {
-    if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) { rev[..10].to_string() } else { rev.to_string() }
 }
 
 /// A card's heading, with its buttons at the right (first one outermost).
@@ -481,15 +432,4 @@ pub fn file_bar(ui: &mut Ui, file: FileBar, tools: impl FnOnce(&mut Ui)) -> Opti
     p.text(Pos2::new(r.right() + 8.0, y), Align2::LEFT_CENTER, dir, FontId::proportional(12.0), c.fg_dim);
     rule(ui);
     step
-}
-
-#[cfg(test)]
-mod tests {
-    use super::short;
-
-    #[test]
-    fn only_hashes_are_shortened() {
-        assert_eq!(short("0123456789abcdef0123456789abcdef01234567"), "0123456789");
-        assert_eq!(short("feature/a-branch-with-a-rather-long-name"), "feature/a-branch-with-a-rather-long-name");
-    }
 }

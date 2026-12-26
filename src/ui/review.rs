@@ -7,6 +7,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Id, Layout, Margi
 use crate::app::{Confirm, Page, State};
 use crate::diff::analysis::State as Analysis;
 use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
+use crate::repo::Commit;
 use crate::review::assistant::{self, Role};
 use crate::review::{Author, Draft, Filter, NoteKind, Sub};
 use crate::ui::pages::{FileBar, file_bar, pane_title};
@@ -76,7 +77,7 @@ impl State {
             });
         }
         match self.review.sub {
-            Sub::Commits => self.review_commits(ui, body, &c, &mut ops),
+            Sub::Commits => self.review_commits(ui, body, &mut ops),
             Sub::Diff => self.review_diff(ui, body, &c, &mut ops),
             Sub::Moves => card(ui, "review-moves", body, |ui| self.file_map_ui(ui)),
             Sub::Notes => card(ui, "review-notes", body, |ui| self.review_notes(ui, &c, &mut ops)),
@@ -288,72 +289,24 @@ impl State {
     // ------------------------------------------------------------ commits
 
     /// What the branch adds: a table, or beside the commit picked in it.
-    fn review_commits(&mut self, ui: &mut Ui, rect: egui::Rect, c: &Colors, ops: &mut Vec<Op>) {
+    fn review_commits(&mut self, ui: &mut Ui, rect: egui::Rect, ops: &mut Vec<Op>) {
         // the branch may have been rewritten since
         if self.commit.is_some_and(|id| !self.review.commits.iter().any(|(x, _)| x.id == id)) {
             self.close_commit();
         }
         let Some(picked) = self.commit else {
-            card(ui, "review-commits", rect, |ui| self.commits_table(ui, c, ops));
+            card(ui, "review-commits", rect, |ui| {
+                let r = &self.review;
+                if r.commits.is_empty() {
+                    placeholder(ui, &format!("{} has no commits that {} doesn't have.", r.branch, r.target));
+                } else {
+                    ops.extend(commits_table(ui, &r.commits, r.total_commits).map(Op::OpenCommit));
+                }
+            });
             return;
         };
         self.commit_page(ui, rect, "review", |s, ui| {
-            let now = crate::review::now_secs();
-            pane_title(ui, "Commits", |_| {});
-            egui::ScrollArea::vertical().id_salt("review-commit-list").auto_shrink(false).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (commit, _) in &s.review.commits {
-                    if widgets::commit_row(ui, commit, now, commit.id == picked).clicked() {
-                        ops.push(Op::OpenCommit(commit.id));
-                    }
-                }
-            });
-        });
-    }
-
-    fn commits_table(&self, ui: &mut Ui, c: &Colors, ops: &mut Vec<Op>) {
-        let r = &self.review;
-        if r.commits.is_empty() {
-            placeholder(ui, &format!("{} has no commits that {} doesn't have.", r.branch, r.target));
-            return;
-        }
-        let now = crate::review::now_secs();
-        egui::ScrollArea::vertical().id_salt("review-commits").auto_shrink(false).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            // column header
-            let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-            let cols = columns(hr);
-            let p = ui.painter_at(hr);
-            for (x, label) in [(cols[1], "Commit"), (cols[2], "Title"), (cols[3], "Description"), (cols[4], "Author"), (cols[5], "Date")] {
-                p.text(egui::pos2(x, hr.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(11.5), c.fg_dim);
-            }
-            p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, c.border));
-            for (commit, body) in &r.commits {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
-                let p = ui.painter_at(rect);
-                if resp.hovered() {
-                    p.rect_filled(widgets::row_shape(rect), 6.0, c.list_hover);
-                }
-                let cols = columns(rect);
-                let y = rect.center().y;
-                p.circle_stroke(egui::pos2(cols[0] + 8.0, y), 5.0, Stroke::new(1.5, c.accent));
-                p.text(egui::pos2(cols[1], y), egui::Align2::LEFT_CENTER, &commit.id.to_string()[..7], FontId::monospace(12.0), c.fg_dim);
-                let clip = |a: f32, b: f32| p.with_clip_rect(egui::Rect::from_min_max(egui::pos2(a, rect.top()), egui::pos2(b - 12.0, rect.bottom())));
-                clip(cols[2], cols[3]).text(egui::pos2(cols[2], y), egui::Align2::LEFT_CENTER, &commit.summary, FontId::proportional(13.0), c.fg);
-                let desc = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                clip(cols[3], cols[4]).text(egui::pos2(cols[3], y), egui::Align2::LEFT_CENTER, desc, FontId::proportional(12.5), c.fg_dim);
-                clip(cols[4], cols[5]).text(egui::pos2(cols[4], y), egui::Align2::LEFT_CENTER, &commit.author, FontId::proportional(12.5), c.fg_dim);
-                p.text(egui::pos2(cols[5], y), egui::Align2::LEFT_CENTER, widgets::format_time(commit.time, now), FontId::proportional(12.5), c.fg_dim);
-                p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, c.border.gamma_multiply(0.5)));
-                let resp = if body.is_empty() { resp } else { resp.on_hover_text(format!("{}\n\n{body}", commit.summary)) };
-                if resp.clicked() {
-                    ops.push(Op::OpenCommit(commit.id));
-                }
-            }
-            if r.total_commits > r.commits.len() {
-                ui.add_space(8.0);
-                ui.label(RichText::new(format!("  …and {} more", r.total_commits - r.commits.len())).color(c.fg_dim));
-            }
+            ops.extend(commit_list(ui, &s.review.commits, picked).map(Op::OpenCommit));
         });
     }
 
@@ -1024,6 +977,68 @@ impl State {
     }
 }
 
+/// Commits with their messages' bodies, as a table. Returns the one clicked.
+pub fn commits_table(ui: &mut Ui, commits: &[(Commit, String)], total: usize) -> Option<git2::Oid> {
+    let c = Colors::of(ui);
+    let mut clicked = None;
+    let now = crate::review::now_secs();
+    egui::ScrollArea::vertical().id_salt("commits-table").auto_shrink(false).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // column header
+        let (hr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        let cols = columns(hr);
+        let p = ui.painter_at(hr);
+        for (x, label) in [(cols[1], "Commit"), (cols[2], "Title"), (cols[3], "Description"), (cols[4], "Author"), (cols[5], "Date")] {
+            p.text(egui::pos2(x, hr.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(11.5), c.fg_dim);
+        }
+        p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, c.border));
+        for (commit, body) in commits {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+            let p = ui.painter_at(rect);
+            if resp.hovered() {
+                p.rect_filled(widgets::row_shape(rect), 6.0, c.list_hover);
+            }
+            let cols = columns(rect);
+            let y = rect.center().y;
+            p.circle_stroke(egui::pos2(cols[0] + 8.0, y), 5.0, Stroke::new(1.5, c.accent));
+            p.text(egui::pos2(cols[1], y), egui::Align2::LEFT_CENTER, &commit.id.to_string()[..7], FontId::monospace(12.0), c.fg_dim);
+            let clip = |a: f32, b: f32| p.with_clip_rect(egui::Rect::from_min_max(egui::pos2(a, rect.top()), egui::pos2(b - 12.0, rect.bottom())));
+            clip(cols[2], cols[3]).text(egui::pos2(cols[2], y), egui::Align2::LEFT_CENTER, &commit.summary, FontId::proportional(13.0), c.fg);
+            let desc = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            clip(cols[3], cols[4]).text(egui::pos2(cols[3], y), egui::Align2::LEFT_CENTER, desc, FontId::proportional(12.5), c.fg_dim);
+            clip(cols[4], cols[5]).text(egui::pos2(cols[4], y), egui::Align2::LEFT_CENTER, &commit.author, FontId::proportional(12.5), c.fg_dim);
+            p.text(egui::pos2(cols[5], y), egui::Align2::LEFT_CENTER, widgets::format_time(commit.time, now), FontId::proportional(12.5), c.fg_dim);
+            p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, c.border.gamma_multiply(0.5)));
+            let resp = if body.is_empty() { resp } else { resp.on_hover_text(format!("{}\n\n{body}", commit.summary)) };
+            if resp.clicked() {
+                clicked = Some(commit.id);
+            }
+        }
+        if total > commits.len() {
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("  …and {} more", total - commits.len())).color(c.fg_dim));
+        }
+    });
+    clicked
+}
+
+/// The same commits as a narrow list, beside the `picked` one. Returns the
+/// one clicked.
+pub fn commit_list(ui: &mut Ui, commits: &[(Commit, String)], picked: git2::Oid) -> Option<git2::Oid> {
+    let now = crate::review::now_secs();
+    let mut clicked = None;
+    pane_title(ui, "Commits", |_| {});
+    egui::ScrollArea::vertical().id_salt("commit-list").auto_shrink(false).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (commit, _) in commits {
+            if widgets::commit_row(ui, commit, now, commit.id == picked).clicked() {
+                clicked = Some(commit.id);
+            }
+        }
+    });
+    clicked
+}
+
 /// x of each column of the Commits table: dot, hash, title, description, author, date.
 fn columns(r: egui::Rect) -> [f32; 6] {
     let w = r.width();
@@ -1052,7 +1067,7 @@ fn avatar(ui: &mut Ui, letter: &str, color: Color32) {
     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letter, FontId::proportional(11.0), Color32::BLACK);
 }
 
-fn tab_button(ui: &mut Ui, label: &str, active: bool, c: &Colors) -> egui::Response {
+pub fn tab_button(ui: &mut Ui, label: &str, active: bool, c: &Colors) -> egui::Response {
     let font = if active { bold(13.0) } else { FontId::proportional(13.0) };
     let color = if active { c.fg } else { c.fg_dim };
     let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
