@@ -67,6 +67,8 @@ pub struct Settings {
     pub whitespace: crate::diff::view::Whitespace,
     /// show every space and tab, line endings and invisible characters
     pub special_chars: bool,
+    /// ask GitHub or Bitbucket for pull requests and authors' pictures
+    pub connect: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +92,7 @@ impl Default for Settings {
             review_merge_method: Default::default(),
             whitespace: Default::default(),
             special_chars: false,
+            connect: true,
         }
     }
 }
@@ -126,6 +129,23 @@ pub fn save_json<T: Serialize>(name: &str, value: &T) {
     if let Err(e) = result {
         eprintln!("graphite: saving {name}: {e}");
     }
+}
+
+/// Saves a file only the user can read (it has tokens in it).
+pub fn save_private<T: Serialize>(name: &str, value: &T) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = config_dir().ok_or_else(|| std::io::Error::other("there is no home folder"))?;
+    std::fs::create_dir_all(&dir)?;
+    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    // a new file takes the old one's place, so it's never readable by others
+    let part = dir.join(format!("{name}.part"));
+    let _ = std::fs::remove_file(&part);
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(&part)?.write_all(text.as_bytes())?;
+    std::fs::rename(part, dir.join(name))
 }
 
 /// Installed font families.

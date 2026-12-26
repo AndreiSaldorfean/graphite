@@ -426,8 +426,9 @@ fn unprefix(p: &str) -> &str {
 
 /// `--- a/path` / `+++ b/path`: None for /dev/null.
 fn side_path(p: &str) -> Option<String> {
-    // git ends names that have a space with a tab
+    // git ends names that have a space with a tab, after the colour's end
     let p = p.strip_suffix('\t').unwrap_or(p);
+    let p = p.strip_suffix("\x1b[m").unwrap_or(p);
     if p == "/dev/null" {
         return None;
     }
@@ -769,6 +770,7 @@ mod tests {
         assert_eq!(header_paths("a/src/x y.rs b/src/x y.rs"), ("src/x y.rs".into(), "src/x y.rs".into()));
         assert_eq!(header_paths("\"a/t\\303\\244b\" \"b/t\\303\\244b\""), ("täb".into(), "täb".into()));
         assert_eq!(side_path("b/x y.rs\t"), Some("x y.rs".into()));
+        assert_eq!(side_path("b/x y.rs\x1b[m\t"), Some("x y.rs".into()));
         assert_eq!(side_path("/dev/null"), None);
     }
 }

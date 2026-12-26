@@ -506,7 +506,7 @@ impl MergeEditor {
                 c => self.message = Some(format!("not a command here: {c}")),
             },
             Some(Action::DiffObtain | Action::DiffPut) => self.message = Some("use the Accept buttons, or edit the result".into()),
-            Some(Action::OtherPane | Action::ReadOnly) | None => {}
+            Some(Action::OtherPane | Action::ReadOnly | Action::Blame) | None => {}
         }
     }
 

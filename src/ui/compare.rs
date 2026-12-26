@@ -157,7 +157,7 @@ impl State {
         }
         let mut open = None;
         if let Some(picked) = self.commit {
-            self.commit_page(ui, rect, "compare-commit", |s, ui| open = commit_list(ui, &s.compare_log, picked));
+            self.commit_page(ui, rect, "compare-commit", |s, ui| open = commit_list(ui, &s.compare_log, &s.forge, picked));
         } else if self.compare_log.is_empty() {
             let [old, new] = [0, 1].map(|i| short(&self.compare_inputs[i]));
             let mut text = format!("{new} has no commits that {old} doesn't have.");
@@ -166,7 +166,7 @@ impl State {
             }
             card(ui, "compare-no-commits", rect, |ui| empty(ui, Icon::Compare, "No commits", &text));
         } else {
-            card(ui, "compare-commits", rect, |ui| open = commits_table(ui, &self.compare_log, self.compare_total));
+            card(ui, "compare-commits", rect, |ui| open = commits_table(ui, &self.compare_log, &self.forge, self.compare_total));
         }
         if let Some(id) = open {
             self.pick_commit(id);

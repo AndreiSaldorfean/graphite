@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, epaint::CubicBezierShape};
 
+use crate::forge::Link;
 use super::theme::{Colors, bold};
 
 pub const ROW_H: f32 = 26.0;
@@ -20,6 +21,9 @@ pub enum Icon {
     Moved,
     External,
     ChevronLeft,
+    /// arrows: to where a line was blamed from, and forward again
+    Back,
+    Forward,
     Settings,
     List,
     Tree,
@@ -106,6 +110,16 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line((10.0, 14.0), (19.0, 5.0));
             line((12.5, 5.0), (19.0, 5.0));
             line((19.0, 5.0), (19.0, 11.5));
+        }
+        Icon::Back => {
+            line((19.0, 12.0), (5.0, 12.0));
+            line((5.0, 12.0), (11.0, 6.0));
+            line((5.0, 12.0), (11.0, 18.0));
+        }
+        Icon::Forward => {
+            line((5.0, 12.0), (19.0, 12.0));
+            line((19.0, 12.0), (13.0, 6.0));
+            line((19.0, 12.0), (13.0, 18.0));
         }
         Icon::ChevronLeft => {
             line((15.0, 6.0), (9.0, 12.0));
@@ -435,17 +449,51 @@ pub fn stash_row(ui: &mut Ui, stash: &crate::repo::Stash, age: &str, selected: b
 }
 
 /// A commit in a narrow list: its summary, then author, age and hash.
-pub fn commit_row(ui: &mut Ui, commit: &crate::repo::Commit, now: i64, selected: bool) -> Response {
+pub fn commit_row(ui: &mut Ui, commit: &crate::repo::Commit, pr: Option<&Link>, now: i64, selected: bool) -> Response {
     let c = Colors::of(ui);
     let (resp, p, at) = two_lines(ui, selected, &commit.summary);
-    avatar(&p, Pos2::new(at.x + 7.0, at.y), 7.0, &commit.author);
+    let mut at = at;
+    if let Some(pr) = pr {
+        at.x += pr_chip(ui, &p, at, pr, commit.id) + 6.0;
+    }
+    avatar(&p, Pos2::new(at.x + 7.0, at.y), 7.0, &commit.author, &commit.email);
     let meta = format!("{}  ·  {}  ·  {}", commit.author, format_time(commit.time, now), &commit.id.to_string()[..7]);
     p.text(Pos2::new(at.x + 20.0, at.y), Align2::LEFT_CENTER, meta, FontId::proportional(11.5), c.fg_dim);
     resp.on_hover_text(&commit.summary)
 }
 
-/// Someone's initials on a disc, always in the same colour for a name.
-pub fn avatar(p: &egui::Painter, center: Pos2, radius: f32, name: &str) {
+/// The pull request a commit came in with, "#12": a click opens it. Returns
+/// its width. Quiet on the commits inside one, so that merges stand out.
+pub fn pr_chip(ui: &Ui, p: &egui::Painter, left_center: Pos2, pr: &Link, commit: git2::Oid) -> f32 {
+    let c = Colors::of(ui);
+    let r = Rect::from_min_size(left_center - Vec2::new(0.0, 8.5), Vec2::new(pr_chip_width(p, pr), 17.0));
+    let resp = ui.interact(r.intersect(p.clip_rect()), ui.scope_id().with(("pull-request", commit)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let on = resp.hovered();
+    let quiet = pr.inside && !on;
+    if !quiet {
+        p.rect_filled(r, 8.5, c.accent_fg.gamma_multiply(if on { 0.3 } else { 0.12 }));
+    }
+    let line = if quiet { c.border } else { c.accent_fg.gamma_multiply(if on { 1.0 } else { 0.45 }) };
+    p.rect_stroke(r, 8.5, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    p.text(r.center(), Align2::CENTER_CENTER, format!("#{}", pr.number), FontId::proportional(11.5), if quiet { c.fg_dim } else { c.accent_fg });
+    if resp.on_hover_text(pr.hover_text()).clicked() {
+        pr.open(ui.ctx());
+    }
+    r.width()
+}
+
+pub fn pr_chip_width(p: &egui::Painter, pr: &Link) -> f32 {
+    p.layout_no_wrap(format!("#{}", pr.number), FontId::proportional(11.5), Color32::WHITE).size().x + 14.0
+}
+
+/// Someone's picture, or until there is one their initials on a disc, always
+/// in the same colour for a name.
+pub fn avatar(p: &egui::Painter, center: Pos2, radius: f32, name: &str, email: &str) {
+    if let Some(id) = crate::forge::faces::texture(p.ctx(), email, radius) {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        p.add(egui::epaint::RectShape::filled(Rect::from_center_size(center, Vec2::splat(radius * 2.0)), radius, Color32::WHITE).with_texture(id, uv));
+        return;
+    }
     const DISCS: [Color32; 6] = [
         Color32::from_rgb(0x5a, 0x45, 0xc9),
         Color32::from_rgb(0x1f, 0x6f, 0xb8),

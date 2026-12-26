@@ -79,6 +79,8 @@ pub enum Action {
     DiffObtain,
     /// `dp`: put this side's version into the other side
     DiffPut,
+    /// `gb`: open the commit that last changed the cursor's line
+    Blame,
     /// an Ex command (`:w`, ...), without the colon
     Ex(String),
     /// an edit was refused
@@ -1080,7 +1082,10 @@ impl Vim {
             return self.operate(op, from, m, buf, cur);
         }
         // `gg`, `g_`, `f{c}`, ... are motions: same path as any motion
-        if let Key::Char('g' | 'f' | 't' | 'F' | 'T') = first {
+        let blame = (first, key) == (Key::Char('g'), Key::Char('b')) && self.op.is_none();
+        if let Key::Char('g' | 'f' | 't' | 'F' | 'T') = first
+            && !blame
+        {
             self.prefix = Some(first);
             let r = self.prefixed_motion(key, buf, cur);
             self.prefix = None;
@@ -1089,6 +1094,7 @@ impl Vim {
         let n = self.count.take().unwrap_or(1);
         match (first, key) {
             (Key::Char('z'), Key::Char('z' | '.')) => Some(Action::CursorCenter),
+            (Key::Char('g'), Key::Char('b')) => Some(Action::Blame),
             (Key::Char('z'), Key::Char('t') | Key::Enter) => Some(Action::CursorTop),
             (Key::Char('z'), Key::Char('b' | '-')) => Some(Action::CursorBottom),
             (Key::Char(']'), Key::Char('c')) => Some(Action::NextChange(n)),
@@ -1729,6 +1735,8 @@ mod tests {
         assert_eq!(vim.feed(Key::Char('c'), &mut b, &mut cur, 10), Some(Action::NextChange(1)));
         assert_eq!(vim.feed(Key::Char('z'), &mut b, &mut cur, 10), None);
         assert_eq!(vim.feed(Key::Char('z'), &mut b, &mut cur, 10), Some(Action::CursorCenter));
+        assert_eq!(vim.feed(Key::Char('g'), &mut b, &mut cur, 10), None);
+        assert_eq!(vim.feed(Key::Char('b'), &mut b, &mut cur, 10), Some(Action::Blame));
         assert_eq!(vim.feed(Key::Ctrl('w'), &mut b, &mut cur, 10), None);
         assert_eq!(vim.feed(Key::Char('l'), &mut b, &mut cur, 10), Some(Action::OtherPane));
     }

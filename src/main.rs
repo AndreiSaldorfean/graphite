@@ -7,6 +7,7 @@ mod blame;
 mod buffer;
 mod devshot;
 mod diff;
+mod forge;
 mod graph;
 mod merge;
 mod moves;
@@ -16,6 +17,7 @@ mod review;
 mod search;
 mod settings;
 mod syntax;
+mod trail;
 mod ui;
 mod vim;
 

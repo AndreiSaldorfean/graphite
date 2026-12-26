@@ -14,6 +14,7 @@ pub struct Commit {
     pub id: Oid,
     pub summary: String,
     pub author: String,
+    pub email: String,
     /// commit time, seconds since the epoch
     pub time: i64,
     pub parents: Vec<Oid>,
@@ -25,6 +26,7 @@ impl Commit {
             id: c.id(),
             summary: c.summary().ok().flatten().unwrap_or("").to_owned(),
             author: c.author().name().unwrap_or("").to_owned(),
+            email: c.author().email().unwrap_or("").to_owned(),
             time: c.time().seconds(),
             parents: c.parent_ids().collect(),
         }
@@ -213,6 +215,13 @@ impl Repo {
     /// A commit's first line.
     pub fn summary(&self, id: Oid) -> Option<String> {
         self.git.find_commit(id).ok()?.summary().ok().flatten().map(str::to_string)
+    }
+
+    /// The remotes: names and addresses (as `url.<base>.insteadOf` makes them).
+    pub fn remotes(&self) -> Vec<(String, String)> {
+        let Ok(names) = self.git.remotes() else { return Vec::new() };
+        let names = names.iter().filter_map(|n| n.ok().flatten().map(str::to_string));
+        names.filter_map(|n| Some((n.clone(), self.git.find_remote(&n).ok()?.url().ok()?.to_string()))).collect()
     }
 
     /// One commit, if it's there.

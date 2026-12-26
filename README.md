@@ -92,7 +92,27 @@ its task needs on one screen, and is as you left it when you come back:
   show as removed. (For what a branch did since it branched off, use Review)
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
-- **Inline blame** (a setting), like GitLens / gitsigns
+- **GitHub and Bitbucket** (Cloud and Data Center): merge and squash commits
+  show the pull request they came from, `#12`; click it, in any list of
+  commits or over the commit, to open its description and review comments in
+  the browser. Hover it for the title. The commits a pull request brought in
+  show its number too, more quietly, and so does inline blame: click it at the
+  end of the line, or right-click any line to open its pull request or show
+  its commit in the History. Authors have their pictures from there.
+  The numbers come from the commit messages, even offline, and from the site's
+  list of merged pull requests, which also knows reworded commits. Private
+  repositories use the sign-in of the GitHub CLI or git's saved password, or
+  a token you give in Settings (kept in `~/.config/graphite/accounts.json`,
+  readable only by you). graphite only reads, and Settings turns it off
+- **Inline blame** (a setting), like GitLens / gitsigns. Rest the pointer on a
+  line number, or on the blame at the end of the line, for a card with the
+  commit, its pull request and its hash. Open the commit from there, with a
+  click on the blame, or with `gb`: it opens at that very line, also if the
+  file had another name. On a line the commit on show changed, that goes to
+  the change before it, so repeating it walks through the line's history.
+  `Alt+←` / `Alt+→` (or the arrows over the diff, or the mouse's back and
+  forward buttons) go back to where you blamed from, scrolled as it was, and
+  forward again
 - **Changed words** marked in each edited line: blue where something was
   replaced (only the part of a name that differs, the `V2` of
   `MACRO_NAME_V2`), green / red where it was only added or removed
@@ -189,6 +209,7 @@ Planned: more lazygit favourites. See the
 | Diff view (click to focus) | `h j k l` `w b e` `0 ^ $` `gg G` `{ }` `f t F T ; ,` `Ctrl-d/u/f/b/e/y` `zz zt zb` |
 | Changes | `]c` / `[c` next / previous change, `Tab` or `Ctrl-w h/l` other side |
 | Editing (working tree) | `i a I A o O`, `d c y` + motion, `dd cc yy`, `x X D C s S J r ~ p P`, `u` / `Ctrl-r`, `:w` or `Ctrl-s` |
+| Blame (when it's on) | `gb` open the commit that last changed the line, or the one before if it's on show; `Alt+←` / `Alt+→` back to where you blamed from, and forward |
 | Staging | `dp` stage · `do` discard · `do` in the staged view unstages · or the `+ ↶ −` buttons between the panes |
 | Merge editor | `]c` / `[c` or `F7` / `Shift+F7` next / previous conflict, Vim keys in the result, `:w` save, `:wq` mark as resolved |
 | Code movement | `]m` / `[m` (or `F8` / `Shift+F8`) next / previous move; click a card's row, a curve, a block or a ribbon: that move; `j` / `k`, `Ctrl+d` / `Ctrl+u` scroll the files; `t` colour each move; `Enter` open the move's new place in its diff, `o` its old place; the mouse wheel scrolls the files; `f` compare the move's two cards, `Esc` every file again; click a row: its move, its two rows level, the rest faded; click a card's file name: compare it; right-click a card: Open Diff, Compare with |

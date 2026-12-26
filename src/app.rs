@@ -233,6 +233,10 @@ pub struct State {
     pub search_folded: HashSet<Oid>,
     /// put the cursor here once the diff of this file is open: (path, side, line)
     pub pending_goto: Option<(String, usize, usize)>,
+    /// and this row at the top, if it was scrolled there before
+    pub pending_top: Option<f32>,
+    /// the places lines were blamed from, to go back to
+    pub trail: crate::trail::Trail,
     /// the graph lists only commits that move code (at least this many lines)
     pub moves_filter: bool,
     pub moves_min_lines: u32,
@@ -240,6 +244,8 @@ pub struct State {
     pub move_scan: Option<(crate::moves::Scanner, Option<Oid>, usize)>,
     /// Branch Review: the branch against its target, notes, AI chat
     pub review: crate::review::Review,
+    /// GitHub or Bitbucket: the commits' pull requests, the authors' pictures
+    pub forge: crate::forge::Forge,
     /// the repositories to switch between (kept when the repository changes)
     pub repos: crate::repos::Explorer,
     /// they're listed beside the page
@@ -315,6 +321,10 @@ impl App {
                     _ => {}
                 }
             }
+        }
+        // screenshots: ask this address for pull requests and pictures
+        if ephemeral {
+            settings.connect = env("GRAPHITE_FORGE").is_some();
         }
         // screenshots: show whitespace and special characters
         if env("GRAPHITE_SPECIAL").is_some() {
@@ -588,6 +598,7 @@ impl State {
         let analyses = Analyses::new(repo.git_dir());
         let review = crate::review::Review::new(repo.git_dir());
         let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
+        let forge = crate::forge::Forge::new(&repo.remotes(), repo_workdir.clone(), repo.git_dir());
         State {
             repo,
             branch: String::new(),
@@ -650,10 +661,13 @@ impl State {
             stash_rename: None,
             search_folded: HashSet::new(),
             pending_goto: None,
+            pending_top: None,
+            trail: Default::default(),
             moves_filter: false,
             moves_min_lines: 3,
             move_scan: None,
             review,
+            forge,
             repos,
             repos_open: false,
             switch_repo: None,
@@ -687,6 +701,7 @@ impl State {
             let input: Vec<_> = self.commits.iter().map(|c| (c.id, c.parents.clone())).collect();
             self.rows = graph::layout(&input);
             self.refs = self.repo.refs()?;
+            self.forge.set_tips(self.refs.keys());
             self.stashes = self.repo.stashes()?;
             self.status = self.repo.status()?;
             self.branch = self.repo.head_name();
@@ -727,6 +742,7 @@ impl State {
     /// Takes down what's on show, to find it that way again.
     fn leave_place(&mut self) -> Place {
         // not on screen yet: where it was about to go
+        self.pending_top = None;
         let goto = self.pending_goto.take().map(|(_, side, line)| (side, line));
         let cursor = goto.or(self.diff.as_ref().map(|(_, d)| d.cursor()));
         self.close_diff();
@@ -1387,6 +1403,10 @@ impl State {
                     continue;
                 }
                 Request::Save => self.save(),
+                Request::OpenBlame { from, commit, path, line } => {
+                    self.follow_blame(from, commit, &path, line);
+                    return;
+                }
                 Request::ToggleSpecial => {
                     self.settings.special_chars = !self.settings.special_chars;
                     Ok(())
@@ -1472,6 +1492,7 @@ impl State {
             };
             let mut view = DiffView::new(views, idx, kind, worktree);
             if let Source::Commit(id) = sel.source {
+                view.commit = Some(id);
                 view.removable = !self.stashes.iter().any(|s| s.id == id) && self.repo.in_head_history(id);
             }
             if let Source::Compare(..) = sel.source
@@ -1485,14 +1506,17 @@ impl State {
         self.update_blame(ui.ctx());
         let (sel_now, d) = self.diff.as_mut().unwrap();
         if let Some((path, side, line)) = self.pending_goto.take() {
+            let top = self.pending_top.take();
             if *sel_now.path == path && d.analysed() {
                 d.goto_line(side, line);
+                d.restore_rows = top;
                 // screenshots: select this many lines from there
                 if let Some(n) = std::env::var("GRAPHITE_SELECT").ok().and_then(|n| n.parse::<usize>().ok()) {
                     d.select_lines(n);
                 }
             } else if *sel_now.path == path {
                 self.pending_goto = Some((path, side, line)); // once it's analysed
+                self.pending_top = top;
             }
         }
         d.font_size = self.settings.editor_font_size;
@@ -1666,6 +1690,18 @@ impl State {
                 d.blame[side] = Some(b);
             }
         }
+        // the pull requests of the lines the cursor and the pointer are on
+        d.blame_prs.clear();
+        for o in d.blamed() {
+            let Ok(id) = Oid::from_str(&o.id) else { continue };
+            match self.forge.link(id, &o.summary) {
+                Some(pr) => {
+                    d.blame_prs.insert(id, pr);
+                }
+                None if !o.uncommitted() => self.forge.ask(ctx, id, true),
+                None => {}
+            }
+        }
     }
 
     /// Back from the terminal: pick up commits, stashes and file changes.
@@ -1697,6 +1733,7 @@ impl State {
     }
 
     pub fn reload_all(&mut self) {
+        self.forge.refresh();
         self.review.stale = true;
         self.close_diff();
         self.analyses.clear();
@@ -1744,6 +1781,7 @@ impl eframe::App for App {
             s.on_window_focus();
         }
         s.window_focused = focused;
+        s.forge.update(&ctx, s.settings.connect, &s.commits);
         // F5, not a letter: letters belong to the diff view's Vim keys
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             s.reload_all();
@@ -1761,6 +1799,17 @@ impl eframe::App for App {
                 s.go(page);
             }
         }
+        // back and forward along what was blamed, as in a browser
+        if !s.trail.is_empty() {
+            let step = ctx.input_mut(|i| {
+                let back = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft) || i.pointer.button_pressed(egui::PointerButton::Extra1);
+                let forward = i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) || i.pointer.button_pressed(egui::PointerButton::Extra2);
+                (back || forward).then_some(back)
+            });
+            if let Some(back) = step {
+                s.step_trail(back);
+            }
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             s.toggle_repos();
         }
@@ -1776,7 +1825,7 @@ impl eframe::App for App {
         let overview_busy = self.state.page == Page::Review
             && self.state.review.sub == crate::review::Sub::Overview
             && matches!(self.state.review.overview.job, crate::review::overview::Job::Running(..));
-        let busy = overview_busy || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
+        let busy = overview_busy || self.state.forge.busy() || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }
@@ -2070,6 +2119,79 @@ mod tests {
         assert!(matches!(s.review.overview.job, Job::Idle));
         assert!(s.review.overview.import.text.is_empty());
         assert!(s.review.chat.suggestions.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blame_leads_from_commit_to_commit_and_back() {
+        let (dir, mut s) = sample("blame-trail");
+        // line 150 is written, then changed, then moved down by a rename
+        let text = |x: &str, above: usize| (0..above).map(|i| format!("new {i}\n")).chain((0..300).map(|i| if i == 150 { format!("the line {x}\n") } else { format!("line {i}\n") })).collect::<String>();
+        let mut ids = Vec::new();
+        for (name, body, message) in [("old name.txt", text("one", 0), "write"), ("old name.txt", text("two", 0), "change"), ("new.txt", text("two", 20), "rename")] {
+            let _ = fs::remove_file(dir.join("old name.txt"));
+            fs::write(dir.join(name), body).unwrap();
+            git(&dir, &["add", "-A", "old name.txt", name]);
+            git(&dir, &["commit", "-qm", message]);
+            ids.push(s.repo.resolve("HEAD").unwrap());
+        }
+        s.settings.blame = true;
+        s.reload();
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        let show = |s: &mut State| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            for left in (0..4).rev() {
+                loop {
+                    s.analyses.poll();
+                    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280., 760.))), ..Default::default() };
+                    ctx.run_ui(raw, |ui| s.diff_ui(ui)).textures_delta.clear();
+                    if left == 0 || s.diff.as_ref().is_some_and(|(_, d)| d.blame_keys.as_ref().is_some_and(|k| k.iter().zip(&d.blame).all(|(k, b)| k.is_none() || b.is_some()))) && s.pending_goto.is_none() {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "no blame: {:?} {:?} {:?}", s.file, s.pending_goto, s.diff.as_ref().map(|(_, d)| (d.blame_keys.clone(), d.blame.each_ref().map(Option::is_some))));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        let at = |s: &State| (s.commit, s.file.as_ref().unwrap().path.clone(), s.diff.as_ref().unwrap().1.cursor());
+        let blame = |s: &mut State| {
+            s.diff.as_mut().unwrap().1.queue_keys("gb");
+            // the keys, then the commit they open
+            show(s);
+            show(s);
+        };
+        let places = [(Some(ids[2]), "new.txt".to_string(), (1, 170)), (Some(ids[1]), "old name.txt".to_string(), (1, 150)), (Some(ids[0]), "old name.txt".to_string(), (1, 150))];
+
+        s.go(Page::History);
+        s.open_at(ids[2], "new.txt", 1, 170);
+        show(&mut s);
+        s.diff.as_mut().unwrap().1.restore_rows = Some(160.0);
+        show(&mut s);
+        blame(&mut s);
+        assert_eq!(at(&s), places[1]);
+        // changed in this very commit: on to the one before
+        blame(&mut s);
+        assert_eq!(at(&s), places[2]);
+        // written there: nowhere to go
+        blame(&mut s);
+        assert_eq!(at(&s), places[2]);
+
+        s.step_trail(true);
+        show(&mut s);
+        assert_eq!(at(&s), places[1]);
+        // from another page as well
+        s.go(Page::Changes);
+        s.step_trail(true);
+        show(&mut s);
+        assert_eq!((s.page, at(&s)), (Page::History, places[1].clone()));
+        s.step_trail(true);
+        show(&mut s);
+        assert_eq!(at(&s), places[0]);
+        assert_eq!(s.diff.as_ref().unwrap().1.scroll_rows(), Some(160.0));
+        s.step_trail(false);
+        show(&mut s);
+        assert_eq!(at(&s), places[1]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -9,6 +9,7 @@ mod overview;
 use crate::app::{Confirm, Page, State};
 use crate::diff::analysis::State as Analysis;
 use crate::diff::view::{DiffKind, DiffView, NoteMark, Request};
+use crate::forge::Forge;
 use crate::repo::Commit;
 use crate::review::assistant::{self, Role};
 use crate::review::{Author, Draft, Filter, NoteKind, Sub};
@@ -336,13 +337,13 @@ impl State {
                 if r.commits.is_empty() {
                     placeholder(ui, &format!("{} has no commits that {} doesn't have.", r.branch, r.target));
                 } else {
-                    ops.extend(commits_table(ui, &r.commits, r.total_commits).map(Op::OpenCommit));
+                    ops.extend(commits_table(ui, &r.commits, &self.forge, r.total_commits).map(Op::OpenCommit));
                 }
             });
             return;
         };
         self.commit_page(ui, rect, "review", |s, ui| {
-            ops.extend(commit_list(ui, &s.review.commits, picked).map(Op::OpenCommit));
+            ops.extend(commit_list(ui, &s.review.commits, &s.forge, picked).map(Op::OpenCommit));
         });
     }
 
@@ -1038,7 +1039,7 @@ impl State {
 }
 
 /// Commits with their messages' bodies, as a table. Returns the one clicked.
-pub fn commits_table(ui: &mut Ui, commits: &[(Commit, String)], total: usize) -> Option<git2::Oid> {
+pub fn commits_table(ui: &mut Ui, commits: &[(Commit, String)], forge: &Forge, total: usize) -> Option<git2::Oid> {
     let c = Colors::of(ui);
     let mut clicked = None;
     let now = crate::review::now_secs();
@@ -1063,10 +1064,16 @@ pub fn commits_table(ui: &mut Ui, commits: &[(Commit, String)], total: usize) ->
             p.circle_stroke(egui::pos2(cols[0] + 8.0, y), 5.0, Stroke::new(1.5, c.accent));
             p.text(egui::pos2(cols[1], y), egui::Align2::LEFT_CENTER, &commit.id.to_string()[..7], FontId::monospace(12.0), c.fg_dim);
             let clip = |a: f32, b: f32| p.with_clip_rect(egui::Rect::from_min_max(egui::pos2(a, rect.top()), egui::pos2(b - 12.0, rect.bottom())));
-            clip(cols[2], cols[3]).text(egui::pos2(cols[2], y), egui::Align2::LEFT_CENTER, &commit.summary, FontId::proportional(13.0), c.fg);
+            let title = clip(cols[2], cols[3]);
+            let mut tx = cols[2];
+            if let Some(pr) = forge.link(commit.id, &commit.summary) {
+                tx += widgets::pr_chip(ui, &title, egui::pos2(tx, y), &pr, commit.id) + 6.0;
+            }
+            title.text(egui::pos2(tx, y), egui::Align2::LEFT_CENTER, &commit.summary, FontId::proportional(13.0), c.fg);
             let desc = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
             clip(cols[3], cols[4]).text(egui::pos2(cols[3], y), egui::Align2::LEFT_CENTER, desc, FontId::proportional(12.5), c.fg_dim);
-            clip(cols[4], cols[5]).text(egui::pos2(cols[4], y), egui::Align2::LEFT_CENTER, &commit.author, FontId::proportional(12.5), c.fg_dim);
+            widgets::avatar(&p, egui::pos2(cols[4] + 9.0, y), 9.0, &commit.author, &commit.email);
+            clip(cols[4], cols[5]).text(egui::pos2(cols[4] + 25.0, y), egui::Align2::LEFT_CENTER, &commit.author, FontId::proportional(12.5), c.fg_dim);
             p.text(egui::pos2(cols[5], y), egui::Align2::LEFT_CENTER, widgets::format_time(commit.time, now), FontId::proportional(12.5), c.fg_dim);
             p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, c.border.gamma_multiply(0.5)));
             let resp = if body.is_empty() { resp } else { resp.on_hover_text(format!("{}\n\n{body}", commit.summary)) };
@@ -1084,14 +1091,14 @@ pub fn commits_table(ui: &mut Ui, commits: &[(Commit, String)], total: usize) ->
 
 /// The same commits as a narrow list, beside the `picked` one. Returns the
 /// one clicked.
-pub fn commit_list(ui: &mut Ui, commits: &[(Commit, String)], picked: git2::Oid) -> Option<git2::Oid> {
+pub fn commit_list(ui: &mut Ui, commits: &[(Commit, String)], forge: &Forge, picked: git2::Oid) -> Option<git2::Oid> {
     let now = crate::review::now_secs();
     let mut clicked = None;
     pane_title(ui, "Commits", |_| {});
     egui::ScrollArea::vertical().id_salt("commit-list").auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         for (commit, _) in commits {
-            if widgets::commit_row(ui, commit, now, commit.id == picked).clicked() {
+            if widgets::commit_row(ui, commit, forge.link(commit.id, &commit.summary).as_ref(), now, commit.id == picked).clicked() {
                 clicked = Some(commit.id);
             }
         }
