@@ -1,22 +1,38 @@
-//! The panes: source control (files of the selection, as a list or a tree),
-//! the commit graph, stashes, settings, plus the activity and status bars.
+//! What the pages' cards hold: file lists (flat or as a tree), the commit
+//! graph, stashes, search, settings, plus the dialogs and the status bar.
 
-use eframe::egui::{self, Align, Align2, Color32, EventFilter, FontId, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use eframe::egui::{self, Align, Align2, Color32, FontId, Id, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
-use super::theme::Colors;
-use super::widgets::{self, Accent, FileRow, Icon, dir_row, file_row, icon_button, paint_icon, section_header, text_row};
-use crate::app::{Comparison, Confirm, FileSel, Selection, State, Tab};
+use super::pages::pane_title;
+use super::theme::{Colors, bold};
+use super::widgets::{self, Accent, FileRow, Icon, dir_row, file_row, icon_button, paint_icon, section_header};
+use crate::app::{Confirm, FileSel, Page, State};
 use crate::diff::analysis::Source;
 use crate::repo::{ChangedFile, RefKind};
 use crate::settings::{FileView, Fonts, Hinting, Theme};
 
-const LANE_W: f32 = 14.0;
-const GRAPH_ROW_H: f32 = 24.0;
+const LANE_W: f32 = 16.0;
+/// a commit in the full-width graph
+const GRAPH_ROW_H: f32 = 34.0;
 
 /// Centred, dimmed text for an empty pane.
 pub fn placeholder(ui: &mut Ui, text: &str) {
     let c = Colors::of(ui);
     ui.centered_and_justified(|ui| ui.label(RichText::new(text).color(c.fg_dim)));
+}
+
+/// An empty page: what belongs here, and how it gets here.
+pub fn empty(ui: &mut Ui, icon: Icon, title: &str, text: &str) {
+    let c = Colors::of(ui);
+    let rect = ui.available_rect_before_wrap();
+    let at = rect.center() - Vec2::new(0.0, 60.0);
+    ui.painter().circle_filled(at, 30.0, c.accent.gamma_multiply(0.14));
+    paint_icon(ui.painter(), Rect::from_center_size(at, Vec2::splat(28.0)), icon, c.accent_fg);
+    let width = (rect.width() - 32.0).min(420.0);
+    let text_rect = Rect::from_min_size(Pos2::new(rect.center().x - width / 2.0, at.y + 46.0), Vec2::new(width, 120.0));
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Center)));
+    ui.label(RichText::new(title).font(bold(16.0)).color(c.fg));
+    ui.add(egui::Label::new(RichText::new(text).color(c.fg_dim)).wrap());
 }
 
 /// A folder of the tree view (single-child folders are merged: `src/diff`).
@@ -81,21 +97,16 @@ enum Op {
     OpenMerge(String),
     Continue,
     Abort,
-    /// leave the comparison (back to the commit view)
-    CloseCompare,
-    /// open / close a compared commit's files
-    ToggleCompareCommit(git2::Oid),
-    /// show a commit in the Commit pane (leaving the comparison)
-    OpenCommit(git2::Oid),
     /// ask to take these files out of the commit
     RemoveFromCommit(git2::Oid, Vec<String>),
-    SwapCompare,
     /// a click, with Ctrl / Shift for multiple selection
     Click(FileSel, egui::Modifiers),
     Stage(Vec<FileSel>),
     Unstage(Vec<FileSel>),
     Discard(Vec<FileSel>),
     Toggle(String),
+    /// show the code the changeset moves
+    OpenFileMap,
 }
 
 fn paths(files: &[FileSel], source: Source) -> Vec<String> {
@@ -105,84 +116,70 @@ fn paths(files: &[FileSel], source: Source) -> Vec<String> {
 impl State {
     // ------------------------------------------------------------ source control
 
-    /// Source Control: always the local changes.
-    pub fn changes_ui(&mut self, ui: &mut Ui) {
-        self.files_pane(ui, false);
-    }
-
-    /// The files of the commit (or stash) picked in the graph.
-    pub fn commit_ui(&mut self, ui: &mut Ui) {
-        // analyse the commit (for its moved code) even with the diff closed
-        if self.compare.is_none()
-            && let Some(id) = self.commit
-        {
+    /// The page's files: local changes, or those of its commit, stash or
+    /// comparison.
+    pub fn files_pane(&mut self, ui: &mut Ui) {
+        // find the moved code whatever file is open
+        if let Some(source) = self.file_map_source() {
             let ctx = ui.ctx().clone();
-            let _ = self.analyses.get(Source::Commit(id), move || ctx.request_repaint());
+            let _ = self.analyses.get(source, move || ctx.request_repaint());
         }
-        // the pane works on `order`: lend it the Commit pane's
-        std::mem::swap(&mut self.order, &mut self.commit_order);
-        self.files_pane(ui, true);
-        std::mem::swap(&mut self.order, &mut self.commit_order);
-    }
+        let pane = Id::unique(("files-pane", self.page));
+        let focused = super::layout::keyboard_area(ui, pane);
+        let local = self.page == Page::Changes;
 
-    fn files_pane(&mut self, ui: &mut Ui, commit: bool) {
-        let c = Colors::of(ui);
-        let pane = Id::unique(("files-pane", commit));
-        let focused = ui.memory(|m| m.has_focus(pane));
-        let local = !commit;
-
-        // toolbar: what is shown, list / tree, refresh
-        let mut toggle_view = false;
-        let mut refresh = false;
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), |ui| {
-            ui.add_space(6.0);
-            if icon_button(ui, Icon::Refresh, "Refresh (F5)").clicked() {
-                refresh = true;
-            }
-            let (icon, tip) = match self.settings.file_view {
-                FileView::List => (Icon::Tree, "View as Tree"),
-                FileView::Tree => (Icon::List, "View as List"),
+        let title = match self.page {
+            Page::Changes => "Local changes".to_string(),
+            _ => format!("Files  {}", self.files.len()),
+        };
+        pane_title(ui, &title, |ui| {
+            let (icon, tip, other) = match self.settings.file_view {
+                FileView::List => (Icon::Tree, "View as Tree", FileView::Tree),
+                FileView::Tree => (Icon::List, "View as List", FileView::List),
             };
             if icon_button(ui, icon, tip).clicked() {
-                toggle_view = true;
+                self.settings.file_view = other;
             }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.add_space(10.0);
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                paint_icon(ui.painter(), r, Icon::Branch, c.fg_dim);
-                let what = match self.commit {
-                    _ if local => self.branch.clone(),
-                    _ if self.compare.is_some() => "comparing".to_string(),
-                    Some(id) => self.stashes.iter().find(|s| s.id == id).map_or_else(|| id.to_string()[..8].to_string(), |s| format!("stash@{{{}}}", s.index)),
-                    None => String::new(),
-                };
-                ui.label(RichText::new(what).color(c.fg_dim));
-            });
         });
-        if toggle_view {
-            self.settings.file_view = if self.settings.file_view == FileView::List { FileView::Tree } else { FileView::List };
-        }
-        if refresh {
-            self.reload_all();
-        }
 
         let mut ops = Vec::new();
         let mut order = Vec::new();
-        egui::ScrollArea::vertical().id_salt("changes-scroll").auto_shrink(false).show(ui, |ui| {
+        // where code moved, over the files: it's about all of them (a
+        // comparison has a tab for it)
+        if let Some(n) = self.move_count().filter(|&n| n > 0 && self.shows_map_row())
+            && widgets::file_map_row(ui, n, self.shows_map(), focused).on_hover_text("The code moved here: where each block was, and where it went").clicked()
+        {
+            ops.push(Op::OpenFileMap);
+        }
+        // the commit box sits under the list: leave it the room it took last time
+        let commit_box = local && self.operation.is_none();
+        let box_id = Id::unique("commit-box-height");
+        let box_h = if commit_box { ui.data(|d| d.get_temp::<f32>(box_id)).unwrap_or(150.0) } else { 0.0 };
+        egui::ScrollArea::vertical().id_salt("files-scroll").auto_shrink(false).max_height((ui.available_height() - box_h).max(60.0)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.commit {
                 _ if local => self.local_lists(ui, focused, &mut ops, &mut order),
-                _ if self.compare.is_some() => self.compare_files_ui(ui, focused, &mut ops, &mut order),
-                Some(id) => self.commit_files(ui, id, focused, &mut ops, &mut order),
-                None => placeholder(ui, "Click a commit in the graph (or a stash) to see the files it changed."),
+                Some(id) => self.file_rows(ui, &self.files, Source::Commit(id), "commit", &[], focused, &[], None, &mut ops, &mut order),
+                None => {
+                    if let Some(cmp) = self.compare.as_ref().filter(|_| self.page == Page::Compare) {
+                        self.file_rows(ui, &self.files, cmp.source(), "compare", &[], focused, &[], None, &mut ops, &mut order);
+                    }
+                }
             }
+            ui.add_space(8.0);
         });
+        if commit_box {
+            let top = ui.cursor().top();
+            self.commit_box(ui);
+            let h = ui.min_rect().bottom() - top;
+            ui.data_mut(|d| d.insert_temp(box_id, h));
+        }
         self.order = order;
         if local
             && let Some(i) = self.pending_row.take()
             && !self.order.is_empty()
         {
-            self.file = Some(self.order[i.min(self.order.len() - 1)].clone());
+            self.open(self.order[i.min(self.order.len() - 1)].clone());
         }
         if !ops.is_empty() {
             ui.memory_mut(|m| m.request_focus(pane));
@@ -197,42 +194,9 @@ impl State {
                 Op::RemoveFromCommit(target, paths) => {
                     self.confirm = Some(Confirm::RemoveFromCommit { target, removals: paths.into_iter().map(crate::repo::Removal::File).collect() });
                 }
-                Op::ToggleCompareCommit(id) => {
-                    if self.compare_open_commits.remove(&id).is_none() {
-                        match self.repo.changed_files(id) {
-                            Ok(files) => {
-                                self.file = files.first().map(|f| FileSel { source: Source::Commit(id), path: f.path.clone() });
-                                self.compare_open_commits.insert(id, files);
-                            }
-                            Err(e) => self.error = Some(e.to_string()),
-                        }
-                    }
-                }
-                Op::OpenCommit(id) => {
-                    self.select(Selection::Commit(id));
-                    self.show = Some(Tab::Commit);
-                }
                 Op::Continue => self.continue_operation(),
                 Op::Abort => self.confirm = Some(Confirm::Abort),
-                Op::CloseCompare => {
-                    self.compare = None;
-                    if let Some(id) = self.commit {
-                        self.commit = None;
-                        self.select_commit_files(id);
-                    } else {
-                        self.files.clear();
-                    }
-                }
-                Op::SwapCompare => {
-                    if let Some(c) = self.compare.clone() {
-                        if c.since_base {
-                            let (old, new) = (c.new_name.clone(), c.old_name.clone());
-                            self.compare_revs(&old, &new, true);
-                        } else {
-                            self.start_compare(Comparison { old: c.new, new: c.old, old_name: c.new_name, new_name: c.old_name, since_base: false });
-                        }
-                    }
-                }
+                Op::OpenFileMap => self.open_file_map(),
                 Op::Toggle(key) => {
                     if !self.collapsed.remove(&key) {
                         self.collapsed.insert(key);
@@ -244,7 +208,6 @@ impl State {
         // keyboard (like lazygit): ↑↓ / j k move, Shift extends the selection,
         // Space stages or unstages, d / Delete discards, Ctrl+A selects all
         if focused && self.confirm_discard.is_none() {
-            ui.memory_mut(|m| m.set_focus_lock_filter(pane, EventFilter { vertical_arrows: true, escape: true, ..Default::default() }));
             let (up, down, space, discard, all, escape, shift) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::ArrowUp) || i.key_pressed(egui::Key::K),
@@ -273,7 +236,7 @@ impl State {
                 } else {
                     self.picked.clear();
                 }
-                self.file = Some(sel);
+                self.open(sel);
             }
             if all {
                 self.picked = self.order.iter().cloned().collect();
@@ -284,11 +247,14 @@ impl State {
             if local && (space || discard) {
                 let targets = self.targets(None);
                 if space && !targets.is_empty() {
-                    self.stage_files(&paths(&targets, Source::Unstaged));
-                    self.unstage_files(&paths(&targets, Source::Staged));
-                    self.picked.clear();
                     // stay on the same row: the next file moves up into it
                     self.pending_row = at;
+                    let (unstaged, staged) = (paths(&targets, Source::Unstaged), paths(&targets, Source::Staged));
+                    if !unstaged.is_empty() {
+                        self.stage_and_advance(&unstaged, at);
+                    }
+                    self.unstage_files(&staged);
+                    self.picked.clear();
                 }
                 if discard && !targets.is_empty() {
                     self.confirm_discard = Some(targets);
@@ -317,7 +283,7 @@ impl State {
         {
             let (a, b) = (anchor.min(to), anchor.max(to));
             self.picked = self.order[a..=b].iter().cloned().collect();
-            self.file = Some(sel);
+            self.open(sel);
             return;
         }
         if mods.command {
@@ -329,7 +295,7 @@ impl State {
             if !self.picked.remove(&sel) {
                 self.picked.insert(sel.clone());
             }
-            self.file = Some(sel);
+            self.open(sel);
             return;
         }
         self.picked.clear();
@@ -337,6 +303,72 @@ impl State {
     }
 
     /// "Amend staged changes into …?" for the amend waiting on it.
+    /// Editing a commit's message: the whole message, then Save.
+    pub fn reword_ui(&mut self, ctx: &egui::Context) {
+        let Some((id, _)) = self.reword.as_ref() else { return };
+        let id = *id;
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        // looked up once per dialog: the push check walks the remote branches
+        let info_id = Id::unique(("reword-info", id));
+        let (later, pushed) = ctx.data(|d| d.get_temp::<(usize, bool)>(info_id)).unwrap_or_else(|| {
+            let later = self.repo.resolve("HEAD").ok().and_then(|h| self.repo.ahead_behind(id, h).ok()).map_or(0, |(ahead, _)| ahead);
+            let info = (later, self.repo.is_pushed(id));
+            ctx.data_mut(|d| d.insert_temp(info_id, info));
+            info
+        });
+        let short = id.to_string()[..8].to_string();
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("reword")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new("Edit commit message").font(bold(16.0)).color(c.fg));
+            ui.label(RichText::new(&short).monospace().color(c.fg_dim));
+            let Some((_, text)) = self.reword.as_mut() else { return };
+            let edit = ui.add(egui::TextEdit::multiline(text).id_salt("reword-message").desired_rows(6).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+            if !edit.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                edit.request_focus();
+            }
+            let empty = text.trim().is_empty();
+            let after = match later {
+                0 => "It's the latest commit.".to_string(),
+                1 => "The 1 commit after it is made again on top, unchanged.".to_string(),
+                n => format!("The {n} commits after it are made again on top, unchanged."),
+            };
+            ui.label(RichText::new(format!("{after} Files and local changes stay as they are.")).color(c.fg_dim));
+            if pushed {
+                ui.label(RichText::new("It's already pushed: the remote branch will need a force push.").color(c.danger));
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!empty, egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(c.focus)).on_disabled_hover_text("A commit needs a message").clicked() {
+                    decided = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
+                }
+                ui.label(RichText::new("Ctrl+Enter / Esc").small().color(c.fg_dim));
+            });
+            if !empty && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                decided = Some(true);
+            }
+        });
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
+        }
+        if decided.is_some() {
+            ctx.data_mut(|d| d.remove_temp::<(usize, bool)>(info_id));
+        }
+        match decided {
+            Some(true) => {
+                if let Some((id, text)) = self.reword.take() {
+                    self.reword_commit(id, &text);
+                }
+            }
+            Some(false) => self.reword = None,
+            None => {}
+        }
+    }
+
     pub fn confirm_amend_ui(&mut self, ctx: &egui::Context) {
         let Some(plan) = self.confirm_amend.clone() else { return };
         let c = Colors::new(ctx.global_style().visuals.dark_mode);
@@ -348,7 +380,7 @@ impl State {
         let modal = egui::Modal::new(Id::unique("confirm-amend")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(RichText::new("Amend staged changes into this commit?").size(16.0).strong().color(c.fg));
+            ui.label(RichText::new("Amend staged changes into this commit?").font(bold(16.0)).color(c.fg));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&short).monospace().color(c.fg_dim));
                 ui.label(RichText::new(&summary).color(c.fg));
@@ -423,7 +455,7 @@ impl State {
                 [f] => format!("Discard changes in {}?", file_name(&f.path)),
                 _ => format!("Discard changes in {} files?", files.len()),
             };
-            ui.label(RichText::new(title).size(16.0).strong().color(c.fg));
+            ui.label(RichText::new(title).font(bold(16.0)).color(c.fg));
             ui.add_space(2.0);
             if tracked > 0 {
                 ui.label(RichText::new(format!("{}: their unstaged changes are lost.", plural(tracked, "file", "files"))).color(c.fg));
@@ -451,7 +483,7 @@ impl State {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let verb = if untracked == files.len() { "Delete" } else { "Discard" };
-                let danger = egui::Button::new(RichText::new(verb).color(Color32::WHITE)).fill(c.deleted);
+                let danger = egui::Button::new(RichText::new(verb).color(Color32::WHITE)).fill(c.danger);
                 if ui.add(danger).clicked() {
                     decided = Some(true);
                 }
@@ -481,8 +513,8 @@ impl State {
         let c = Colors::of(ui);
         // git status's own words for the two sides
         let sections = [
-            (Source::Staged, "STAGED CHANGES", "will be committed", "staged", &self.status.staged, c.staged()),
-            (Source::Unstaged, "UNSTAGED CHANGES", "not staged for commit", "unstaged", &self.status.unstaged, c.unstaged()),
+            (Source::Staged, "Staged", "will be committed", "staged", &self.status.staged, c.staged()),
+            (Source::Unstaged, "Unstaged", "not staged for commit", "unstaged", &self.status.unstaged, c.unstaged()),
         ];
         let unsaved: Vec<String> = self.overrides().into_iter().map(|(p, _)| p).collect();
         self.operation_banner(ui, ops);
@@ -490,7 +522,7 @@ impl State {
             let key = "conflicts";
             let open = !self.collapsed.contains(key);
             let n = self.status.conflicted.len();
-            let (toggle, _) = section_header(ui, "MERGE CHANGES", n, open, Accent { color: Some(c.deleted), hint: "conflicts to resolve" }, &[]);
+            let (toggle, _) = section_header(ui, "Conflicts", n, open, Accent { color: Some(c.deleted), hint: "to resolve" }, &[]);
             if toggle {
                 ops.push(Op::Toggle(key.into()));
             }
@@ -499,7 +531,7 @@ impl State {
                     let selected = self.merge_path.as_deref() == Some(f.path.as_str());
                     let dirty = self.merges.get(&f.path).is_some_and(|m| m.dirty());
                     let name = format!("{}{}", file_name(&f.path), if dirty { " ●" } else { "" });
-                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: Some(c.deleted), moved: false });
+                    let (resp, _) = file_row(ui, FileRow { path: &f.path, name: &name, detail: parent(&f.path), status: '!', depth: 0, selected, focused, actions: &[], stripe: None });
                     if resp.clicked() {
                         ops.push(Op::OpenMerge(f.path.clone()));
                     }
@@ -550,17 +582,70 @@ impl State {
                 Source::Staged => &[(Icon::Minus, "Unstage Changes")],
                 _ => &[(Icon::Discard, "Discard Changes"), (Icon::Plus, "Stage Changes")],
             };
-            self.file_rows(ui, files, source, key, actions, focused, &unsaved, Some(color), ops, order);
+            self.file_rows(ui, files, source, key, actions, focused, &unsaved, None, ops, order);
         }
     }
 
     /// The merge / rebase in progress: what it is, Continue and Abort.
+    /// Under the local changes: the message, and the button that commits
+    /// what is staged (or amends the last commit). Ctrl+Enter commits too.
+    fn commit_box(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        let staged = self.status.staged.len();
+        let unsaved = !self.overrides().is_empty();
+        super::layout::rule(ui);
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let hint = if self.commit_amend { "The last commit's message" } else { "Commit message" };
+            let edit = ui.add(egui::TextEdit::multiline(&mut self.commit_message).id_salt("commit-message").hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
+            let ctrl_enter = edit.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+
+            let empty = self.commit_message.trim().is_empty();
+            let why = if empty {
+                Some("Write a message first")
+            } else if staged == 0 && !self.commit_amend {
+                Some("Stage the files to commit first")
+            } else {
+                None
+            };
+            let mut amend = self.commit_amend;
+            let mut go = false;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut amend, "Amend").on_hover_text("Put the staged changes and this message into the last commit instead (git commit --amend)");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let files = match staged {
+                        0 => String::new(),
+                        1 => " 1 file".into(),
+                        n => format!(" {n} files"),
+                    };
+                    let label = if self.commit_amend { format!("Amend{files}") } else { format!("Commit{files} to {}", self.branch) };
+                    let button = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(c.focus);
+                    let r = ui.add_enabled(why.is_none(), button);
+                    let r = match why {
+                        Some(w) => r.on_disabled_hover_text(w),
+                        None => r.on_hover_text("Ctrl+Enter in the message"),
+                    };
+                    go = r.clicked();
+                });
+            });
+            if unsaved {
+                ui.label(RichText::new("Unsaved edits in the editor aren't part of it until they're saved and staged.").small().color(c.fg_dim));
+            }
+            if amend != self.commit_amend {
+                self.set_commit_amend(amend);
+            }
+            if (go || ctrl_enter) && why.is_none() {
+                self.commit_changes();
+            }
+        });
+    }
+
     fn operation_banner(&self, ui: &mut Ui, ops: &mut Vec<Op>) {
         let Some(op) = &self.operation else { return };
         let c = Colors::of(ui);
         let n = self.status.conflicted.len();
         let accent = if n > 0 { c.deleted } else { c.staged() };
-        egui::Frame::NONE.fill(accent.gamma_multiply(0.12)).stroke(Stroke::new(1.0, accent.gamma_multiply(0.6))).inner_margin(Margin::same(8)).outer_margin(Margin { left: 8, right: 8, top: 4, bottom: 8 }).corner_radius(4).show(ui, |ui| {
+        egui::Frame::NONE.fill(accent.gamma_multiply(0.12)).stroke(Stroke::new(1.0, accent.gamma_multiply(0.6))).inner_margin(Margin::same(10)).outer_margin(Margin { left: 10, right: 10, top: 2, bottom: 10 }).corner_radius(8).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.add(egui::Label::new(RichText::new(&op.title).strong().color(c.fg)).wrap());
             let what = match n {
@@ -588,184 +673,73 @@ impl State {
         });
     }
 
-    /// Two revisions compared: what against what, then the files.
-    fn compare_files_ui(&self, ui: &mut Ui, focused: bool, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        let Some(cmp) = &self.compare else { return };
-        let c = Colors::of(ui);
-        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 8, top: 2, bottom: 8 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&cmp.old_name).strong().color(c.deleted));
-                ui.label(RichText::new(if cmp.since_base { "…" } else { "→" }).color(c.fg_dim));
-                ui.label(RichText::new(&cmp.new_name).strong().color(c.added));
-            });
-            let what = if cmp.since_base {
-                format!("changes on {} since it branched off {} (merge base {})", cmp.new_name, cmp.old_name, &cmp.old.to_string()[..8])
-            } else {
-                format!("{} → {}", &cmp.old.to_string()[..8], &cmp.new.to_string()[..8])
+    /// "Merge…" in the Branch Review: how to bring the branch into its
+    /// target (merge commit, squash, rebase), then do it.
+    fn merge_review_dialog(&mut self, ctx: &egui::Context, branch: &str, target: &str) {
+        use crate::review::MergeMethod;
+        let c = Colors::new(ctx.global_style().visuals.dark_mode);
+        let n = self.review.total_commits;
+        let commits = if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
+        let behind = self.review.behind;
+        let pushed = self.review.head.is_some_and(|h| self.repo.is_pushed(h));
+        let mut method = self.settings.review_merge_method;
+        let mut decided = None;
+        let modal = egui::Modal::new(Id::unique("confirm-merge-review")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(RichText::new(format!("Merge {branch} into {target}")).font(bold(16.0)).color(c.fg));
+            ui.add_space(2.0);
+            let about = |m: MergeMethod| match m {
+                MergeMethod::Merge => format!("The {commits} keep their place, joined to {target} by a merge commit (git merge --no-ff). Conflicts open on the Changes page to resolve."),
+                MergeMethod::Squash => format!("The {commits} become one new commit on {target}, with the message below. Nothing changes if it would conflict."),
+                MergeMethod::Rebase if behind == 0 => format!("{branch} is already on top of {target}: {target} only fast-forwards to its {commits}."),
+                MergeMethod::Rebase => format!("The {commits} are replayed on top of {target}, then {target} fast-forwards to them. If one conflicts, resolve it and Continue, then Merge… again."),
             };
-            ui.add(egui::Label::new(RichText::new(what).small().color(c.fg_dim)).wrap());
-            if let (Ok(a), Ok(b)) = (self.repo.resolve(&cmp.old_name), self.repo.resolve(&cmp.new_name))
-                && let Ok((ahead, behind)) = self.repo.ahead_behind(a, b)
-            {
-                let commits = |n: usize| if n == 1 { "1 commit".to_string() } else { format!("{n} commits") };
-                ui.label(RichText::new(format!("{} is {} ahead of {} and {behind} behind", cmp.new_name, commits(ahead), cmp.old_name)).small().color(c.fg_dim));
-            }
-            ui.horizontal(|ui| {
-                if ui.small_button("⇄ Swap").clicked() {
-                    ops.push(Op::SwapCompare);
-                }
-                if ui.small_button("Close").on_hover_text("Back to the picked commit").clicked() {
-                    ops.push(Op::CloseCompare);
-                }
-            });
-        });
-        // git log: what each side has that the other doesn't
-        let ahead_hint = format!("on {}, not on {}", cmp.new_name, cmp.old_name);
-        let behind_hint = format!("on {}, not on {}", cmp.old_name, cmp.new_name);
-        let logs = [("COMMITS", "compare-ahead", &self.compare_log[0], ahead_hint, c.added), (&*format!("ONLY ON {}", cmp.old_name.to_uppercase()), "compare-behind", &self.compare_log[1], behind_hint, c.deleted)];
-        for (i, (title, key, (commits, total), hint, color)) in logs.into_iter().enumerate() {
-            if i == 1 && *total == 0 {
-                continue; // nothing on the base side: no section
-            }
-            // the base side's commits start folded
-            let open = if i == 0 { !self.collapsed.contains(key) } else { self.collapsed.contains(key) };
-            let (toggle, _) = section_header(ui, title, *total, open, Accent { color: Some(color), hint: &hint }, &[]);
-            if toggle {
-                ops.push(Op::Toggle(key.into()));
-            }
-            if !open {
-                continue;
-            }
-            if commits.is_empty() {
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(23.0);
-                    ui.label(RichText::new("No commits.").color(c.fg_dim));
+            for m in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
+                ui.radio_value(&mut method, m, RichText::new(m.label()).font(bold(13.0)).color(c.fg));
+                ui.indent(m.label(), |ui| {
+                    ui.add(egui::Label::new(RichText::new(about(m)).color(c.fg_dim)).wrap());
                 });
-                ui.add_space(5.0);
             }
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            for commit in commits {
-                let files = self.compare_open_commits.get(&commit.id);
-                let resp = log_row(ui, commit, files.is_some(), now, Some(color));
-                if resp.clicked() {
-                    ops.push(Op::ToggleCompareCommit(commit.id));
-                }
-                resp.context_menu(|ui| {
-                    if ui.button("Open Commit").clicked() {
-                        ops.push(Op::OpenCommit(commit.id));
-                        ui.close();
-                    }
-                    if ui.button("Copy Commit Hash").clicked() {
-                        ui.ctx().copy_text(commit.id.to_string());
-                        ui.close();
-                    }
-                });
-                if let Some(files) = files {
-                    let fkey = format!("compare-commit-{}", commit.id);
-                    ui.indent(fkey.clone(), |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        self.file_rows(ui, files, Source::Commit(commit.id), &fkey, &[], focused, &[], None, ops, order);
+            match method {
+                MergeMethod::Squash => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Commit message").color(c.fg));
+                    // a branch of many commits has a long one
+                    egui::ScrollArea::vertical().id_salt("merge-message").max_height(220.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut self.review.merge_message).desired_rows(6).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
                     });
                 }
+                MergeMethod::Rebase if pushed && behind > 0 => {
+                    ui.label(RichText::new(format!("{branch} is already pushed: its commits get new hashes, so it would need a force push.")).color(c.modified));
+                }
+                _ => {}
             }
-            if *total > commits.len() {
-                ui.horizontal(|ui| {
-                    ui.add_space(23.0);
-                    ui.label(RichText::new(format!("… and {} more", total - commits.len())).color(c.fg_dim));
-                });
-            }
-            ui.add_space(6.0);
-        }
-
-        // git diff: the whole change
-        let key = "compare";
-        let open = !self.collapsed.contains(key);
-        let (toggle, _) = section_header(ui, "FILES CHANGED", self.files.len(), open, Accent::default(), &[]);
-        if toggle {
-            ops.push(Op::Toggle(key.into()));
-        }
-        if self.files.is_empty() {
+            ui.add_space(2.0);
+            ui.label(RichText::new(format!("Checks out {target} and does it locally: nothing is pushed.")).small().color(c.fg_dim));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add_space(23.0);
-                ui.label(RichText::new("No differences.").color(c.fg_dim));
-            });
-        } else if open {
-            self.file_rows(ui, &self.files, Source::Compare(cmp.old, cmp.new), key, &[], focused, &[], None, ops, order);
-        }
-    }
-
-    /// "Compare…": two revisions to compare.
-    pub fn compare_dialog(&mut self, ctx: &egui::Context) {
-        if !self.compare_open {
-            return;
-        }
-        let c = Colors::new(ctx.global_style().visuals.dark_mode);
-        let mut open = true;
-        let mut go = false;
-        let mut names: Vec<(String, RefKind)> = self.refs.values().flatten().map(|r| (r.name.clone(), r.kind)).collect();
-        names.sort_by_key(|(n, k)| (*k as u8, n.to_lowercase()));
-        names.dedup_by(|a, b| a.0 == b.0);
-        egui::Window::new("Compare").id(Id::unique("compare-dialog")).collapsible(false).resizable(false).open(&mut open).default_width(420.0).anchor(Align2::CENTER_TOP, Vec2::new(0.0, 80.0)).show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(RichText::new("Compare two branches, tags or commits (any revision git understands).").color(c.fg_dim));
-            for (i, label) in ["Base", "Compare"].into_iter().enumerate() {
-                ui.add_space(2.0);
-                ui.label(RichText::new(label).strong());
-                let edit = ui.add(egui::TextEdit::singleline(&mut self.compare_inputs[i]).hint_text("main, v1.0, abc123, HEAD~3").desired_width(f32::INFINITY));
-                if i == 0 && ui.memory(|m| m.focused().is_none()) {
-                    edit.request_focus();
+                let ok = method != MergeMethod::Squash || !self.review.merge_message.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new(method.verb()).color(Color32::WHITE)).fill(c.focus)).on_disabled_hover_text("Write a commit message").clicked() {
+                    decided = Some(true);
                 }
-                let text = self.compare_inputs[i].trim().to_string();
-                match self.repo.resolve(&text) {
-                    Ok(id) if !text.is_empty() => {
-                        let summary = self.repo.summary(id).unwrap_or_default();
-                        ui.label(RichText::new(format!("✓ {}  {summary}", &id.to_string()[..8])).small().color(c.added));
-                    }
-                    _ if text.is_empty() => {}
-                    _ => {
-                        ui.label(RichText::new("✗ not a branch, tag or commit").small().color(c.deleted));
-                    }
+                if ui.button("Cancel").clicked() {
+                    decided = Some(false);
                 }
-                if edit.has_focus() {
-                    let q = text.to_lowercase();
-                    let hits: Vec<&(String, RefKind)> = names.iter().filter(|(n, _)| q.is_empty() || n.to_lowercase().contains(&q)).filter(|(n, _)| *n != text).take(6).collect();
-                    for (n, kind) in hits {
-                        let kind = match kind {
-                            RefKind::Tag => "tag",
-                            RefKind::Remote => "remote",
-                            _ => "branch",
-                        };
-                        if ui.selectable_label(false, format!("{n}   {kind}")).clicked() {
-                            self.compare_inputs[i] = n.clone();
-                        }
-                    }
-                }
-            }
-            ui.add_space(4.0);
-            ui.checkbox(&mut self.compare_since_base, "Since they diverged (from the merge base, like GitHub)")
-                .on_hover_text("On: only what Compare changed since it branched off Base.\nOff: Base's tree against Compare's tree.");
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let ok = self.compare_inputs.iter().all(|t| self.repo.resolve(t.trim()).is_ok() && !t.trim().is_empty());
-                let b = egui::Button::new(RichText::new("Compare").color(Color32::WHITE)).fill(c.focus);
-                if ui.add_enabled(ok, b).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    go = true;
-                }
-                if ui.button("⇄ Swap").clicked() {
-                    self.compare_inputs.swap(0, 1);
-                }
+                ui.label(RichText::new("Esc").small().color(c.fg_dim));
             });
         });
-        if go {
-            let [a, b] = self.compare_inputs.clone();
-            self.compare_revs(a.trim(), b.trim(), self.compare_since_base);
-            open = false;
+        self.settings.review_merge_method = method;
+        if modal.should_close() && decided.is_none() {
+            decided = Some(false);
         }
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.compare_open = false;
+        match decided {
+            Some(true) => {
+                self.confirm = None;
+                self.merge_review(branch, target, method);
+            }
+            Some(false) => self.confirm = None,
+            None => {}
         }
     }
 
@@ -790,7 +764,7 @@ impl State {
         let modal = egui::Modal::new(Id::unique("confirm-remove")).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(RichText::new(what).size(16.0).strong().color(c.fg));
+            ui.label(RichText::new(what).font(bold(16.0)).color(c.fg));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&target.to_string()[..8]).monospace().color(c.fg_dim));
                 ui.label(RichText::new(&summary).color(c.fg));
@@ -818,7 +792,7 @@ impl State {
                 if ui.add(egui::Button::new(RichText::new("Keep in Local Changes").color(Color32::WHITE)).fill(c.focus)).clicked() {
                     decided = Some(Some(true));
                 }
-                if ui.add(egui::Button::new(RichText::new("Delete Permanently").color(Color32::WHITE)).fill(c.deleted)).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Delete Permanently").color(Color32::WHITE)).fill(c.danger)).clicked() {
                     decided = Some(Some(false));
                 }
                 if ui.button("Cancel").clicked() {
@@ -846,6 +820,10 @@ impl State {
             self.remove_dialog(ctx, *target, removals);
             return;
         }
+        if let Confirm::MergeReview { branch, target } = &what {
+            self.merge_review_dialog(ctx, branch, target);
+            return;
+        }
         let op = self.operation.as_ref().map(|o| o.title.clone()).unwrap_or_default();
         let (title, body, verb, danger): (String, String, &str, bool) = match &what {
             Confirm::Abort => (format!("Abort? {op}"), "Everything goes back to how it was before it started: resolutions and other changes made during it are lost.".into(), "Abort", true),
@@ -859,23 +837,29 @@ impl State {
                 (format!("Use the {side} version of {}?", file_name(path)), format!("The whole file becomes the {side} side's version (deleted if that side deleted it) and is marked resolved. Any resolution work in it is lost."), "Use It", true)
             }
             Confirm::RemoveFromCommit { .. } => return, // its own dialog
-            Confirm::MergeReview { branch, target } => (
-                format!("Merge {branch} into {target}?"),
-                format!("Checks out {target} and runs git merge {branch} in it, locally (nothing is pushed). If it conflicts, the conflicted files show under MERGE CHANGES to resolve."),
-                "Merge",
-                false,
-            ),
-            Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files show under MERGE CHANGES to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
+            Confirm::MergeReview { .. } => return, // its own dialog
+            Confirm::MoveCommit { id, by } => {
+                let summary = self.repo.summary(*id).unwrap_or_default();
+                let n = by.unsigned_abs();
+                let places = if n == 1 { "1 place".to_string() } else { format!("{n} places") };
+                (
+                    format!("Move \"{summary}\" {} {places}?", if *by > 0 { "up" } else { "down" }),
+                    format!("It's already pushed: the remote's {} will need a force push (git push --force-with-lease) to take the new order, and anyone who pulled it will have to rebase.", self.branch),
+                    "Move It",
+                    true,
+                )
+            }
+            Confirm::MergeBranch(name) => (format!("Merge {name} into {}?", self.branch), "Runs git merge. If it conflicts, the conflicted files open on the Changes page to resolve in the merge editor (or Abort to undo).".into(), "Merge", false),
         };
         let mut decided = None;
         let modal = egui::Modal::new(Id::unique("confirm-op")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(RichText::new(title).size(16.0).strong().color(c.fg));
+            ui.label(RichText::new(title).font(bold(16.0)).color(c.fg));
             ui.add(egui::Label::new(RichText::new(body).color(c.fg)).wrap());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let fill = if danger { c.deleted } else { c.focus };
+                let fill = if danger { c.danger } else { c.focus };
                 if ui.add(egui::Button::new(RichText::new(verb).color(Color32::WHITE)).fill(fill)).clicked() {
                     decided = Some(true);
                 }
@@ -901,51 +885,22 @@ impl State {
         }
     }
 
-    fn commit_files(&self, ui: &mut Ui, id: git2::Oid, focused: bool, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        let c = Colors::of(ui);
-        let (summary, meta) = match self.commits.iter().find(|x| x.id == id) {
-            Some(x) => {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                (x.summary.clone(), format!("{} · {} · {}", &x.id.to_string()[..8], x.author, widgets::format_time(x.time, now)))
-            }
-            None => match self.stashes.iter().find(|s| s.id == id) {
-                Some(s) => (s.message.clone(), format!("stash@{{{}}} · {}", s.index, &id.to_string()[..8])),
-                None => (String::new(), id.to_string()[..8].to_string()),
-            },
-        };
-        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 2, bottom: 8 }).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            ui.add(egui::Label::new(RichText::new(summary).strong().color(c.fg)).wrap());
-            ui.label(RichText::new(meta).small().color(c.fg_dim));
-        });
-        let key = "commit";
-        let open = !self.collapsed.contains(key);
-        let (toggle, _) = section_header(ui, "FILES CHANGED", self.files.len(), open, Accent::default(), &[]);
-        if toggle {
-            ops.push(Op::Toggle(key.into()));
-        }
-        if open {
-            self.file_rows(ui, &self.files, Source::Commit(id), key, &[], focused, &[], None, ops, order);
-        }
-    }
-
     /// Files as a list (name, then the folder dimmed) or as a folder tree.
     #[allow(clippy::too_many_arguments)]
     fn file_rows(&self, ui: &mut Ui, files: &[ChangedFile], source: Source, key: &str, actions: &[(Icon, &str)], focused: bool, unsaved: &[String], accent: Option<Color32>, ops: &mut Vec<Op>, order: &mut Vec<FileSel>) {
-        // files with moved code, once tree-diff has looked at them
-        let views = self.analyses.ready(source).cloned();
-        let moved = views.as_ref().map(|v| v.moved_files()).unwrap_or_default();
         let mut row = |ui: &mut Ui, f: &ChangedFile, depth: usize, detail: &str, order: &mut Vec<FileSel>, ops: &mut Vec<Op>| {
             let sel = FileSel { source, path: f.path.clone() };
-            let selected = self.file.as_ref() == Some(&sel) || self.picked.contains(&sel);
+            let selected = (self.file.as_ref() == Some(&sel) && !self.shows_map()) || self.picked.contains(&sel);
             let mut name = file_name(&f.path).to_string();
             if source == Source::Unstaged && unsaved.contains(&f.path) {
                 name.push_str(" ●");
             }
-            let moves = moved.get(f.path.as_str()).copied();
-            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent, moved: moves.is_some() });
-            let resp = match moves {
-                Some(n) => resp.on_hover_text(format!("⇄ code moved {} this file ({n} {})", if f.status == 'D' { "out of" } else { "into or out of" }, if n == 1 { "block" } else { "blocks" })),
+            // a renamed file: where it was, after it
+            let renamed = f.old_path.as_deref().map(|o| renamed_from(o, &f.path, detail));
+            let detail = renamed.as_deref().unwrap_or(detail);
+            let (resp, action) = file_row(ui, FileRow { path: &f.path, name: &name, detail, status: f.status, depth, selected, focused, actions, stripe: accent });
+            let resp = match &f.old_path {
+                Some(o) => resp.on_hover_text(format!("Renamed from {o}")),
                 None => resp,
             };
             // buttons and the menu act on the selection when this row is in it
@@ -1028,35 +983,39 @@ impl State {
 
     // ------------------------------------------------------------ graph
 
-    pub fn graph_ui(&mut self, ui: &mut Ui) {
+    /// The commit graph. With a commit open beside it (`narrow`) a row has
+    /// two lines instead of columns.
+    pub fn graph_ui(&mut self, ui: &mut Ui, narrow: bool) {
         let c = Colors::of(ui);
         let full = ui.available_rect_before_wrap();
-        let wide = full.width() > 640.0;
-        let lanes = self.rows.iter().map(|r| r.width).max().unwrap_or(1).min(12);
-        let graph_w = (lanes as f32 * LANE_W + 14.0).max(64.0);
-        let (date_w, author_w, hash_w) = if wide { (120.0, 140.0, 78.0) } else { (0.0, 0.0, 0.0) };
+        let row_h = if narrow { widgets::COMMIT_ROW_H } else { GRAPH_ROW_H };
+        let lanes = self.rows.iter().map(|r| r.width).max().unwrap_or(1).min(if narrow { 6 } else { 12 });
+        let graph_w = lanes as f32 * LANE_W + 26.0;
+        let (author_w, date_w, hash_w) = if narrow { (0.0, 0.0, 14.0) } else { (190.0, 120.0, 92.0) };
         let cols = move |r: Rect| {
             let hash_x = r.right() - hash_w;
-            let author_x = hash_x - author_w;
-            let date_x = author_x - date_w;
-            (r.left() + graph_w, date_x, author_x, hash_x)
+            let date_x = hash_x - date_w;
+            let author_x = date_x - author_w;
+            (r.left() + graph_w, author_x, date_x, hash_x)
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
 
         // branch picker: all branches, or the history of one branch / tag / commit
         let mut pick: Option<Option<String>> = None;
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.add_space(8.0);
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(12.0);
             let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
             paint_icon(ui.painter(), r, Icon::Branch, c.fg_dim);
             let label = self.graph_focus.clone().unwrap_or_else(|| "All branches".into());
             let combo = egui::ComboBox::from_id_salt("graph-focus")
-                .width(280.0)
+                .width(if narrow { (full.width() - 130.0).clamp(80.0, 280.0) } else { 280.0 })
+                .truncate()
                 .height(440.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    pick = self.branch_picker(ui);
+                    let current = self.graph_focus.clone();
+                    pick = self.rev_picker(ui, current.as_deref(), true);
                     if pick.is_some() {
                         ui.close();
                     }
@@ -1065,33 +1024,50 @@ impl State {
                 egui::Popup::open_id(ui.ctx(), combo.response.id.with("popup"));
             }
             combo.response.on_hover_text("Show the history of one branch, tag or commit");
-            if self.graph_focus.is_some() {
+            if self.graph_focus.is_some() && !narrow {
                 if ui.button("Show All Branches").clicked() {
                     pick = Some(None);
                 }
                 ui.label(RichText::new(format!("{} commits", self.commits.len())).color(c.fg_dim));
             }
-            if let Some(n) = &self.focus_notice {
+            if let Some(n) = self.focus_notice.as_ref().filter(|_| !narrow) {
                 ui.label(RichText::new(n).color(c.modified));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
-                if ui.button("Compare…").on_hover_text("Compare two branches, tags or commits").clicked() {
-                    if self.compare_inputs[1].is_empty() {
-                        self.compare_inputs = [self.branch.clone(), String::new()];
-                    }
-                    self.compare_open = true;
-                }
-                let moved = egui::Button::new(RichText::new("⇄ Moved Code").color(if self.moves_filter { c.fg } else { c.fg_dim })).selected(self.moves_filter);
-                if ui.add(moved).on_hover_text("Only the commits that move code, within a file or between files").clicked() {
+                let tip = "Only the commits that move code, within a file or between files";
+                let moved = if narrow {
+                    icon_button(ui, Icon::Moved, tip)
+                } else {
+                    ui.add(egui::Button::new(RichText::new("⇄ Moved code").color(if self.moves_filter { c.accent_fg } else { c.fg })).selected(self.moves_filter)).on_hover_text(tip)
+                };
+                if moved.clicked() {
                     self.moves_filter = !self.moves_filter;
                 }
-                if self.moves_filter {
+                if self.moves_filter && !narrow {
                     ui.add(egui::DragValue::new(&mut self.moves_min_lines).range(1..=500).speed(0.2).prefix("≥ ").suffix(" lines"))
                         .on_hover_text("Only moves of at least this many lines (in all)");
                 }
             });
         });
+
+        // why the last move or reword didn't happen, until dismissed
+        if let Some(notice) = self.history_notice.clone() {
+            let mut close = false;
+            egui::Frame::NONE.fill(c.deleted.gamma_multiply(0.12)).stroke(Stroke::new(1.0, c.deleted.gamma_multiply(0.6))).inner_margin(Margin::symmetric(10, 6)).outer_margin(Margin { left: 10, right: 10, top: 0, bottom: 8 }).corner_radius(6).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = icon_button(ui, Icon::Close, "Dismiss").clicked();
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(notice).color(c.fg)).wrap());
+                        });
+                    });
+                });
+            });
+            if close {
+                self.history_notice = None;
+            }
+        }
 
         // only commits that move code: scanned in the background, newest first
         let filter = self.moves_filter;
@@ -1115,7 +1091,7 @@ impl State {
                 format!("{} of {} commits move code", visible.len(), ids.len())
             };
             ui.horizontal(|ui| {
-                ui.add_space(10.0);
+                ui.add_space(14.0);
                 if running {
                     ui.spinner();
                 }
@@ -1123,146 +1099,191 @@ impl State {
             });
         }
 
-        // column headers
-        let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
-        {
+        if narrow {
+            super::layout::rule(ui);
+        } else {
+            let (head, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
             let p = ui.painter_at(head);
-            let (desc_x, date_x, author_x, hash_x) = cols(head);
-            let font = FontId::proportional(11.5);
-            let y = head.center().y;
-            p.text(Pos2::new(head.left() + 8.0, y), Align2::LEFT_CENTER, "Graph", font.clone(), c.fg_dim);
-            p.text(Pos2::new(desc_x, y), Align2::LEFT_CENTER, "Description", font.clone(), c.fg_dim);
-            if wide {
-                p.text(Pos2::new(date_x, y), Align2::LEFT_CENTER, "Date", font.clone(), c.fg_dim);
-                p.text(Pos2::new(author_x, y), Align2::LEFT_CENTER, "Author", font.clone(), c.fg_dim);
-                p.text(Pos2::new(hash_x, y), Align2::LEFT_CENTER, "Commit", font, c.fg_dim);
+            let (desc_x, author_x, date_x, hash_x) = cols(head);
+            for (x, label) in [(head.left() + 14.0, "Graph"), (desc_x, "Commit"), (author_x, "Author"), (date_x, "Date"), (hash_x, "Hash")] {
+                p.text(Pos2::new(x, head.center().y - 2.0), Align2::LEFT_CENTER, label, FontId::proportional(11.5), c.fg_dim);
             }
             p.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, c.border));
         }
+        ui.spacing_mut().item_spacing.y = 0.0;
 
         let row_bg = |ui: &Ui, rect: Rect, selected: bool, hovered: bool| {
             if selected {
-                ui.painter().rect_filled(rect, 0.0, c.list_active);
+                ui.painter().rect_filled(widgets::row_shape(rect), 6.0, c.list_active);
             } else if hovered {
-                ui.painter().rect_filled(rect, 0.0, c.list_hover);
+                ui.painter().rect_filled(widgets::row_shape(rect), 6.0, c.list_hover);
             }
         };
+        let lane_x = |rect: Rect, lane: usize| rect.left() + 18.0 + lane as f32 * LANE_W;
 
         // local changes, pinned above the history
         let (staged, unstaged) = (self.status.staged.len(), self.status.unstaged.len());
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GRAPH_ROW_H), Sense::click());
-        let selected = self.selected == Some(Selection::Local);
-        row_bg(ui, rect, selected, resp.hovered());
+        row_bg(ui, rect, false, resp.hovered());
         let p = ui.painter_at(rect);
         let mid = rect.center().y;
-        let lane0 = rect.left() + 8.0 + self.rows.first().map_or(0, |r| r.lane) as f32 * LANE_W;
-        p.circle_stroke(Pos2::new(lane0, mid), 4.0, Stroke::new(1.5, c.fg_dim));
+        // a dashed ring: not a commit yet
+        let ring: Vec<Pos2> = (0..=24).map(|i| Pos2::new(lane_x(rect, self.rows.first().map_or(0, |r| r.lane)), mid) + 5.0 * Vec2::angled(i as f32 / 24.0 * std::f32::consts::TAU)).collect();
+        p.extend(egui::Shape::dashed_line(&ring, Stroke::new(1.5, c.fg_dim), 2.6, 2.0));
         let (desc_x, ..) = cols(rect);
-        let fg = if selected { c.list_active_fg } else { c.fg };
+        let fg = c.fg;
         let body = egui::TextStyle::Body.resolve(ui.style());
         let conflicted = self.status.conflicted.len();
         if let Some(op) = &self.operation {
             let r = p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, &op.title, body, fg);
             if conflicted > 0 {
                 p.circle_filled(Pos2::new(r.right() + 16.0, mid), 4.0, c.deleted);
-                p.text(Pos2::new(r.right() + 24.0, mid), Align2::LEFT_CENTER, format!("{conflicted} conflicted"), FontId::proportional(12.0), if selected { fg } else { c.deleted });
+                p.text(Pos2::new(r.right() + 24.0, mid), Align2::LEFT_CENTER, format!("{conflicted} conflicted"), FontId::proportional(12.0), c.deleted);
             }
         } else if staged + unstaged == 0 {
             p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Working tree clean", body, fg);
         } else {
-            let r = p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Uncommitted Changes", body, fg);
+            let r = p.text(Pos2::new(desc_x, mid), Align2::LEFT_CENTER, "Uncommitted changes", body, fg);
             let mut x = r.right() + 12.0;
             for (n, word, color) in [(staged, "staged", c.staged()), (unstaged, "unstaged", c.unstaged())] {
                 if n > 0 {
                     p.circle_filled(Pos2::new(x + 4.0, mid), 4.0, color);
-                    let r = p.text(Pos2::new(x + 12.0, mid), Align2::LEFT_CENTER, format!("{n} {word}"), FontId::proportional(12.0), if selected { fg } else { color });
+                    let r = p.text(Pos2::new(x + 12.0, mid), Align2::LEFT_CENTER, format!("{n} {word}"), FontId::proportional(12.0), color);
                     x = r.right() + 12.0;
                 }
             }
         }
-        if resp.clicked() {
-            self.select(Selection::Local);
-            self.show = Some(Tab::Changes);
+        if resp.on_hover_text("Open the Changes page").clicked() {
+            self.go(Page::Changes);
+            return;
         }
 
         let mut clicked = None;
         let mut amend_into = None;
+        let mut reword = None;
+        let mut move_commit = None;
         let mut compare: Option<(String, String)> = None;
-        let mut compare_base: Option<(String, String)> = None;
         let mut mark_for_compare = None;
-        let mut merge_branch = None;
+        // dragging a commit along the branch: where each of the branch's
+        // commits sits on it (newest 0), following first parents from HEAD
+        let chain: std::collections::HashMap<git2::Oid, usize> = if self.dragging.is_some() { self.head_chain() } else { Default::default() };
+        let mut drop_at: Option<(Rect, isize)> = None;
+        let mut drag_started = None;
+        let mut drag_stopped = false;
+        let pointer = ui.ctx().pointer_interact_pos();
         let move_info = |id: &git2::Oid| self.move_scan.as_ref().filter(|_| filter).and_then(|(s, ..)| s.found.get(id).copied());
-        egui::ScrollArea::vertical().id_salt(if filter { "graph-moves-scroll" } else { "graph-scroll" }).auto_shrink(false).show_rows(ui, GRAPH_ROW_H, visible.len(), |ui, range| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt((if filter { "graph-moves-scroll" } else { "graph-scroll" }, narrow)).auto_shrink(false);
+        if std::mem::take(&mut self.reveal_commit)
+            && let Some(at) = visible.iter().position(|&i| Some(self.commits[i].id) == self.commit)
+        {
+            scroll = scroll.vertical_scroll_offset((at as f32 * row_h - ui.available_height() * 0.35).max(0.0));
+        }
+        scroll.show_rows(ui, row_h, visible.len(), |ui, range| {
             for i in range.map(|k| visible[k]) {
                 let (commit, row) = (&self.commits[i], &self.rows[i]);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GRAPH_ROW_H), Sense::click());
-                let selected = self.selected == Some(Selection::Commit(commit.id));
-                row_bg(ui, rect, selected, resp.hovered());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), if filter { Sense::click() } else { Sense::click_and_drag() });
+                let selected = self.commit == Some(commit.id);
+                let dragged = self.dragging == Some(commit.id);
+                row_bg(ui, rect, selected || dragged, resp.hovered() && self.dragging.is_none());
+                if resp.drag_started() {
+                    drag_started = Some(commit.id);
+                }
+                if resp.drag_stopped() {
+                    drag_stopped = true;
+                }
+                // the row under the pointer, if it's on the branch: the drop place
+                if let (Some(d), Some(at)) = (self.dragging, pointer)
+                    && rect.contains(at)
+                    && let (Some(&from), Some(&to)) = (chain.get(&d), chain.get(&commit.id))
+                {
+                    drop_at = Some((rect, from as isize - to as isize));
+                }
                 let p = ui.painter_at(rect);
-                let (desc_x, date_x, author_x, hash_x) = cols(rect);
-                let gp = p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(desc_x - 4.0, rect.bottom())));
-                let x = |lane: usize| rect.left() + 8.0 + lane as f32 * LANE_W;
+                let (desc_x, author_x, date_x, hash_x) = cols(rect);
+                let gp = p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(rect.min, Pos2::new(desc_x - 4.0, rect.bottom()))));
+                let x = |lane: usize| lane_x(rect, lane);
                 let (top, mid, bottom) = (rect.top(), rect.center().y, rect.bottom());
                 let color = |lane: usize| LANE_COLORS[lane % LANE_COLORS.len()];
+                // a commit is a ring, as in the logo; the checked-out one is filled
+                let node = |lane: usize, color: Color32| {
+                    let head = self.refs.get(&commit.id).is_some_and(|r| r.iter().any(|r| r.kind == RefKind::Head));
+                    let at = Pos2::new(x(lane), mid);
+                    let hole = if head { color } else if selected { c.list_active } else { c.panel };
+                    gp.circle(at, 4.5, hole, Stroke::new(2.0, color));
+                };
                 if filter {
                     // a filtered list: no lanes, just where each commit sits
                     gp.line_segment([Pos2::new(x(0), top), Pos2::new(x(0), bottom)], Stroke::new(1.5, c.border));
-                    gp.circle_filled(Pos2::new(x(0), mid), 4.0, Color32::from_rgb(0xa7, 0x8b, 0xfa));
+                    node(0, crate::diff::view::Palette::new(c.dark).mov_border);
                 } else {
+                    let edge = |a: Pos2, b: Pos2, color: Color32| {
+                        let stroke = Stroke::new(2.0, color);
+                        if a.x == b.x {
+                            gp.line_segment([a, b], stroke);
+                        } else {
+                            let bend = (b.y - a.y) * 0.6;
+                            gp.add(egui::epaint::CubicBezierShape::from_points_stroke([a, a + Vec2::new(0.0, bend), b - Vec2::new(0.0, bend), b], false, Color32::TRANSPARENT, stroke));
+                        }
+                    };
                     for &(a, b) in &row.edges_in {
-                        gp.line_segment([Pos2::new(x(a), top), Pos2::new(x(b), mid)], Stroke::new(1.5, color(a)));
+                        edge(Pos2::new(x(a), top), Pos2::new(x(b), mid), color(a));
                     }
                     for &(a, b) in &row.edges_out {
-                        gp.line_segment([Pos2::new(x(a), mid), Pos2::new(x(b), bottom)], Stroke::new(1.5, color(b)));
+                        edge(Pos2::new(x(a), mid), Pos2::new(x(b), bottom), color(b));
                     }
-                    gp.circle_filled(Pos2::new(x(row.lane), mid), 4.0, color(row.lane));
+                    node(row.lane, color(row.lane));
                 }
 
                 let body = egui::TextStyle::Body.resolve(ui.style());
                 let fg = if selected { c.list_active_fg } else { c.fg };
                 let dim = if selected { c.list_active_fg.gamma_multiply(0.8) } else { c.fg_dim };
-                let dp = p.with_clip_rect(Rect::from_min_max(Pos2::new(desc_x, top), Pos2::new(date_x - 8.0, bottom)));
+                let end = if narrow { hash_x } else { author_x - 12.0 };
+                let dp = p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(Pos2::new(desc_x, top), Pos2::new(end, bottom))));
+                // two lines: the summary over branches, author and age
+                let (title_y, meta_y) = if narrow { (mid - 9.0, mid + 10.0) } else { (mid, mid) };
                 let mut tx = desc_x;
                 for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
-                    tx += ref_badge(&dp, Pos2::new(tx, mid), &r.name, r.kind, &c) + 5.0;
+                    tx += ref_badge(&dp, Pos2::new(tx, meta_y), &r.name, r.kind, &c) + 5.0;
                 }
                 if let Some(m) = move_info(&commit.id) {
                     // "⇄ 3 moves · 46 lines" (↔ files: some went to another file)
                     let what = format!("⇄ {} {} · {} {}{}", m.moves, if m.moves == 1 { "move" } else { "moves" }, m.lines, if m.lines == 1 { "line" } else { "lines" }, if m.across { " · across files" } else { "" });
-                    let purple = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+                    let purple = if c.dark { crate::diff::view::Palette::new(true).mov_border } else { c.accent_fg };
                     let g = dp.layout_no_wrap(what, FontId::proportional(11.5), purple);
-                    let r = Rect::from_min_size(Pos2::new(tx, mid - 8.5), Vec2::new(g.size().x + 10.0, 17.0));
-                    dp.rect_filled(r, 3.0, purple.gamma_multiply(0.15));
-                    dp.rect_stroke(r, 3.0, Stroke::new(1.0, purple.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-                    dp.galley(Pos2::new(r.left() + 5.0, mid - g.size().y / 2.0), g, purple);
+                    let r = Rect::from_min_size(Pos2::new(tx, meta_y - 8.5), Vec2::new(g.size().x + 10.0, 17.0));
+                    dp.rect_filled(r, 8.5, purple.gamma_multiply(0.15));
+                    dp.rect_stroke(r, 8.5, Stroke::new(1.0, purple.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+                    dp.galley(Pos2::new(r.left() + 5.0, meta_y - g.size().y / 2.0), g, purple);
                     tx = r.right() + 6.0;
                 }
-                dp.text(Pos2::new(tx, mid), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
-                if wide {
-                    let small = FontId::proportional(12.0);
-                    p.with_clip_rect(Rect::from_min_max(Pos2::new(date_x, top), Pos2::new(author_x - 8.0, bottom))).text(Pos2::new(date_x, mid), Align2::LEFT_CENTER, widgets::format_time(commit.time, now), small.clone(), dim);
-                    p.with_clip_rect(Rect::from_min_max(Pos2::new(author_x, top), Pos2::new(hash_x - 8.0, bottom))).text(Pos2::new(author_x, mid), Align2::LEFT_CENTER, &commit.author, small, dim);
+                let small = FontId::proportional(12.0);
+                let age = widgets::format_time(commit.time, now);
+                if narrow {
+                    dp.text(Pos2::new(desc_x, title_y), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
+                    widgets::avatar(&dp, Pos2::new(tx + 7.0, meta_y), 7.0, &commit.author);
+                    dp.text(Pos2::new(tx + 20.0, meta_y), Align2::LEFT_CENTER, format!("{}  ·  {age}", commit.author), FontId::proportional(11.5), dim);
+                } else {
+                    dp.text(Pos2::new(tx, title_y), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
+                    let cell = |a: f32, b: f32| p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(Pos2::new(a, top), Pos2::new(b - 8.0, bottom))));
+                    widgets::avatar(&p, Pos2::new(author_x + 10.0, mid), 10.0, &commit.author);
+                    cell(author_x, date_x).text(Pos2::new(author_x + 28.0, mid), Align2::LEFT_CENTER, &commit.author, small.clone(), dim);
+                    cell(date_x, hash_x).text(Pos2::new(date_x, mid), Align2::LEFT_CENTER, age, small, dim);
                     p.text(Pos2::new(hash_x, mid), Align2::LEFT_CENTER, &commit.id.to_string()[..8], FontId::monospace(12.0), dim);
                 }
                 if resp.clicked() {
                     clicked = Some(commit.id);
                 }
+                if self.dragging.is_some() {
+                    continue;
+                }
                 resp.context_menu(|ui| {
-                    if ui.button("Show History of This Commit").clicked() {
-                        pick = Some(Some(commit.id.to_string()[..10].to_string()));
-                        ui.close();
-                    }
-                    for r in self.refs.get(&commit.id).map(Vec::as_slice).unwrap_or(&[]) {
-                        if ui.button(format!("Show History of {}", r.name)).clicked() {
-                            pick = Some(Some(r.name.clone()));
+                    if self.graph_focus.is_some() {
+                        if ui.button("Show All Branches").clicked() {
+                            pick = Some(None);
                             ui.close();
                         }
+                        ui.separator();
                     }
-                    if self.graph_focus.is_some() && ui.button("Show All Branches").clicked() {
-                        pick = Some(None);
-                        ui.close();
-                    }
-                    ui.separator();
                     let short = commit.id.to_string()[..8].to_string();
                     let mark = self.compare_mark;
                     if let Some(m) = mark
@@ -1284,16 +1305,37 @@ impl State {
                         if r.kind == RefKind::Head {
                             continue;
                         }
-                        if ui.button(format!("Compare {} with {}…", r.name, self.branch)).on_hover_text("What it changed since branching off").clicked() {
-                            compare_base = Some((self.branch.clone(), r.name.clone()));
-                            ui.close();
-                        }
-                        if r.kind != RefKind::Tag && ui.button(format!("Merge {} into {}…", r.name, self.branch)).clicked() {
-                            merge_branch = Some(r.name.clone());
+                        if ui.button(format!("Compare {} with {}", r.name, self.branch)).clicked() {
+                            compare = Some((self.branch.clone(), r.name.clone()));
                             ui.close();
                         }
                     }
                     ui.separator();
+                    // what can't be done says why, under it
+                    let stash = self.stashes.iter().any(|s| s.id == commit.id);
+                    let check = |r: anyhow::Result<()>| if stash { Err("Stashes can't be rewritten".to_string()) } else { r.map_err(|e| sentence(&format!("{e:#}"))) };
+                    let item = |ui: &mut Ui, label: &str, keys: &str, why: &Result<(), String>| -> bool {
+                        let clicked = ui.add_enabled(why.is_ok(), egui::Button::new(label).shortcut_text(keys)).clicked();
+                        if let Err(w) = why {
+                            ui.add(egui::Label::new(RichText::new(w).small().color(c.fg_dim)).wrap());
+                        }
+                        clicked
+                    };
+                    if item(ui, "Edit Commit Message…", "R", &check(self.repo.reword_check(commit.id))) {
+                        reword = Some(commit.id);
+                        ui.close();
+                    }
+                    if item(ui, "Move Up (Later)", "Alt+↑", &check(self.repo.move_check(commit.id, 1))) {
+                        move_commit = Some((commit.id, 1));
+                        ui.close();
+                    }
+                    if item(ui, "Move Down (Earlier)", "Alt+↓", &check(self.repo.move_check(commit.id, -1))) {
+                        move_commit = Some((commit.id, -1));
+                        ui.close();
+                    }
+                    if !filter && check(Ok(())).is_ok() {
+                        ui.label(RichText::new("Or drag it to its new place").small().color(c.fg_dim));
+                    }
                     let staged = self.status.staged.len();
                     let amend = egui::Button::new("Amend Staged Changes into This Commit…").shortcut_text("Shift+A");
                     let r = ui.add_enabled(staged > 0, amend).on_disabled_hover_text("Stage some changes first");
@@ -1308,30 +1350,97 @@ impl State {
                     }
                 });
             }
+            // the drop place: a line where the commit goes, and what it says
+            if let Some(d) = self.dragging
+                && let Some(at) = pointer
+            {
+                let (text, ok) = match drop_at {
+                    Some((_, 0)) => ("Drop it on another commit of the branch".to_string(), true),
+                    Some((rect, by)) => {
+                        let check = self.repo.move_check(d, by);
+                        let y = if by > 0 { rect.top() } else { rect.bottom() };
+                        let color = if check.is_ok() { c.focus } else { c.deleted };
+                        ui.painter().line_segment([Pos2::new(rect.left() + 8.0, y), Pos2::new(rect.right() - 8.0, y)], Stroke::new(2.5, color));
+                        ui.painter().circle_filled(Pos2::new(rect.left() + 8.0, y), 4.0, color);
+                        match check {
+                            Ok(()) => (format!("Move {} {}", if by > 0 { "up" } else { "down" }, if by.abs() == 1 { "1 place".into() } else { format!("{} places", by.abs()) }), true),
+                            Err(e) => (sentence(&format!("{e:#}")), false),
+                        }
+                    }
+                    None => ("Only along the current branch".to_string(), false),
+                };
+                let summary = self.repo.summary(d).unwrap_or_default();
+                egui::Area::new(Id::unique("commit-drag")).order(egui::Order::Tooltip).fixed_pos(at + Vec2::new(14.0, 10.0)).interactable(false).show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(RichText::new(summary).strong().color(c.fg));
+                        ui.label(RichText::new(text).small().color(if ok { c.fg_dim } else { c.deleted }));
+                    });
+                });
+                // near an edge, the list scrolls to more of the branch
+                let view = ui.clip_rect();
+                let edge = 36.0;
+                if at.y < view.top() + edge {
+                    ui.scroll_with_delta(Vec2::new(0.0, 10.0));
+                } else if at.y > view.bottom() - edge {
+                    ui.scroll_with_delta(Vec2::new(0.0, -10.0));
+                }
+                ui.ctx().request_repaint();
+            }
         });
+        // a drag starts a move only on a commit that can be rewritten here
+        if let Some(id) = drag_started {
+            match self.repo.reword_check(id) {
+                // not opened yet: that would narrow the graph under the pointer
+                Ok(()) if !self.stashes.iter().any(|s| s.id == id) => self.dragging = Some(id),
+                Ok(()) => {}
+                Err(e) => self.history_notice = Some(format!("Can't move {}: {}", &id.to_string()[..8], sentence(&format!("{e:#}")))),
+            }
+        }
+        if self.dragging.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.dragging = None;
+        }
+        if (drag_stopped || (self.dragging.is_some() && !ui.input(|i| i.pointer.any_down())))
+            && let Some(id) = self.dragging.take()
+            && let Some((_, by)) = drop_at.filter(|(_, by)| *by != 0)
+        {
+            move_commit = Some((id, by));
+        }
         if let Some(id) = clicked {
-            self.select(Selection::Commit(id));
-            self.show = Some(Tab::Commit);
+            self.pick_commit(id);
         }
         // Shift+A over the graph (like lazygit): amend into the selected commit
         let shift_a = ui.rect_contains_pointer(full) && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none()) && ui.input(|i| i.modifiers.shift_only() && i.key_pressed(egui::Key::A));
-        if shift_a && let Some(Selection::Commit(id)) = self.selected && self.commits.iter().any(|c| c.id == id) {
+        if shift_a && let Some(id) = self.commit && self.commits.iter().any(|c| c.id == id) {
             amend_into = Some(id);
         }
         if let Some(id) = amend_into {
             self.request_amend(id);
         }
+        // over the graph, for the selected commit: R rewords it, Alt+↑/↓ moves it
+        let keys = ui.rect_contains_pointer(full) && ui.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
+        if keys && let Some(id) = self.commit && self.commits.iter().any(|c| c.id == id) {
+            ui.input(|i| {
+                if i.modifiers.is_none() && i.key_pressed(egui::Key::R) {
+                    reword = Some(id);
+                }
+                for (key, by) in [(egui::Key::ArrowUp, 1), (egui::Key::ArrowDown, -1)] {
+                    if i.modifiers.alt && i.key_pressed(key) {
+                        move_commit = Some((id, by));
+                    }
+                }
+            });
+        }
+        if let Some(id) = reword {
+            self.start_reword(id);
+        }
+        if let Some((id, by)) = move_commit {
+            self.request_move(id, by);
+        }
         if let Some(id) = mark_for_compare {
             self.compare_mark = Some(id);
         }
         if let Some((a, b)) = compare {
-            self.compare_revs(&a, &b, false);
-        }
-        if let Some((a, b)) = compare_base {
-            self.compare_revs(&a, &b, true);
-        }
-        if let Some(name) = merge_branch {
-            self.confirm = Some(Confirm::MergeBranch(name));
+            self.compare_revs(&a, &b);
         }
         if let Some(rev) = pick {
             self.focus_query.clear();
@@ -1340,8 +1449,9 @@ impl State {
     }
 
     /// The picker's popup: a search box, then branches, remote branches and
-    /// tags matching it, or the commit a typed revision names.
-    fn branch_picker(&mut self, ui: &mut Ui) -> Option<Option<String>> {
+    /// tags matching it, or the commit a typed revision names. With `all`,
+    /// "All branches" (None) can be picked too.
+    pub fn rev_picker(&mut self, ui: &mut Ui, current: Option<&str>, all: bool) -> Option<Option<String>> {
         let c = Colors::of(ui);
         let edit = ui.add(egui::TextEdit::singleline(&mut self.focus_query).hint_text("Branch, tag or commit (abc123, HEAD~3)").desired_width(f32::INFINITY));
         edit.request_focus();
@@ -1349,7 +1459,7 @@ impl State {
         let query = self.focus_query.trim().to_string();
         let q = query.to_lowercase();
         ui.add_space(4.0);
-        if q.is_empty() && ui.selectable_label(self.graph_focus.is_none(), "All branches").clicked() {
+        if all && q.is_empty() && ui.selectable_label(current.is_none(), "All branches").clicked() {
             return Some(None);
         }
 
@@ -1378,8 +1488,7 @@ impl State {
                 ui.label(RichText::new(*title).small().color(c.fg_dim));
                 for name in names.iter() {
                     first.get_or_insert(name.to_string());
-                    let current = self.graph_focus.as_deref() == Some(*name);
-                    if ui.selectable_label(current, *name).clicked() {
+                    if ui.selectable_label(current == Some(*name), *name).clicked() {
                         picked = Some(Some(name.to_string()));
                     }
                 }
@@ -1417,78 +1526,128 @@ impl State {
 
     pub fn stashes_ui(&mut self, ui: &mut Ui) {
         let c = Colors::of(ui);
-        ui.add_space(4.0);
-        if self.stashes.is_empty() {
-            egui::Frame::NONE.inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                ui.label(RichText::new("No stashes. `git stash` keeps local changes here for later.").color(c.fg_dim));
-            });
-            return;
+        let query = self.stash_query.trim().to_lowercase();
+        let shown: Vec<usize> = (0..self.stashes.len()).filter(|&i| stash_matches(&self.stashes[i], &query)).collect();
+        let count = if query.is_empty() { self.stashes.len().to_string() } else { format!("{} of {}", shown.len(), self.stashes.len()) };
+        pane_title(ui, &format!("Stashes  {count}"), |_| {});
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 6 }).show(ui, |ui| {
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.stash_query).id_salt("stash-filter").hint_text("Search stashes").desired_width(f32::INFINITY));
+            if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.stash_query.clear();
+            }
+        });
+
+        // F2 renames the open stash, as in a file manager
+        if self.stash_rename.is_none() && ui.ctx().memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::F2))
+            && let Some(id) = self.commit
+        {
+            self.start_stash_rename(ui.ctx(), id);
         }
-        let mut clicked = None;
+
+        let now = crate::review::now_secs();
+        let (mut clicked, mut rename, mut save, mut cancel) = (None, None, false, false);
         egui::ScrollArea::vertical().id_salt("stash-scroll").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for s in &self.stashes {
-                let selected = self.selected == Some(Selection::Commit(s.id));
-                if text_row(ui, &format!("stash@{{{}}}", s.index), &s.message, selected, true).clicked() {
+            if shown.is_empty() && !query.is_empty() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new("No stash matches").color(c.fg_dim)));
+            }
+            for &i in &shown {
+                let s = &self.stashes[i];
+                if let Some((_, text)) = self.stash_rename.as_mut().filter(|(id, _)| *id == s.id) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), widgets::COMMIT_ROW_H), Sense::hover());
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 3.0))).layout(Layout::top_down(Align::Min)));
+                    row.spacing_mut().item_spacing.y = 3.0;
+                    let edit = row.add(egui::TextEdit::singleline(text).id(rename_id()).hint_text("Stash message").desired_width(f32::INFINITY));
+                    row.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("stash@{{{}}}  ·  Enter to rename, Esc to cancel", s.index)).small().color(c.fg_dim));
+                    });
+                    if edit.lost_focus() {
+                        if row.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            save = true;
+                        } else {
+                            cancel = true;
+                        }
+                    }
+                    continue;
+                }
+                let age = self.repo.commit(s.id).map_or_else(String::new, |c| widgets::format_time(c.time, now));
+                let resp = widgets::stash_row(ui, s, &age, self.commit == Some(s.id));
+                if resp.clicked() {
                     clicked = Some(s.id);
                 }
+                if resp.double_clicked() {
+                    rename = Some(s.id);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Rename…").clicked() {
+                        rename = Some(s.id);
+                        ui.close();
+                    }
+                    if ui.button(format!("Copy stash@{{{}}}", s.index)).clicked() {
+                        ui.ctx().copy_text(format!("stash@{{{}}}", s.index));
+                        ui.close();
+                    }
+                });
             }
         });
         if let Some(id) = clicked {
-            self.select(Selection::Commit(id));
-            self.show = Some(Tab::Commit);
+            self.pick_commit(id);
         }
+        if save && let Some((id, text)) = self.stash_rename.take() {
+            self.rename_stash(id, &text);
+        } else if cancel {
+            self.stash_rename = None;
+        }
+        if let Some(id) = rename {
+            self.pick_commit(id);
+            self.start_stash_rename(ui.ctx(), id);
+        }
+    }
+
+    /// Opens stash `id`'s message for editing, in its row of the list.
+    pub fn start_stash_rename(&mut self, ctx: &egui::Context, id: git2::Oid) {
+        let Some(s) = self.stashes.iter().find(|s| s.id == id) else { return };
+        self.stash_rename = Some((id, s.message.clone()));
+        ctx.memory_mut(|m| m.request_focus(rename_id()));
     }
 
     // ------------------------------------------------------------ search
 
-    /// Searches the history: a query bar, then the commits found, each with
-    /// the lines that matched; a line opens the commit's diff there.
-    pub fn search_ui(&mut self, ui: &mut Ui) {
+    /// What to search the history for, on one line.
+    pub fn search_bar(&mut self, ui: &mut Ui) {
         let c = Colors::of(ui);
-        if let Some(s) = &mut self.search {
-            s.poll();
-            if !s.done {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-            }
-        }
         let mut run = false;
-        egui::Frame::NONE.inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 6 }).show(ui, |ui| {
-            let q = &mut self.search_query;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let toggles = 3.0 * 30.0;
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut q.pattern)
-                        .id_salt("search-pattern")
-                        .hint_text(if q.regex { "Regular expression" } else { "Search history" })
-                        .desired_width((ui.available_width() - toggles).max(80.0)),
-                );
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    run = true;
-                    edit.request_focus();
+        let q = &mut self.search_query;
+        ui.horizontal_centered(|ui| {
+            ui.add_space(14.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            paint_icon(ui.painter(), r, Icon::Search, c.fg_dim);
+            // the boxes share what the switches leave
+            let room = (ui.available_width() - 455.0).max(200.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut q.pattern).id_salt("search-pattern").hint_text(if q.regex { "Regular expression" } else { "Search every commit" }).desired_width(room * 0.62));
+            let enter = |ui: &Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter(ui, &edit) {
+                run = true;
+                edit.request_focus();
+            }
+            let toggle = |ui: &mut Ui, on: &mut bool, label: &str, tip: &str| {
+                let text = RichText::new(label).monospace().color(if *on { c.accent_fg } else { c.fg_dim });
+                if ui.add(egui::Button::new(text).selected(*on).min_size(Vec2::new(30.0, 26.0))).on_hover_text(tip).clicked() {
+                    *on = !*on;
                 }
-                let toggle = |ui: &mut Ui, on: &mut bool, label: &str, tip: &str| {
-                    let text = RichText::new(label).monospace().color(if *on { c.fg } else { c.fg_dim });
-                    let b = egui::Button::new(text).selected(*on).min_size(Vec2::new(28.0, 22.0));
-                    if ui.add(b).on_hover_text(tip).clicked() {
-                        *on = !*on;
-                    }
-                };
-                toggle(ui, &mut q.match_case, "Aa", "Match Case");
-                toggle(ui, &mut q.regex, ".*", "Use Regular Expression (POSIX extended, as git log -G: \\w \\s \\b work)");
-                if ui.add(egui::Button::new("⏎").min_size(Vec2::new(28.0, 22.0))).on_hover_text("Search (Enter)").clicked() {
-                    run = true;
-                }
-            });
+            };
+            toggle(ui, &mut q.match_case, "Aa", "Match Case");
+            toggle(ui, &mut q.regex, ".*", "Use Regular Expression (POSIX extended, as git log -G: \\w \\s \\b work)");
+            let paths = ui.add(egui::TextEdit::singleline(&mut q.paths).id_salt("search-paths").hint_text("in files, e.g. src/*.c").desired_width(room * 0.38));
+            run |= enter(ui, &paths);
             ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut q.paths).id_salt("search-paths").hint_text("files to include, e.g. src/*.c").desired_width(f32::INFINITY));
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut q.code, "Changes").on_hover_text("Lines added or removed by a commit");
-                ui.checkbox(&mut q.messages, "Messages").on_hover_text("Commit messages");
-                ui.checkbox(&mut q.all, "All branches").on_hover_text("Off: only HEAD's history");
-            });
+            ui.checkbox(&mut q.code, "Changes").on_hover_text("Lines added or removed by a commit");
+            ui.checkbox(&mut q.messages, "Messages").on_hover_text("Commit messages");
+            ui.checkbox(&mut q.all, "All branches").on_hover_text("Off: only HEAD's history");
+            let go = egui::Button::new(RichText::new("Search").color(Color32::WHITE)).fill(c.focus);
+            run |= ui.add_enabled(!q.pattern.is_empty() && (q.code || q.messages), go).on_hover_text("Enter").clicked();
         });
         let q = self.search_query.clone();
         if run && !q.pattern.is_empty() && (q.code || q.messages) {
@@ -1498,15 +1657,37 @@ impl State {
             let ctx = ui.ctx().clone();
             let dir = self.repo.workdir().unwrap_or_else(|| self.repo.git_dir());
             self.search_folded.clear();
+            self.close_commit();
             self.search = Some(crate::search::Search::start(dir, q, move || ctx.request_repaint()));
         }
 
-        let Some(search) = &self.search else {
-            egui::Frame::NONE.inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new("Find the commits that added or removed matching lines, or whose message matches. Press Enter to search.").color(c.fg_dim)).wrap());
-            });
-            return;
-        };
+    }
+
+    /// The commits found, each with the lines that matched; a line opens the
+    /// commit's diff there, beside the list.
+    pub fn search_results(&mut self, ui: &mut Ui) {
+        let c = Colors::of(ui);
+        if let Some(s) = &mut self.search {
+            s.poll();
+            if !s.done {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+        // the first match opens by itself
+        if self.commit.is_none()
+            && let Some((id, path, side, line)) = self.search.as_ref().filter(|s| s.done).and_then(|s| {
+                let r = s.results.first()?;
+                let f = r.files.first();
+                let hit = f.and_then(|f| f.hits.first());
+                Some((r.id, f.map(|f| f.path.clone()), hit.map_or(1, |h| usize::from(h.added)), hit.map_or(0, |h| h.line)))
+            })
+        {
+            match path {
+                Some(path) => self.open_at(id, &path, side, line),
+                None => self.pick_commit(id),
+            }
+        }
+        let Some(search) = &self.search else { return };
         // progress / summary
         let (scanned, total) = (search.scanned.load(std::sync::atomic::Ordering::Relaxed), search.total.load(std::sync::atomic::Ordering::Relaxed));
         let lines: usize = search.results.iter().flat_map(|r| &r.files).map(|f| f.hits.len() + f.more).sum();
@@ -1519,7 +1700,7 @@ impl State {
             format!("{} commits{more}, {lines} lines · {:.1}s", search.results.len(), search.elapsed().as_secs_f32())
         };
         let mut cancel = false;
-        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 10, top: 0, bottom: 4 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 8 }).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(status).small().color(if search.error.is_some() { c.conflict } else { c.fg_dim }));
                 if !search.done {
@@ -1530,8 +1711,7 @@ impl State {
                 }
             });
         });
-        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(sep, 0.0, c.border);
+        super::layout::rule(ui);
 
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         let matcher = search.matcher.clone();
@@ -1632,8 +1812,8 @@ impl State {
         }
         if let Some(id) = pick {
             self.search_folded.remove(&id);
-            self.select(Selection::Commit(id));
-            self.show = Some(Tab::Commit);
+            self.show_in_history(id);
+            return;
         }
         if let Some((id, path, side, line)) = open {
             self.open_at(id, &path, side, line);
@@ -1647,140 +1827,158 @@ impl State {
         let fonts = self.fonts.get_or_insert_with(Fonts::scan);
         let s = &mut self.settings;
         let mut reset_layout = false;
+        ui.spacing_mut().item_spacing.y = 4.0;
         egui::ScrollArea::vertical().id_salt("settings-scroll").auto_shrink(false).show(ui, |ui| {
-            egui::Frame::NONE.inner_margin(Margin { left: 32, right: 32, top: 20, bottom: 24 }).show(ui, |ui| {
-                ui.set_max_width(760.0);
-                ui.label(RichText::new("Settings").size(22.0).color(c.fg));
-                ui.label(RichText::new("Changes apply right away and are saved to ~/.config/graphite.").color(c.fg_dim));
+            // a readable column in the middle of the page
+            let column = (ui.available_width() - 48.0).min(820.0);
+            let side = (ui.available_width() - column) / 2.0;
+            ui.horizontal_top(|ui| {
+                ui.add_space(side);
+                ui.vertical(|ui| {
+                    ui.set_width(column);
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Settings").font(bold(22.0)).color(c.fg));
+                    ui.label(RichText::new("Changes apply right away and are saved to ~/.config/graphite.").color(c.fg_dim));
 
-                group(ui, &c, "Appearance");
-                setting(ui, &c, "Appearance", "Color Theme", "The colours of the whole window.", |ui| {
-                    egui::ComboBox::from_id_salt("theme")
-                        .width(320.0)
-                        .selected_text(match s.theme {
-                            Theme::Dark => "Dark Modern",
-                            Theme::Light => "Light Modern",
-                            Theme::System => "Follow the system",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut s.theme, Theme::Dark, "Dark Modern");
-                            ui.selectable_value(&mut s.theme, Theme::Light, "Light Modern");
-                            ui.selectable_value(&mut s.theme, Theme::System, "Follow the system");
+                    group(ui, &c, "Appearance");
+                    setting(ui, &c, "Appearance", "Color Theme", "The colours of the whole window.", |ui| {
+                        egui::ComboBox::from_id_salt("theme")
+                            .width(320.0)
+                            .selected_text(match s.theme {
+                                Theme::Dark => "Graphite Dark",
+                                Theme::Light => "Graphite Light",
+                                Theme::System => "Follow the system",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.theme, Theme::Dark, "Graphite Dark");
+                                ui.selectable_value(&mut s.theme, Theme::Light, "Graphite Light");
+                                ui.selectable_value(&mut s.theme, Theme::System, "Follow the system");
+                            });
+                    });
+                    setting(ui, &c, "Appearance", "Font Family", "The font of the pages, lists and menus.", |ui| {
+                        font_combo(ui, "ui-font", &mut s.ui_font, &fonts.all, &[], "Built-in (Inter)");
+                    });
+                    setting(ui, &c, "Appearance", "Font Size", "The size of that font, in points.", |ui| {
+                        ui.add(egui::DragValue::new(&mut s.ui_font_size).range(9.0..=24.0).speed(0.1).fixed_decimals(0));
+                    });
+
+                    group(ui, &c, "Editor");
+                    setting(ui, &c, "Editor", "Font Family", "The font of the diff editor. Monospaced fonts are listed first; type to search.", |ui| {
+                        font_combo(ui, "editor-font", &mut s.editor_font, &fonts.mono, &fonts.all, "Built-in (Hack)");
+                    });
+                    setting(ui, &c, "Editor", "Font Size", "The size of the diff editor's font, in points.", |ui| {
+                        ui.add(egui::DragValue::new(&mut s.editor_font_size).range(8.0..=32.0).speed(0.1).fixed_decimals(0));
+                    });
+                    setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
+                        ui.checkbox(&mut s.vim, "Enable Vim key bindings");
+                    });
+                    setting(ui, &c, "Editor", "Whitespace", "Show spaces as faint · and tabs as →, as VS Code's Render Whitespace does. Boundary marks only indentation and trailing whitespace. (Changed whitespace is highlighted in the diff either way.)", |ui| {
+                        use crate::diff::view::Whitespace;
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.whitespace, Whitespace::Off, "Off");
+                            ui.radio_value(&mut s.whitespace, Whitespace::Boundary, "Boundary");
+                            ui.radio_value(&mut s.whitespace, Whitespace::All, "All");
                         });
-                });
-                setting(ui, &c, "Appearance", "Font Family", "The font of the panes, tabs and menus.", |ui| {
-                    font_combo(ui, "ui-font", &mut s.ui_font, &fonts.all, &[], "Built-in (Ubuntu Light)");
-                });
-                setting(ui, &c, "Appearance", "Font Size", "The size of that font, in points.", |ui| {
-                    ui.add(egui::DragValue::new(&mut s.ui_font_size).range(9.0..=24.0).speed(0.1).fixed_decimals(0));
-                });
-
-                group(ui, &c, "Editor");
-                setting(ui, &c, "Editor", "Font Family", "The font of the diff editor. Monospaced fonts are listed first; type to search.", |ui| {
-                    font_combo(ui, "editor-font", &mut s.editor_font, &fonts.mono, &fonts.all, "Built-in (Hack)");
-                });
-                setting(ui, &c, "Editor", "Font Size", "The size of the diff editor's font, in points.", |ui| {
-                    ui.add(egui::DragValue::new(&mut s.editor_font_size).range(8.0..=32.0).speed(0.1).fixed_decimals(0));
-                });
-                setting(ui, &c, "Editor", "Vim", "Vim key bindings in the diff editor: modes, motions, operators, visual mode, `dp` / `do` to stage / discard, `:w`. Off: ordinary editing (Shift+arrows select, Ctrl+Z / Ctrl+Y, F7 next change).", |ui| {
-                    ui.checkbox(&mut s.vim, "Enable Vim key bindings");
-                });
-                setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
-                    ui.checkbox(&mut s.blame, "Show git blame in the diff view");
-                });
-
-                group(ui, &c, "Text Rendering");
-                setting(ui, &c, "Text Rendering", "Hinting", "How hard letters are snapped to the pixel grid. Slight matches GNOME's default; Full is the crispest on low-resolution screens; Off keeps the font's exact shapes.", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut s.hinting, Hinting::Off, "Off");
-                        ui.radio_value(&mut s.hinting, Hinting::Slight, "Slight");
-                        ui.radio_value(&mut s.hinting, Hinting::Full, "Full");
                     });
-                });
-                setting(ui, &c, "Text Rendering", "Sub-pixel Positioning", "Place letters at fractional pixel offsets: more even spacing, softer edges. Off snaps every letter to whole pixels, which is sharper.", |ui| {
-                    ui.checkbox(&mut s.subpixel_positioning, "Position letters between pixels");
-                });
-                setting(ui, &c, "Text Rendering", "Contrast", "Thicken light text on dark backgrounds. Bolder, but edges look blockier.", |ui| {
-                    ui.checkbox(&mut s.text_contrast, "Boost text contrast in dark themes");
-                });
-
-                group(ui, &c, "Source Control");
-                setting(ui, &c, "Source Control", "View Mode", "Show changed files as a flat list or as a folder tree.", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut s.file_view, FileView::List, "List");
-                        ui.radio_value(&mut s.file_view, FileView::Tree, "Tree");
+                    setting(ui, &c, "Editor", "Special Characters", "Show every space (·) and tab (→), CRLF line endings (↵), and characters you can't otherwise see: no-break spaces (°), zero-width and direction marks and control characters (▯ on amber), as Bitbucket does. The ¶ button over a diff turns it on and off.", |ui| {
+                        ui.checkbox(&mut s.special_chars, "Show whitespace and special characters");
                     });
-                });
+                    setting(ui, &c, "Editor", "Inline Blame", "Who last changed each line and when, beside the diff (like GitLens or gitsigns). Hover the line for the full commit; the cursor line's blame shows at the end of the line.", |ui| {
+                        ui.checkbox(&mut s.blame, "Show git blame in the diff view");
+                    });
 
-                group(ui, &c, "AI Review");
-                setting(ui, &c, "AI Review", "Code Assistant", "The assistant that reviews a branch in Branch Review. Once it's connected, an AI Review button opens a chat beside the diff: it reads the changes with git (read-only) and your comments and tasks, gives a summary, and can leave its own inline notes.", |ui| {
-                    use crate::review::assistant::{Connection, Kind};
-                    let a = &mut s.assistant;
-                    egui::ComboBox::from_id_salt("assistant").width(320.0).selected_text(a.kind.label()).show_ui(ui, |ui| {
-                        for k in [Kind::None, Kind::ClaudeCode, Kind::Codex, Kind::Custom] {
-                            ui.selectable_value(&mut a.kind, k, k.label());
+                    group(ui, &c, "Text Rendering");
+                    setting(ui, &c, "Text Rendering", "Hinting", "How hard letters are snapped to the pixel grid. Slight matches GNOME's default; Full is the crispest on low-resolution screens; Off keeps the font's exact shapes.", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.hinting, Hinting::Off, "Off");
+                            ui.radio_value(&mut s.hinting, Hinting::Slight, "Slight");
+                            ui.radio_value(&mut s.hinting, Hinting::Full, "Full");
+                        });
+                    });
+                    setting(ui, &c, "Text Rendering", "Sub-pixel Positioning", "Place letters at fractional pixel offsets: more even spacing, softer edges. Off snaps every letter to whole pixels, which is sharper.", |ui| {
+                        ui.checkbox(&mut s.subpixel_positioning, "Position letters between pixels");
+                    });
+                    setting(ui, &c, "Text Rendering", "Contrast", "Thicken light text on dark backgrounds. Bolder, but edges look blockier.", |ui| {
+                        ui.checkbox(&mut s.text_contrast, "Boost text contrast in dark themes");
+                    });
+
+                    group(ui, &c, "File Lists");
+                    setting(ui, &c, "File Lists", "View Mode", "Show changed files as a flat list or as a folder tree.", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.file_view, FileView::List, "List");
+                            ui.radio_value(&mut s.file_view, FileView::Tree, "Tree");
+                        });
+                    });
+
+                    group(ui, &c, "AI Review");
+                    setting(ui, &c, "AI Review", "Code Assistant", "The assistant that reviews a branch in Branch Review. Once it's connected, an AI Review button opens a chat beside the diff: it reads the changes with git (read-only) and your comments and tasks, gives a summary, and can leave its own inline notes.", |ui| {
+                        use crate::review::assistant::{Connection, Kind};
+                        let a = &mut s.assistant;
+                        egui::ComboBox::from_id_salt("assistant").width(320.0).selected_text(a.kind.label()).show_ui(ui, |ui| {
+                            for k in [Kind::None, Kind::ClaudeCode, Kind::Codex, Kind::Custom] {
+                                ui.selectable_value(&mut a.kind, k, k.label());
+                            }
+                        });
+                        if a.kind != Kind::None {
+                            ui.add_space(4.0);
+                            let hint = match a.kind {
+                                Kind::Custom => "Command, e.g. my-reviewer --stdin (prompt on stdin, answer on stdout)",
+                                Kind::ClaudeCode => "Path to claude (empty: found on PATH)",
+                                _ => "Path to codex (empty: found on PATH)",
+                            };
+                            ui.add(egui::TextEdit::singleline(&mut a.command).hint_text(hint).desired_width(420.0));
+                            let (text, color) = match a.connection() {
+                                Connection::Ready(t) => (format!("● Connected. {t}"), c.added),
+                                Connection::Missing(t) => (format!("● Not connected. {t}"), c.deleted),
+                                Connection::Off => (String::new(), c.fg_dim),
+                            };
+                            ui.label(RichText::new(text).color(color));
+                            if a.kind == Kind::ClaudeCode {
+                                ui.label(RichText::new("Uses your Claude Code sign-in. Runs `claude -p` in the repository with only read tools allowed.").small().color(c.fg_dim));
+                            } else if a.kind == Kind::Codex {
+                                ui.label(RichText::new("Uses your Codex sign-in. Runs `codex exec --sandbox read-only` in the repository.").small().color(c.fg_dim));
+                            }
                         }
                     });
-                    if a.kind != Kind::None {
-                        ui.add_space(4.0);
-                        let hint = match a.kind {
-                            Kind::Custom => "Command, e.g. my-reviewer --stdin (prompt on stdin, answer on stdout)",
-                            Kind::ClaudeCode => "Path to claude (empty: found on PATH)",
-                            _ => "Path to codex (empty: found on PATH)",
-                        };
-                        ui.add(egui::TextEdit::singleline(&mut a.command).hint_text(hint).desired_width(420.0));
-                        let (text, color) = match a.connection() {
-                            Connection::Ready(t) => (format!("● Connected. {t}"), c.added),
-                            Connection::Missing(t) => (format!("● Not connected. {t}"), c.deleted),
-                            Connection::Off => (String::new(), c.fg_dim),
-                        };
-                        ui.label(RichText::new(text).color(color));
-                        if a.kind == Kind::ClaudeCode {
-                            ui.label(RichText::new("Uses your Claude Code sign-in. Runs `claude -p` in the repository with only read tools allowed.").small().color(c.fg_dim));
-                        } else if a.kind == Kind::Codex {
-                            ui.label(RichText::new("Uses your Codex sign-in. Runs `codex exec --sandbox read-only` in the repository.").small().color(c.fg_dim));
-                        }
-                    }
-                });
 
-                group(ui, &c, "Layout");
-                setting(ui, &c, "Layout", "Panes", "Drag a pane by its tab: drop it on an edge of another pane to split it there (left, right, top or bottom), or on a tab bar to stack it. The activity bar on the left brings closed panes back.", |ui| {
-                    if ui.button("Reset Pane Layout").clicked() {
-                        reset_layout = true;
-                    }
+                    group(ui, &c, "Layout");
+                    setting(ui, &c, "Layout", "Panel Sizes", "Drag the gap between two panels to resize them; double-click it to put that one back. Sizes are remembered for each page.", |ui| {
+                        if ui.button("Reset All Panel Sizes").clicked() {
+                            reset_layout = true;
+                        }
+                    });
+                    ui.add_space(24.0);
                 });
             });
         });
         if reset_layout {
-            self.reset_layout = true;
+            self.sizes.clear();
         }
     }
 
     // ------------------------------------------------------------ status bar
 
+    /// Moved code is what the page shows right now.
+    fn map_on_screen(&self) -> bool {
+        if self.page == Page::Review && self.review.sub != crate::review::Sub::Commits { self.review.sub == crate::review::Sub::Moves } else { self.shows_map() }
+    }
+
     pub fn status_bar(&mut self, ui: &mut Ui) {
         let c = Colors::of(ui);
         let rect = ui.max_rect();
         let p = ui.painter_at(rect);
-        p.rect_filled(rect, 0.0, c.sidebar_bg);
-        p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, c.border));
-        let font = FontId::proportional(12.0);
+        let font = FontId::proportional(11.5);
         let y = rect.center().y;
-        let mut x = rect.left() + 10.0;
-        // an item: optional icon or coloured dot, then text
-        let mut item = |icon: Option<Icon>, dot: Option<Color32>, text: &str, color: Color32| {
+        let mut x = rect.left() + 14.0;
+        // an item: optional coloured dot, then text
+        let mut item = |dot: Option<Color32>, text: &str, color: Color32| {
             if let Some(d) = dot {
                 p.circle_filled(Pos2::new(x + 4.0, y), 3.5, d);
                 x += 12.0;
             }
-            if let Some(icon) = icon {
-                paint_icon(&p, Rect::from_center_size(Pos2::new(x + 7.0, y), Vec2::splat(14.0)), icon, color);
-                x += 18.0;
-            }
             let r = p.text(Pos2::new(x, y), Align2::LEFT_CENTER, text, font.clone(), color);
             x = r.right() + 14.0;
         };
-        item(Some(Icon::Branch), None, &self.branch, c.fg);
         if let Some(op) = &self.operation {
             let word = match op.kind {
                 crate::repo::OpKind::Merge => "MERGING",
@@ -1790,37 +1988,45 @@ impl State {
             };
             let n = self.status.conflicted.len();
             let text = if n > 0 { format!("{word} · {n} conflicted") } else { word.to_string() };
-            item(None, Some(c.deleted), &text, c.fg);
+            item(Some(c.deleted), &text, c.fg);
         }
         let (st, un) = (self.status.staged.len(), self.status.unstaged.len());
         for (n, word, color) in [(st, "staged", c.staged()), (un, "unstaged", c.unstaged())] {
             if n > 0 {
-                item(None, Some(color), &format!("{n} {word}"), c.fg);
+                item(Some(color), &format!("{n} {word}"), c.fg);
             }
         }
-        let status = self.diff.as_ref().map(|(_, d)| d.status());
+        // the diff on screen, if the page has one
+        let status = match self.page {
+            Page::Settings => None,
+            _ if self.map_on_screen() => self.file_maps.get(&self.page).map(|(_, m)| m.status()),
+            Page::Changes if self.merge_path.is_some() => None,
+            Page::Review if self.review.sub == crate::review::Sub::Diff => self.review.view.as_ref().map(|(_, d)| d.status()),
+            Page::Review if self.review.sub == crate::review::Sub::Notes => None,
+            _ => self.diff.as_ref().map(|(_, d)| d.status()),
+        };
         if let Some(s) = &status {
             if !s.mode.is_empty() {
-                item(None, None, &format!("-- {} --", s.mode), c.fg);
+                item(None, &format!("-- {} --", s.mode), c.fg);
             }
             if let Some(cmd) = &s.command {
-                item(None, None, cmd, c.fg);
+                item(None, cmd, c.fg);
             } else if let Some(m) = &s.message {
-                item(None, None, m, c.fg_dim);
+                item(None, m, c.fg_dim);
             }
         }
         if let Some(e) = &self.error {
-            item(None, None, e, c.conflict);
+            item(None, e, c.conflict);
         }
         let left_end = x;
 
         let Some(s) = status else { return };
-        let mut x = rect.right() - 10.0;
+        let mut x = rect.right() - 14.0;
         for text in [s.hints, &s.change, &s.position, &s.pending] {
             if text.is_empty() {
                 continue;
             }
-            let r = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font.clone(), c.fg);
+            let r = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, text, font.clone(), c.fg_dim);
             x = r.left() - 16.0;
         }
         // the cursor line's blame, in what room is left (like GitLens)
@@ -1836,12 +2042,12 @@ impl State {
 }
 
 const LANE_COLORS: [Color32; 6] = [
-    Color32::from_rgb(0x4e, 0x9a, 0xf0),
-    Color32::from_rgb(0xe0, 0x8a, 0x3c),
-    Color32::from_rgb(0x5c, 0xb8, 0x6a),
-    Color32::from_rgb(0xc0, 0x6c, 0xd8),
-    Color32::from_rgb(0xd8, 0x5a, 0x5a),
-    Color32::from_rgb(0x3c, 0xb8, 0xb0),
+    Color32::from_rgb(0x4c, 0x94, 0xff),
+    Color32::from_rgb(0xf0, 0x8c, 0x3a),
+    Color32::from_rgb(0x3f, 0xb9, 0x7a),
+    Color32::from_rgb(0xdf, 0x62, 0xb8),
+    Color32::from_rgb(0xec, 0x5f, 0x67),
+    Color32::from_rgb(0x2f, 0xb5, 0xbd),
 ];
 
 /// A branch / tag label; returns its width.
@@ -1852,36 +2058,47 @@ fn ref_badge(p: &egui::Painter, left_center: Pos2, name: &str, kind: RefKind, c:
         RefKind::Tag => c.ref_tag,
     };
     let text = if kind == RefKind::Tag { format!("🏷 {name}") } else { name.to_string() };
-    let (fill, fg) = if kind == RefKind::Head { (color, Color32::WHITE) } else { (color.gamma_multiply(0.22), if c.dark { color.gamma_multiply(1.6) } else { color }) };
+    let (fill, fg) = if kind == RefKind::Head { (c.focus, Color32::WHITE) } else { (color.gamma_multiply(0.16), color) };
     let g = p.layout_no_wrap(text, FontId::proportional(11.5), fg);
-    let w = g.size().x + 10.0;
+    let w = g.size().x + 14.0;
     let r = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - 8.5), Vec2::new(w, 17.0));
-    p.rect_filled(r, 3.0, fill);
+    p.rect_filled(r, 8.5, fill);
     if kind != RefKind::Head {
-        p.rect_stroke(r, 3.0, Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        p.rect_stroke(r, 8.5, Stroke::new(1.0, color.gamma_multiply(0.45)), egui::StrokeKind::Inside);
     }
-    p.galley(Pos2::new(r.left() + 5.0, r.center().y - g.size().y / 2.0), g, fg);
+    p.galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, fg);
     w
 }
 
 fn group(ui: &mut Ui, c: &Colors, title: &str) {
-    ui.add_space(22.0);
-    ui.label(RichText::new(title).size(16.0).strong().color(c.fg));
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, c.border);
+    ui.add_space(28.0);
+    ui.label(RichText::new(title).font(bold(15.0)).color(c.fg));
+    ui.add_space(4.0);
+    super::layout::rule(ui);
 }
 
-/// One setting, laid out like VS Code's settings editor.
+/// One setting: what it is on the left, its control on the right.
 fn setting(ui: &mut Ui, c: &Colors, category: &str, title: &str, description: &str, add: impl FnOnce(&mut Ui)) {
     ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(RichText::new(format!("{category}: ")).color(c.fg));
-        ui.label(RichText::new(title).strong().color(c.fg));
+    let text = |ui: &mut Ui| {
+        ui.label(RichText::new(title).font(bold(13.0)).color(c.fg));
+        ui.add(egui::Label::new(RichText::new(description).color(c.fg_dim)).wrap());
+    };
+    if ui.available_width() < 640.0 {
+        text(ui);
+        add(ui);
+        return;
+    }
+    ui.push_id((category, title), |ui| {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(Vec2::new(400.0, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(400.0);
+                text(ui);
+            });
+            ui.add_space(32.0);
+            ui.vertical(add);
+        });
     });
-    ui.add(egui::Label::new(RichText::new(description).color(c.fg_dim)).wrap());
-    ui.add_space(2.0);
-    add(ui);
 }
 
 /// A font picker with a search box: `first` are listed on top (monospaced
@@ -1918,43 +2135,6 @@ fn font_combo(ui: &mut Ui, id: &str, value: &mut String, first: &[String], other
     }
 }
 
-/// The activity bar; returns the pane whose icon was clicked.
-pub fn activity_bar(ui: &mut Ui, visible: &[Tab]) -> Option<Tab> {
-    let c = Colors::of(ui);
-    let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0.0, c.activity_bg);
-    ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, c.border));
-    let items = [
-        (Icon::SourceControl, Tab::Changes, "Source Control"),
-        (Icon::Search, Tab::Search, "Search History"),
-        (Icon::Graph, Tab::Graph, "Graph"),
-        (Icon::Commit, Tab::Commit, "Commit"),
-        (Icon::Stash, Tab::Stashes, "Stashes"),
-        (Icon::Diff, Tab::Diff, "Diff"),
-        (Icon::Review, Tab::Review, "Branch Review"),
-    ];
-    let mut clicked = None;
-    let mut slot = |ui: &mut Ui, r: Rect, icon: Icon, tab: Tab, tip: &str| {
-        let resp = ui.interact(r, Id::unique(("activity", tab)), Sense::click()).on_hover_text(tip);
-        let active = visible.contains(&tab);
-        if active {
-            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(2.0, r.height())), 0.0, c.accent);
-        }
-        let color = if active || resp.hovered() { c.activity_fg } else { c.activity_inactive };
-        paint_icon(ui.painter(), r.shrink(12.0), icon, color);
-        if resp.clicked() {
-            clicked = Some(tab);
-        }
-    };
-    for (i, (icon, tab, tip)) in items.into_iter().enumerate() {
-        let r = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + i as f32 * 48.0), Vec2::splat(48.0));
-        slot(ui, r, icon, tab, tip);
-    }
-    let r = Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - 52.0), Vec2::splat(48.0));
-    slot(ui, r, Icon::Settings, Tab::Settings, "Settings");
-    clicked
-}
-
 /// A commit in a log: chevron, short hash, summary, then author and age.
 fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stripe: Option<Color32>) -> egui::Response {
     let c = Colors::of(ui);
@@ -1966,14 +2146,39 @@ fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stri
     if let Some(s) = stripe {
         p.rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), 0.0, s.gamma_multiply(0.75));
     }
-    paint_icon(&p, Rect::from_center_size(Pos2::new(rect.left() + 13.0, rect.center().y), Vec2::splat(14.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.fg_dim);
+    paint_icon(&p, Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(14.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, c.fg_dim);
     let mono = FontId::monospace(11.5);
-    let h = p.text(Pos2::new(rect.left() + 24.0, rect.center().y), Align2::LEFT_CENTER, &commit.id.to_string()[..7], mono, c.fg_dim);
+    let h = p.text(Pos2::new(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, &commit.id.to_string()[..7], mono, c.fg_dim);
     let age = widgets::format_time(commit.time, now);
     let small = FontId::proportional(11.5);
-    let right = p.text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, &age, small, c.fg_dim);
+    let right = p.text(Pos2::new(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, &age, small, c.fg_dim);
     let body = egui::TextStyle::Body.resolve(ui.style());
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
     clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
     resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
+}
+
+/// An error as a sentence: its first letter capital (git's are lower case).
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |f| f.to_uppercase().chain(chars).collect())
+}
+
+/// The stash message's edit box, while one is renamed.
+fn rename_id() -> Id {
+    Id::unique("stash-rename")
+}
+
+/// Whether a stash is one the search (already lower case) asks for: by its
+/// message or its name, stash@{n}.
+fn stash_matches(s: &crate::repo::Stash, query: &str) -> bool {
+    query.is_empty() || s.message.to_lowercase().contains(query) || format!("stash@{{{}}}", s.index).contains(query)
+}
+
+/// What a renamed file's row shows after its name: its folder, then where
+/// it came from ("← rx.c", the whole old path if the folder changed).
+pub(crate) fn renamed_from(old: &str, new: &str, folder: &str) -> String {
+    let dir = |p: &str| p.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    let was = if dir(old) == dir(new) { file_name(old) } else { old };
+    if folder.is_empty() { format!("← {was}") } else { format!("{folder}  ← {was}") }
 }

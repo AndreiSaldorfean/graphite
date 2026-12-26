@@ -2,7 +2,7 @@
 Type=Application
 Name=graphite
 GenericName=Git Viewer
-Comment=Git graph, local changes and tree-diff side-by-side diffs
+Comment=Git graph, local changes and side-by-side diffs with moved code
 Exec=graphite %f
 Icon=graphite
 Terminal=false

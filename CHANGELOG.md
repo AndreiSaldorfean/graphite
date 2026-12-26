@@ -1,13 +1,118 @@
 # Changelog
 
+## v0.6.0
+
+### Features
+
+- **core:** Add a Repositories pane to switch repositories #2 (08733ec3)
+- **core:** Build diffs and moves from git diff --color-moved #5 (1c6b7cbb)
+- **core:** Pin git diff to the histogram algorithm #5 (6dfe8aa7)
+- **core:** Keep moves that changed on the way in one piece #5 (b7b0aba8)
+- **core:** Add the Code movement tab, on the git diff backend #4 (dfcb0676)
+- **core:** Bring back the file map and a side-by-side move view #4 (412deebc)
+- **core:** Show whole files with a ribbon for each move #4 (2cbbbae4)
+- **core:** Add a Squash view to the Branch Review #8 (934edfee)
+- **core:** Highlight the moved block's line in the move view header #10 (4afac717)
+- **core:** Add a right-click menu to the file map's cards #10 (a31db50a)
+- **core:** Show the compared files large and bold in the move view #10 (c9354f3c)
+- **core:** Compare two cards of the file map in focus #10 (62469fa0)
+- **core:** Filter the moves the Code movement tab shows #10 (c449df72)
+- **core:** Line up a clicked move's two rows in the file map #10 (034c4696)
+- **core:** Choose merge commit, squash or rebase in the Branch Review #11 (b035c9cd)
+- **core:** Keep the move view aligned for code moved inside a file #10 (a291d33c)
+- **core:** Show spaces and tabs as faint marks in code #12 (8197837d)
+- **core:** Highlight changed whitespace in the diff like VS Code #12 (cdfda571)
+- **core:** Show special and invisible characters, like Bitbucket #12 (b75804fe)
+- **core:** Show renamed files and functions, drop the move view's signs #12 (e41fd460)
+- **core:** Start maximized, F11 for fullscreen #12 (1b0e5fca)
+- **core:** Show file titles as a bold name and a dimmer folder #16 (2160a240)
+- **core:** Title the file map's cards as a bold name and a dimmer folder #16 (8048cb57)
+- **core:** Give every task its own page instead of docked panes (#20) (e73705a4)
+- **core:** Stash search and rename, commit box, reorder commits in the History (#22) #21 (191147fa)
+- **core:** Lay the Compare page out like the Review page (#23) (0a46ca32)
+
+### Fixes and improvements
+
+- **core:** Stop naming tree-diff in messages and comments #4 (408afb01)
+- **core:** Scroll the move view with the mouse wheel #10 (72b705fb)
+- **core:** Drop git's colour code from the end of CRLF lines #12 (e993bf3d)
+- **core:** Put the move view's files back when the focus ends #17 (635aed93)
+
 All notable changes to graphite are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-26
+
+### Changed
+- **Pages instead of docked panes.** A bar at the top names them: Changes,
+  History, Review, Compare, Stashes, Search and Settings (Ctrl+1 to Ctrl+7).
+  Each has all its task needs on one screen and keeps what it showed while
+  you're on another. There are no tabs to open, close, drag or stack any more;
+  drag the gap between two panels to resize them (double-click it to undo).
+  A layout saved by an earlier version is no longer used.
+- **History** shows the graph over the whole window. Pick a commit and the
+  graph moves aside for its message, files and diff; × brings it back.
+- **Compare** is laid out like the Review page. Pick From and To on the page
+  instead of in a dialog (it starts with the checked-out branch and its usual
+  target), then turn between **Commits**, **Diff**, **Code movement** and
+  **Raw diff**, the whole patch as text with a Copy patch button. It always
+  shows the plain difference between the two, with the lines added and
+  deleted: the "Since they diverged" mode and the lists of commits ahead and
+  behind are gone. Commits open inside the page, with their files and diff.
+- **Search** opens the first match by itself, with the commit around it.
+- Commits of a review open inside the review.
+- Conflicts open in the merge editor right on the Changes page.
+- A bar over every diff names the file and steps to the previous / next one.
+  It can stage, unstage or discard the file, or mark it viewed in a review.
+- A new look: graphite greys with the logo's violet, panels as rounded cards,
+  the Inter font, author initials, a smoother graph, clearer empty pages.
+  Text colours meet WCAG AA contrast in both themes.
+- Diffs come from plain `git diff`, and moved code from git's
+  `--color-moved` (zebra, indentation changes allowed), within a file and
+  across files, instead of tree-diff. The diff algorithm is pinned to
+  histogram, whatever `diff.algorithm` says, so diffs come out the same
+  everywhere (reordered code is laid out like editors do). A move that
+  changed a little on the way stays one move (**edited** in the Code
+  movement tab), even where git's 20-character rule left part of it
+  uncoloured. Local changes include untracked files and unsaved edits as
+  before; **⇄ Moved Code** rescans the history once. The tree-diff
+  submodule is gone: a plain `git clone` builds.
+
+### Fixed
+- After staging a file, the next one is selected, not the one before it.
+- The Accept buttons of the merge editor no longer show code through them.
+- A review's diff no longer names an unrelated branch that happens to sit at
+  the merge base.
+- The keys of the file lists and of the repositories work: they lost the
+  keyboard right after a click.
+- A long squash message no longer pushes the merge dialog off the window.
 
 ### Added
-- **Branch Review** pane (activity bar): the checked-out branch against a
+- **Code movement**, in place of a commit's diff. On top, a file map: the
+  files code moved out of (before) and into (after) as cards listing the moved
+  blocks, named by the functions in them (tree-sitter, from the moved lines
+  alone), with a curve from each block's old place to its new one; an edited
+  move has an "edited" pill. Click a row or a curve (or step with `]m` / `[m`)
+  and, under the map, the file the code left (left) and the file it reached
+  (right) sit side by side, whole. Every block that moved between the two is
+  framed on both sides and joined by its own ribbon; the picked one sits
+  level, and clicking another block or ribbon slides the left file to it.
+  Lines that changed on the way are red and green with the words that differ
+  marked. Moves are found on lines, whatever the language, also between files
+  and when the code changed a little on the way. Opens from a **Code
+  movement** row above the files of a commit, stash or comparison that moves
+  code, and stays open from commit to commit.
+- **Repositories** (click the repository's name in the bar, or Ctrl+O): a list
+  beside the page, with the git repositories under a folder as a tree that
+  folds by folder, with a filter. Click a repository, or move onto it with `↑
+  ↓` / `j k`, and it becomes the working repository at once: the page you are
+  on switches to it, and its latest commit opens if one was open. Unsaved
+  edits hold the switch back. The folder is remembered; by default it is the
+  one the current repository is in.
+- `graphite <folder>` on a folder that isn't a repository but holds some
+  opens its first repository, with the list beside it.
+- **Branch Review** (the Review page): the checked-out branch against a
   target branch you pick (local or remote), from their merge base like a
   pull request. **Commits** lists what the branch adds (hash, title,
   description, author, date; click one to open it); **Diff** has the changed
@@ -36,6 +141,30 @@ All notable changes to graphite are listed here. The format follows
   (prompt on stdin, answer on stdout). Its button opens a chat beside the
   diff that reviews the branch with your notes in mind, summarizes it, and
   can leave its own inline comments and tasks.
+
+### Changed
+- **Colour each move** in the Code movement tab (a toggle in its header, or `t`;
+  remembered): every move gets its own colour on its curve, ribbon and frames,
+  so reordered functions are easy to follow. Off, moves stay purple.
+- tree-sitter parses only the hunks, never a whole file: changed lines
+  (and the merge editor's changed chunks) are coloured, unchanged lines are
+  plain text. Opening a big file's diff no longer parses all of it.
+- Moves come from one place: git's `--color-moved`, which the **⇄ Moved
+  Code** filter uses too. tree-sitter no longer decides what moved (it only
+  colours the changed code), so the Code movement tab and the commit list
+  agree, and moves of code no parser understands (macros, `#ifdef`s,
+  config files) are found too. Moves are no longer named after functions,
+  and very small blocks or code identical to other code nearby are not
+  reported as moves.
+- The diff is git's line diff (histogram, like VS Code) instead of
+  tree-diff's alignment by functions: changed lines
+  pair up by how alike they are, unlike ones stand alone, and only the
+  words that differ are marked. Whitespace-only and re-flowed lines are no
+  longer told apart.
+- Moves live in the Code movement tab only: the diff shows moved code as deleted
+  where it was and added where it went, like any diff. The peek at a move's
+  other end, the "⇄ moved to …" chips, the purple moved rows and the purple
+  ⇄ file names are gone.
 
 ## [0.5.0] - 2026-12-11
 
@@ -199,6 +328,7 @@ The first release.
   view.
 - App icon and desktop entry for Linux launchers.
 
+[0.6.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.6.0
 [0.5.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.5.0
 [0.4.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.4.0
 [0.3.0]: https://github.com/AndreiSaldorfean/graphite/releases/tag/v0.3.0

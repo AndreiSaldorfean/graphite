@@ -1,4 +1,4 @@
-//! The merge editor pane, laid out like VS Code's: Incoming and Current on
+//! The merge editor, laid out like VS Code's: Incoming and Current on
 //! top (read-only, their changes against the base highlighted), the Result
 //! below (the working-tree file, editable, Vim keys and all).
 //!
@@ -8,8 +8,10 @@
 //! from the top panes; diff3 against the base matches those panes'
 //! conflicts to the ones in the result.
 
+use std::ops::Range;
+
 use eframe::egui::{self, Align2, Color32, EventFilter, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
-use tree_diff::model::Seg;
+use crate::diff::model::Seg;
 
 use super::{Chunk, ChunkKind, Region, Take, diff3, regions, resolve};
 use crate::buffer::{Buffer, Lines};
@@ -63,24 +65,21 @@ pub struct MergeEditor {
     queued: Vec<Key>,
 }
 
-/// Syntax-highlighted lines of a file (tree-diff's highlighter).
-fn highlight(path: &str, text: &str, count: usize) -> Vec<Vec<Seg>> {
-    use tree_diff::engine::{Options, analyze};
-    use tree_diff::source::{Input, Pair, Side};
-    use tree_diff::view::build_views;
-    let plain = |l: &str| vec![(l.to_string(), "eq", "")];
-    let input = Input { old_label: String::new(), new_label: String::new(), pairs: vec![Pair { old: None, new: Some(Side { path: path.to_string(), content: text.to_string() }) }] };
-    let mut out: Vec<Vec<Seg>> = build_views(&analyze(input, &Options::default()), &[]).into_iter().next().map(|v| v.new_lines).unwrap_or_default();
-    for line in &mut out {
-        for s in line.iter_mut() {
-            s.1 = "eq";
-            s.0 = s.0.trim_end_matches(['\n', '\r']).to_string();
+/// A side's lines, plain except the changed ranges (`changed`), which
+/// tree-sitter colours, each parsed on its own (never the whole file).
+fn highlight(path: &str, lines: &[String], changed: impl Iterator<Item = Range<usize>>) -> Vec<Vec<Seg>> {
+    let mut out: Vec<Vec<Seg>> = lines.iter().map(|l| if l.is_empty() { Vec::new() } else { vec![(l.clone(), "eq", "")] }).collect();
+    for r in changed {
+        let r = r.start.min(lines.len())..r.end.min(lines.len());
+        if r.is_empty() {
+            continue;
         }
-    }
-    let lines = Lines::split(text).lines;
-    out.truncate(count);
-    while out.len() < count {
-        out.push(plain(lines.get(out.len()).map_or("", |s| s.as_str())));
+        let colours = crate::diff::highlight::lines(path, &lines[r.clone()].join("\n"));
+        for (line, c) in out[r].iter_mut().zip(colours) {
+            if !c.is_empty() {
+                *line = c;
+            }
+        }
     }
     out
 }
@@ -92,7 +91,8 @@ impl MergeEditor {
         let lines = |t: &Option<String>| t.as_deref().map(|t| Lines::split(t).lines).unwrap_or_default();
         let (base, current, incoming) = (lines(&versions[0]), lines(&versions[1]), lines(&versions[2]));
         let chunks = diff3(&base, &current, &incoming);
-        let side_segs = [highlight(path, versions[2].as_deref().unwrap_or(""), incoming.len()), highlight(path, versions[1].as_deref().unwrap_or(""), current.len())];
+        let changed = |side: fn(&Chunk) -> Range<usize>| chunks.iter().filter(|c| c.kind != ChunkKind::Stable).map(side).collect::<Vec<_>>();
+        let side_segs = [highlight(path, &incoming, changed(|c| c.incoming.clone()).into_iter()), highlight(path, &current, changed(|c| c.current.clone()).into_iter())];
         let buf = Buffer::new(Lines::split(worktree), false);
         let mut me = Self {
             path: path.to_string(),
@@ -152,11 +152,6 @@ impl MergeEditor {
 
     pub fn set_message(&mut self, m: impl Into<String>) {
         self.message = Some(m.into());
-    }
-
-    pub fn title(&self) -> String {
-        let name = self.path.rsplit('/').next().unwrap_or(&self.path);
-        format!("{name} · Merge{}", if self.dirty() { " ●" } else { "" })
     }
 
     /// Keys to run as if typed (screenshots).
@@ -258,8 +253,8 @@ impl MergeEditor {
         let rh = (self.font_size * 1.45).round();
 
         // layout: toolbar, then the two inputs, then the result
-        let bar_h = 34.0;
-        let cap_h = 22.0;
+        let bar_h = 44.0;
+        let cap_h = 26.0;
         let toolbar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), bar_h));
         let rest = Rect::from_min_max(Pos2::new(rect.left(), toolbar.bottom()), rect.max);
         let split_y = rest.top() + (rest.height() * 0.42).round();
@@ -356,7 +351,9 @@ impl MergeEditor {
         }
         self.reindex();
         if self.segs_at != self.buf.version && !ui.input(|i| i.pointer.any_down()) && !self.vim.is_insert() {
-            self.result_segs = highlight(&self.path, &self.buf.text(), self.buf.lines.len());
+            // the conflicts still in the result
+            let open: Vec<Range<usize>> = self.regions.iter().map(|r| r.lines.clone()).collect();
+            self.result_segs = highlight(&self.path, &self.buf.lines, open.into_iter());
             self.segs_at = self.buf.version;
         }
 
@@ -398,7 +395,9 @@ impl MergeEditor {
         for (i, c) in chips.iter().enumerate() {
             let hot = hovered_chip == Some(i);
             let p = painter.with_clip_rect(bodies[c.pane]);
-            p.rect_filled(c.rect, 3.0, if hot { c.color.gamma_multiply(0.45) } else { c.color.gamma_multiply(0.22) });
+            // solid, so the code under it doesn't show through
+            p.rect_filled(c.rect, 5.0, pal.bg);
+            p.rect_filled(c.rect, 5.0, if hot { c.color.gamma_multiply(0.45) } else { c.color.gamma_multiply(0.22) });
             p.text(c.rect.center(), Align2::CENTER_CENTER, c.label, FontId::proportional(11.5), if pal.dark { Color32::WHITE } else { Color32::BLACK });
         }
         if hovered_chip.is_some() {
@@ -414,11 +413,12 @@ impl MergeEditor {
         ui.painter().rect_filled(r, 0.0, pal.header);
         ui.painter().line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0, pal.border));
         let n = self.regions.len();
-        let mut b = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let c = crate::ui::theme::Colors::new(pal.dark);
+        let mut b = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(12.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         let (text, color) = match n {
-            0 => ("No conflicts left".to_string(), Color32::from_rgb(0x81, 0xb8, 0x8b)),
-            1 => ("1 conflict left".to_string(), Color32::from_rgb(0xf1, 0x4c, 0x4c)),
-            n => (format!("{n} conflicts left"), Color32::from_rgb(0xf1, 0x4c, 0x4c)),
+            0 => ("No conflicts left".to_string(), c.added),
+            1 => ("1 conflict left".to_string(), c.deleted),
+            n => (format!("{n} conflicts left"), c.deleted),
         };
         b.label(egui::RichText::new(text).color(color).strong());
         if n > 0 {
@@ -433,7 +433,7 @@ impl MergeEditor {
             b.label(egui::RichText::new(m).color(pal.header_fg.gamma_multiply(0.8)));
         }
         b.with_layout(egui::Layout::right_to_left(egui::Align::Center), |b| {
-            let resolve = egui::Button::new(egui::RichText::new("Mark as Resolved").color(Color32::WHITE)).fill(Color32::from_rgb(0x00, 0x78, 0xd4));
+            let resolve = egui::Button::new(egui::RichText::new("Mark as Resolved").color(Color32::WHITE)).fill(c.focus);
             if b.add(resolve).on_hover_text("Save the result and stage it").clicked() {
                 self.requests.push(MergeRequest::Resolve);
             }
