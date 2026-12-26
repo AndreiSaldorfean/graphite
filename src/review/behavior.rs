@@ -20,7 +20,87 @@ pub struct Case {
     pub run: String,
     #[serde(default)]
     flaky: bool,
+    #[serde(default)]
+    pub probes: Vec<Probe>,
 }
+#[derive(Deserialize, Clone, Debug)]
+pub struct Probe {
+    pub path: String,
+    pub line: usize,
+    pub name: String,
+    pub values: Vec<i64>,
+}
+impl Probe {
+    pub fn preview(&self) -> String {
+        let n = self.values.len();
+        if n == 0 {
+            return "No hits".into();
+        }
+        let first = &self.values[..n.min(6)];
+        if n <= 6 {
+            format!("{first:?}")
+        } else {
+            format!("{first:?} … ({n} hits)")
+        }
+    }
+}
+pub struct Property {
+    pub test: String,
+    pub name: String,
+    pub summaries: [String; 2],
+}
+
+fn describe(values: &[i64]) -> String {
+    let Some(min) = values.iter().min() else {
+        return "No hits".into();
+    };
+    let max = values.iter().max().unwrap();
+    if values.len() == 1 {
+        return format!("One sample · {min}");
+    }
+    if min == max {
+        return format!("Constant {min} · {} hits", values.len());
+    }
+    let sign = if *min > 0 {
+        "positive"
+    } else if *max < 0 {
+        "negative"
+    } else if !values.contains(&0) {
+        "nonzero"
+    } else {
+        "includes zero"
+    };
+    format!("{min} to {max} · {sign} · {} hits", values.len())
+}
+
+// Compare only matched, non-flaky cases. Never extrapolate from missing runs.
+fn infer(rows: &[Observation]) -> Vec<Property> {
+    let mut groups = BTreeMap::<_, [Vec<i64>; 2]>::new();
+    for row in rows {
+        let [Some(a), Some(b)] = &row.pair else { continue };
+        if a.flaky || b.flaky || a.status != "pass" || b.status != "pass" {
+            continue;
+        }
+        let new: BTreeMap<_, _> = b.probes.iter().map(|p| (&p.name, p)).collect();
+        for lhs in &a.probes {
+            let Some(rhs) = new.get(&lhs.name) else { continue };
+            let pair = groups
+                .entry((&row.test, &lhs.name, &lhs.path, lhs.line, &rhs.path, rhs.line))
+                .or_default();
+            pair[0].extend_from_slice(&lhs.values);
+            pair[1].extend_from_slice(&rhs.values);
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((test, name, a, la, b, lb), values)| Property {
+            test: test.clone(),
+            name: format!("{name} · {a}:{la} → {b}:{lb}"),
+            summaries: values.map(|v| describe(&v)),
+        })
+        .collect()
+}
+
 pub struct Observation {
     pub test: String,
     pub input: String,
@@ -32,15 +112,18 @@ pub struct Observation {
 pub struct Import {
     pub text: String,
     pub observations: Vec<Observation>,
+    pub properties: Vec<Property>,
     pub message: String,
 }
 
 impl Import {
     pub fn compare(&mut self, ids: [Oid; 2]) {
         self.observations.clear();
+        self.properties.clear();
         match compare(&self.text, ids) {
             Ok(rows) => {
                 self.message = format!("{} cases · supplied observations for this comparison only", rows.len());
+                self.properties = infer(&rows);
                 self.observations = rows;
             }
             Err(e) => self.message = format!("Cannot compare runs · {e}"),
@@ -50,7 +133,22 @@ impl Import {
 
 fn indexed(cases: Vec<Case>) -> Result<BTreeMap<(String, String), Case>> {
     let mut map = BTreeMap::new();
-    for c in cases {
+    for mut c in cases {
+        c.probes.sort_by(|a, b| a.name.cmp(&b.name));
+        ensure!(
+            !c.probes.windows(2).any(|p| p[0].name == p[1].name),
+            "repeated probe name"
+        );
+        for p in &c.probes {
+            ensure!(
+                !p.name.trim().is_empty()
+                    && !p.path.trim().is_empty()
+                    && p.line > 0
+                    && p.line <= u32::MAX as usize
+                    && p.values.len() <= 4096,
+                "invalid probe or too many hits"
+            );
+        }
         ensure!(
             !c.test.trim().is_empty() && !c.run.trim().is_empty() && !c.status.trim().is_empty(),
             "missing test, status or run ID"
@@ -89,6 +187,15 @@ fn compare(text: &str, ids: [Oid; 2]) -> Result<Vec<Observation>> {
                 [Some(a), Some(b)] if a.flaky || b.flaky => "Flaky · inconclusive",
                 [Some(a), Some(b)] if a.status != b.status => "Status changed",
                 [Some(a), Some(b)] if a.output != b.output => "Output changed",
+                [Some(a), Some(b)]
+                    if a.probes.len() != b.probes.len()
+                        || a.probes.iter().zip(&b.probes).any(|(x, y)| x.name != y.name) =>
+                {
+                    "Probe sets differ"
+                }
+                [Some(a), Some(b)] if a.probes.iter().zip(&b.probes).any(|(x, y)| x.values != y.values) => {
+                    "Runtime values changed"
+                }
                 _ => "Same observation",
             };
             Observation {
@@ -119,6 +226,23 @@ mod tests {
         }
         let verdict = |v: &serde_json::Value| compare(&v.to_string(), ids).unwrap()[0].verdict;
         assert_eq!(verdict(&v), "Same observation");
+        let mut observed = v.clone();
+        let probe = serde_json::json!({"path":"lib.rs","line":2,"name":"result","values":[1,1]});
+        for r in observed.as_array_mut().unwrap() {
+            r["cases"][0]["probes"] = serde_json::json!([probe]);
+        }
+        observed[1]["cases"][0]["probes"][0]["values"] = serde_json::json!([0, 5]);
+        observed[1]["cases"][0]["probes"][0]["line"] = 3.into();
+        assert_eq!(verdict(&observed), "Runtime values changed");
+        let props = infer(&compare(&observed.to_string(), ids).unwrap());
+        assert_eq!(
+            props[0].summaries,
+            ["Constant 1 · 2 hits", "0 to 5 · includes zero · 2 hits"]
+        );
+        observed[0]["cases"][0]["flaky"] = true.into();
+        assert!(infer(&compare(&observed.to_string(), ids).unwrap()).is_empty());
+        observed[0]["cases"][0]["probes"][0]["line"] = 0.into();
+        assert!(compare(&observed.to_string(), ids).is_err());
         v[1]["cases"][0]["output"] = "new".into();
         assert_eq!(verdict(&v), "Output changed");
         v[1]["cases"][0]["status"] = "fail".into();

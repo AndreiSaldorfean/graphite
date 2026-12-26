@@ -498,6 +498,39 @@ fn group(result: &mut Overview, edges: &[Vec<usize>]) {
 }
 
 #[derive(Default)]
+pub struct Prediction {
+    pub answer: String,
+    pub guess: String,
+    pub revealed: bool,
+}
+
+impl Overview {
+    pub fn caller_question(&self, id: usize) -> Option<(&graph::Node, &graph::Node, usize)> {
+        let graph = &self.graph;
+        // Prefer the branch head and accept any direct caller present in
+        // this snapshot. No question if we have no positive evidence.
+        for side in [1, 0] {
+            for &root in &graph.roots[id] {
+                let target = &graph.nodes[root];
+                if target.site.side != side {
+                    continue;
+                }
+                if let Some(link) = target.dependents.iter().find(|l| l.kind == "calls" && l.to != root) {
+                    return Some((target, &graph.nodes[link.to], link.line));
+                }
+            }
+        }
+        None
+    }
+    pub fn matches_caller(&self, target: &graph::Node, guess: &str) -> bool {
+        target.dependents.iter().any(|e| {
+            let caller = &self.graph.nodes[e.to];
+            e.kind == "calls" && !std::ptr::eq(caller, target) && caller.name == guess.trim()
+        })
+    }
+}
+
+#[derive(Default)]
 pub struct Workspace {
     pub job: Job,
     pub selected: Option<usize>,
@@ -508,6 +541,7 @@ pub struct Workspace {
     pub browser: graph::Browser,
     pub behavior: bool,
     pub import: super::behavior::Import,
+    pub predictions: HashMap<usize, Prediction>,
 }
 #[cfg(test)]
 mod tests {
@@ -686,6 +720,10 @@ mod tests {
             .unwrap();
         let walk = g.walk(start, true);
         assert_eq!(walk.len(), 4);
+        let (question, _, _) = d.caller_question(g.nodes[start].item.unwrap()).unwrap();
+        assert_eq!(question.site.side, 1);
+        assert!(d.matches_caller(question, "middle"));
+        assert!(!d.matches_caller(question, "top"));
         assert!(walk.iter().all(|s| g.nodes[s.node].site.side == 1));
         assert_eq!(walk[3].depth, 3);
         assert!(g.nodes[walk[3].node].test);

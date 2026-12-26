@@ -6,7 +6,15 @@ use crate::review::overview::{
 use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, vec2};
 use std::collections::HashMap;
 
-pub(super) fn show(ui: &mut Ui, d: &Overview, b: &mut Browser, views: &Views, c: &Colors, ops: &mut Vec<Op>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    d: &Overview,
+    b: &mut Browser,
+    views: &Views,
+    c: &Colors,
+    ops: &mut Vec<Op>,
+    import: &behavior::Import,
+) {
     let g = &d.graph;
     let Some(&root) = b.history.last() else {
         ui.label("Choose a Rust or C definition to explore its dependencies.");
@@ -113,7 +121,7 @@ pub(super) fn show(ui: &mut Ui, d: &Overview, b: &mut Browser, views: &Views, c:
         });
     }
     if let Some(id) = node.item {
-        super::details(ui, &d.items[id], views, c, ops);
+        super::details(ui, &d.items[id], views, c, ops, import);
     } else {
         ui.small("Definition preview · unchanged");
         ui.monospace(&node.preview);

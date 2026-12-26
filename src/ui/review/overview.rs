@@ -223,7 +223,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                         if workspace.browser.item != Some(id) {
                             workspace.browser.reset(&data.graph, id);
                         }
-                        graph::show(ui, data, &mut workspace.browser, &views, c, ops);
+                        graph::show(ui, data, &mut workspace.browser, &views, c, ops, &workspace.import);
                         return;
                     }
                     ui.heading(&item.title);
@@ -279,17 +279,33 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
                             ops.push(Op::Explain(item.prompt(&views), item.evidence().cloned().collect()));
                         }
                     });
-                    details(ui, item, &views, c, ops);
+                    ui.push_id(("prediction", id), |ui| {
+                        ui.collapsing("Check my understanding", |ui| {
+                            prediction(
+                                ui,
+                                data,
+                                id,
+                                workspace.predictions.entry(id).or_default(),
+                                &views,
+                                enabled,
+                                ops,
+                            );
+                        })
+                    });
+                    details(ui, item, &views, c, ops, &workspace.import);
                 });
         });
     });
     if let Some(wide) = rescan {
+        for answer in workspace.predictions.values_mut() {
+            answer.revealed = false;
+        }
         workspace.browser.item = None;
         workspace.job = start(wide);
     }
 }
 
-fn details(ui: &mut Ui, item: &Item, views: &Views, c: &Colors, ops: &mut Vec<Op>) {
+fn details(ui: &mut Ui, item: &Item, views: &Views, c: &Colors, ops: &mut Vec<Op>, import: &behavior::Import) {
     if item.signatures[0] != item.signatures[1] {
         for (i, s) in item.signatures.iter().enumerate() {
             if let Some(text) = s {
@@ -334,6 +350,23 @@ fn details(ui: &mut Ui, item: &Item, views: &Views, c: &Colors, ops: &mut Vec<Op
             continue;
         };
         let lines = [&f.old_lines, &f.new_lines][loc.side];
+        for row in &import.observations {
+            if let Some(case) = &row.pair[loc.side] {
+                for probe in &case.probes {
+                    if probe.path == loc.path && probe.line > loc.start && probe.line <= loc.end {
+                        ui.small(format!(
+                            "L{} · {} = {} · {} · input {} · {}",
+                            probe.line,
+                            probe.name,
+                            probe.preview(),
+                            row.test,
+                            row.input,
+                            row.verdict
+                        ));
+                    }
+                }
+            }
+        }
         let count = loc.end - loc.start;
         if count == 0 {
             ui.small("File event · inspect in Diff");
@@ -380,9 +413,23 @@ fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {
         .changed()
     {
         import.observations.clear();
+        import.properties.clear();
         import.message.clear();
     }
     ui.label(&import.message);
+    if !import.properties.is_empty() {
+        ui.heading("Observed properties");
+        ui.small("Matched passing cases only. These patterns may change on other inputs.");
+        for p in &import.properties {
+            ui.strong(format!("{} · {}", p.test, p.name));
+            ui.columns(2, |cols| {
+                for (i, col) in cols.iter_mut().enumerate() {
+                    col.small(["Merge base", "Branch head"][i]);
+                    col.label(&p.summaries[i]);
+                }
+            });
+        }
+    }
     for o in &import.observations {
         ui.separator();
         ui.strong(format!("{} · {}", o.test, o.verdict));
@@ -393,10 +440,90 @@ fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {
                 if let Some(case) = &o.pair[i] {
                     col.label(format!("{} · {}", case.status, case.run));
                     col.monospace(&case.output);
+                    for p in &case.probes {
+                        col.small(format!("{}:{}", p.path, p.line));
+                        col.monospace(format!("{} = {}", p.name, p.preview()));
+                        if p.values.len() > 6 {
+                            col.push_id((&o.test, &o.input, &p.name, i), |ui| {
+                                ui.collapsing("All hits", |ui| ui.monospace(format!("{:?}", p.values)))
+                            });
+                        }
+                    }
                 } else {
                     col.label("No observation");
                 }
             }
         });
+    }
+}
+
+fn prediction(
+    ui: &mut Ui,
+    d: &crate::review::overview::Overview,
+    id: usize,
+    answer: &mut crate::review::overview::Prediction,
+    views: &Views,
+    enabled: bool,
+    ops: &mut Vec<Op>,
+) {
+    let item = &d.items[id];
+    let question = d.caller_question(id);
+    if let Some((target, _, _)) = question {
+        ui.label(format!(
+            "Name a direct caller of {} on the {}.",
+            target.name,
+            ["merge base", "branch head"][target.site.side]
+        ));
+        ui.add(
+            egui::TextEdit::singleline(&mut answer.guess)
+                .hint_text("Qualified function name")
+                .char_limit(240),
+        );
+    }
+    ui.label("Which input could expose a difference? Predict the result before and after the edit, and name a test that could disprove your prediction.");
+    ui.add(
+        egui::TextEdit::multiline(&mut answer.answer)
+            .desired_width(f32::INFINITY)
+            .desired_rows(3)
+            .char_limit(2000),
+    );
+    if ui.button("Check against evidence").clicked() {
+        answer.revealed = true;
+    }
+    if answer.revealed {
+        if let Some((target, caller, line)) = question {
+            if d.matches_caller(target, &answer.guess) {
+                ui.strong("Matches a direct call in the scan.");
+            } else {
+                ui.label("No direct match in the scan. The analyzer can miss callers.");
+            }
+            let site = Location {
+                start: line,
+                end: line + 1,
+                ..caller.site.clone()
+            };
+            let text = format!("Example · {} · {}", caller.name, site.label());
+            if caller.outside {
+                ui.monospace(text);
+            } else if ui.link(text).clicked() {
+                ops.push(Op::Source(site));
+            }
+        }
+        ui.small("Trace the changed lines below and compare with Test runs. Source alone cannot verify the predicted result.");
+        if ui
+            .add_enabled(
+                enabled && !answer.answer.trim().is_empty() && item.evidence().next().is_some(),
+                egui::Button::new("Ask AI to challenge my prediction"),
+            )
+            .on_hover_text("Send the prediction and source evidence to the configured assistant")
+            .clicked()
+        {
+            let prompt = format!(
+                "{}\nCheck this reviewer prediction against the cited source. Identify missing evidence and ask one concrete follow-up question. Reviewer prediction: {}",
+                item.prompt(views),
+                answer.answer
+            );
+            ops.push(Op::Explain(prompt, item.evidence().cloned().collect()));
+        }
     }
 }
