@@ -92,6 +92,15 @@ its task needs on one screen, and is as you left it when you come back:
   show as removed. (For what a branch did since it branched off, use Review)
 - **Search History**: commits whose changes or messages match some text or a
   regular expression, with the matching lines; click one to open it there
+- **GitHub and Bitbucket** (Cloud and Data Center): merge and squash commits
+  show the pull request they came from, `#12`; click it, in any list of
+  commits or over the commit, to open its description and review comments in
+  the browser. Hover it for the title. Authors have their pictures from there.
+  The numbers come from the commit messages, even offline, and from the site's
+  list of merged pull requests, which also knows reworded commits. Private
+  repositories use the sign-in of the GitHub CLI or git's saved password, or
+  a token you give in Settings (kept in `~/.config/graphite/accounts.json`,
+  readable only by you). graphite only reads, and Settings turns it off
 - **Inline blame** (a setting), like GitLens / gitsigns
 - **Changed words** marked in each edited line: blue where something was
   replaced (only the part of a name that differs, the `V2` of
