@@ -12,7 +12,6 @@ pub struct Node {
     pub name: String,
     pub site: Location,
     pub item: Option<usize>,
-    pub preview: String,
     pub test: bool,
     pub outside: bool,
     pub dependencies: Vec<Link>,
@@ -91,7 +90,6 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
                 name: f.qualified.clone(),
                 site,
                 item: owner,
-                preview: f.preview.clone(),
                 test: f.test,
                 outside: s.outside,
                 dependencies: vec![],
@@ -103,8 +101,9 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
                     .rfind("::")
                     .map_or(f.qualified.as_str(), |pos| &f.qualified[pos + 2..])
             });
-            for name in std::iter::once(f.name.as_str()).chain(qualified) {
-                defs.entry((s.side, lang, f.global, name))
+            let on_value = f.method.then(|| format!(".{}", f.name));
+            for name in std::iter::once(f.name.as_str()).chain(qualified).chain(on_value.as_deref()) {
+                defs.entry((s.side, lang, f.global, name.to_owned()))
                     .and_modify(|v| *v = None)
                     .or_insert(Some(id));
             }
@@ -116,7 +115,7 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
         let calls = f.calls.iter().map(|(n, l)| (n, *l, false, false));
         let accesses = f.accesses.iter().map(|(n, l, w)| (n, *l, true, *w));
         for (name, line, global, write) in calls.chain(accesses) {
-            let key = (s.side, lang, global, name.as_str());
+            let key = (s.side, lang, global, name.clone());
             let Some(dest) = defs.get(&key) else { continue };
             let Some(to) = *dest else {
                 ambiguous.insert(key);
@@ -161,18 +160,6 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
                         .push((format!("May call {}", other.name), other.site.clone()));
                 }
             }
-            if let Some(id) = other.item
-                && n.item.is_none()
-                && n.outside
-            {
-                let role = if n.test { "test" } else { "caller" };
-                result.items[id].outside.push(format!(
-                    "Possible {role} · {}  {}\n{}",
-                    n.name,
-                    n.site.label(),
-                    n.preview
-                ));
-            }
         }
         // A shared variable may be unchanged even when both its writers
         // and readers changed. Connect these edits without a quadratic join.
@@ -200,7 +187,6 @@ pub(super) fn index(sources: &[Source], result: &mut Overview, groups: &mut [Vec
 
 #[derive(Default)]
 pub struct Browser {
-    pub open: bool,
     pub dependencies: bool,
     pub item: Option<usize>,
     pub history: Vec<usize>,

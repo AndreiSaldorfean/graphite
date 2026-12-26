@@ -1,11 +1,53 @@
+//! The Overview tab: the functions a branch changes, who uses each, and what
+//! recorded test runs showed. Where their code came from is Code movement's
+//! business, and every other change is in Diff.
 mod graph;
-use super::{Analysis, Colors, Op, Part, State, card, placeholder, split};
+use super::{Analysis, Colors, Op, Part, State, bold, card, pane_title, placeholder, split};
 use crate::diff::analysis::Views;
+use crate::diff::map::Kind;
 use crate::review::{
     behavior,
-    overview::{Item, Job, Location},
+    overview::{Item, Job, Location, Overview},
 };
-use eframe::egui::{self, RichText, Ui};
+use crate::diff::view::{DiffKind, DiffView};
+use crate::ui::pages::{FileBar, file_bar, segment};
+use crate::ui::{file_icons, layout::rule, widgets};
+use eframe::egui::{self, Align2, FontId, Pos2, RichText, Sense, Ui, Vec2};
+
+/// Where an item is on its newest side.
+fn place(d: &Overview, id: usize) -> &crate::review::overview::graph::Node {
+    let roots = &d.graph.roots[id];
+    let node = roots.iter().find(|&&n| d.graph.nodes[n].site.side == 1).unwrap_or(&roots[0]);
+    &d.graph.nodes[*node]
+}
+
+/// How many places use an item's function (or value).
+fn uses(d: &Overview, id: usize) -> usize {
+    let node = place(d, id);
+    let mut from: Vec<usize> = node.dependents.iter().map(|l| l.to).collect();
+    from.sort_unstable();
+    from.dedup();
+    from.len()
+}
+
+/// A test, or a helper beside the tests.
+fn is_test(d: &Overview, id: usize) -> bool {
+    d.items[id].test || place(d, id).name.split("::").any(|m| m == "tests" || m == "test")
+}
+
+/// The word at the right of an item's row.
+fn tag(item: &Item) -> &'static str {
+    match item.kind {
+        _ if item.test => "test",
+        "New definition" => "new",
+        "Removed definition" => "removed",
+        "Signature changed" => "signature",
+        "Shared value" => "value",
+        _ if item.movement.is_some() => "moved, edited",
+        _ if item.refactored => "refactored",
+        _ => "edited",
+    }
+}
 
 pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors, ops: &mut Vec<Op>) {
     let (Some(base), Some(head), Some(source)) = (state.review.base, state.review.head, state.review.source()) else {
@@ -14,7 +56,7 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
     let ctx = ui.ctx().clone();
     let views = match state.analyses.get(source, move || ctx.request_repaint()) {
         Analysis::Ready(v) => v.clone(),
-        Analysis::Running => return card(ui, "overview-wait", rect, |ui| placeholder(ui, "Preparing diff…")),
+        Analysis::Running => return card(ui, "overview-wait", rect, |ui| placeholder(ui, "Preparing the diff…")),
         Analysis::Failed(e) => return card(ui, "overview-error", rect, |ui| placeholder(ui, e)),
     };
     let ids = [base, head];
@@ -30,271 +72,152 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
     let data = match &workspace.job {
         Job::Ready(d) => d,
         Job::Failed(e) => return card(ui, "overview-error", rect, |ui| placeholder(ui, e)),
-        _ => {
-            return card(ui, "overview-wait", rect, |ui| {
-                placeholder(ui, "Finding definitions and callers…")
-            });
-        }
+        _ => return card(ui, "overview-wait", rect, |ui| placeholder(ui, "Finding who uses the changed functions…")),
     };
-    let [left, right] = split(ui, &mut state.sizes, "overview", rect, Part::Left, 340., 200.0..=660.0);
-    let mut rescan = None;
+    // a function that only moved or got another name does what it did
+    let listed: Vec<usize> = (0..data.items.len()).filter(|&id| !data.items[id].mechanical && !data.graph.roots[id].is_empty()).collect();
+    let [left, right] = split(ui, &mut state.sizes, "overview", rect, Part::Left, 320., 200.0..=660.0);
     card(ui, "overview-list", left, |ui| {
-        egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.;
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(!workspace.behavior && !workspace.browser.open, "Changes")
-                    .clicked()
-                {
-                    workspace.browser.open = false;
-                    workspace.behavior = false;
-                }
-                if ui
-                    .selectable_label(!workspace.behavior && workspace.browser.open, "Graph")
-                    .clicked()
-                {
-                    workspace.browser.open = true;
-                    workspace.behavior = false;
-                }
-                if ui.selectable_label(workspace.behavior, "Test runs").clicked() {
-                    workspace.behavior = true;
-                }
+        let q = workspace.query.trim().to_lowercase();
+        let visible: Vec<usize> = listed
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let n = place(data, id);
+                q.is_empty() || n.name.to_lowercase().contains(&q) || n.site.path.to_lowercase().contains(&q) || tag(&data.items[id]).contains(&q)
+            })
+            .collect();
+        if !workspace.selected.is_some_and(|id| visible.contains(&id)) {
+            // the one most others use says the most
+            workspace.selected = visible.iter().copied().max_by_key(|&id| (!is_test(data, id), uses(data, id), std::cmp::Reverse(id)));
+        }
+        pane_title(ui, "Changed functions", |ui| {
+            ui.label(RichText::new(visible.len().to_string()).small().color(c.fg_dim));
+        });
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 8 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.;
+            ui.add(egui::TextEdit::singleline(&mut workspace.query).hint_text("Filter by name or file").desired_width(f32::INFINITY));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Group by").small().color(c.fg_dim));
+                segment(ui, &mut workspace.by_calls, false, "File", "In the order of the Diff tab", c);
+                segment(ui, &mut workspace.by_calls, true, "Calls", "Functions that use one another together", c);
             });
-            ui.separator();
-            ui.add(
-                egui::TextEdit::singleline(&mut workspace.query)
-                    .hint_text("Find symbol, path or kind")
-                    .desired_width(f32::INFINITY),
-            );
-            let mechanical = data.items.iter().filter(|i| i.mechanical).count();
-            if mechanical > 0 {
-                ui.checkbox(
-                    &mut workspace.hide_mechanical,
-                    format!("Hide exact moves and renames ({mechanical})"),
-                )
-                .on_hover_text("Text can change meaning in a new scope. Hidden changes stay in Diff.");
-            }
-            let q = workspace.query.trim().to_lowercase();
-            let matches = |id: usize| {
-                let item = &data.items[id];
-                if workspace.hide_mechanical && item.mechanical {
-                    return false;
-                }
-                q.is_empty()
-                    || item.refactoring.as_ref().is_some_and(|s| s.to_lowercase().contains(&q))
-                    || item.title.to_lowercase().contains(&q)
-                    || item.kind.to_lowercase().contains(&q)
-                    || item.spans.iter().any(|s| s.path.to_lowercase().contains(&q))
-            };
-            let visible: Vec<_> = data
-                .groups
-                .iter()
-                .flatten()
-                .copied()
-                .filter(|&id| matches(id))
-                .collect();
-            if !workspace.selected.is_some_and(matches) {
-                workspace.selected = visible.first().copied();
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.small(format!("{} / {} items", visible.len(), data.items.len()));
-                ui.checkbox(&mut workspace.flat, "Ungroup");
-            });
-            let mut wide = data.wide;
-            if ui
-                .checkbox(&mut wide, "Search unchanged callers")
-                .on_hover_text("Also scan unchanged files with supported syntax at the branch head")
-                .changed()
-            {
-                rescan = Some(wide);
-            }
-            let scope = if data.wide {
-                format!(
-                    "{} additional files{}",
-                    data.scanned,
-                    if data.limited { " · limit reached" } else { "" }
-                )
-            } else {
-                "Changed files only".into()
-            };
-            ui.small(format!(
-                "{scope} · {} skipped · {} ambiguous names",
-                data.skipped, data.ambiguous
-            ));
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt("overview-groups").show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let flat;
-                let groups = if workspace.flat {
-                    let mut ordered = visible;
-                    ordered.sort_by_key(|&id| data.items[id].spans.first().map(|s| (&s.path, s.start)));
-                    flat = vec![ordered];
-                    &flat
+        });
+        rule(ui);
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        if workspace.by_calls {
+            for (g, group) in data.groups.iter().enumerate() {
+                let ids: Vec<usize> = group.iter().copied().filter(|id| visible.contains(id)).collect();
+                let Some(&first) = ids.first() else { continue };
+                if g < data.connected {
+                    groups.push((format!("Around {}", place(data, first).name), ids));
+                } else if let Some((_, rest)) = groups.last_mut().filter(|(name, _)| name == "On their own") {
+                    rest.extend(ids);
                 } else {
-                    &data.groups
-                };
-                for (g, group) in groups.iter().enumerate() {
-                    let Some(&first_id) = group.iter().find(|&&id| matches(id)) else {
-                        continue;
-                    };
-                    let first = &data.items[first_id];
-                    let count = group.iter().filter(|&&id| matches(id)).count();
-                    let linked = g < data.connected;
-                    if !workspace.flat {
-                        let label = if linked {
-                            format!("{} · {} related", first.title, count)
-                        } else {
-                            format!("{} · {}", first.kind, count)
-                        };
-                        ui.add_space(6.);
-                        ui.label(RichText::new(label).strong().color(c.accent_fg));
-                    }
-                    for &id in group {
-                        if !matches(id) {
-                            continue;
-                        }
-                        let item = &data.items[id];
-                        let path = item.spans.first().map(Location::label).unwrap_or_default();
-                        let label = if item.spans.first().is_some_and(|s| s.path == item.title) {
-                            path
-                        } else {
-                            format!("{}\n{path}", item.title)
-                        };
-                        let label = if let Some(action) = &item.refactoring {
-                            format!(
-                                "{action}\n{path}",
-                                path = item.spans.first().map(Location::label).unwrap_or_default()
-                            )
-                        } else {
-                            label
-                        };
-                        if ui
-                            .add(
-                                egui::Button::selectable(!workspace.behavior && workspace.selected == Some(id), label)
-                                    .truncate(),
-                            )
-                            .on_hover_text(&item.title)
-                            .clicked()
-                        {
-                            workspace.selected = Some(id);
-                            workspace.browser.item = None;
-                            workspace.behavior = false;
-                        }
+                    groups.push(("On their own".into(), ids));
+                }
+            }
+        } else {
+            let mut ordered = visible;
+            ordered.sort_by_key(|&id| (&place(data, id).site.path, place(data, id).site.start));
+            for id in ordered {
+                let path = &place(data, id).site.path;
+                match groups.last_mut() {
+                    Some((p, ids)) if p == path => ids.push(id),
+                    _ => groups.push((path.clone(), vec![id])),
+                }
+            }
+        }
+        egui::ScrollArea::vertical().id_salt("overview-groups").auto_shrink(false).show(ui, |ui| {
+            if groups.is_empty() {
+                ui.add_space(24.);
+                ui.vertical_centered(|ui| {
+                    let text = if listed.is_empty() { "No function changed what it does.\nEvery change is in Diff." } else { "Nothing matches the filter." };
+                    ui.label(RichText::new(text).color(c.fg_dim));
+                });
+            }
+            for (name, ids) in groups {
+                group_row(ui, &name, !workspace.by_calls, c);
+                for id in ids {
+                    let selected = !workspace.behavior && workspace.selected == Some(id);
+                    if item_row(ui, &place(data, id).name, tag(&data.items[id]), uses(data, id), selected, c).clicked() {
+                        workspace.selected = Some(id);
+                        workspace.behavior = false;
                     }
                 }
-            });
+            }
         });
     });
     let enabled = state.settings.assistant.ready() && !state.review.chat.busy();
-    card(ui, "overview-details", right, |ui| {
+    let mut rescan = None;
+    let mut picked = None;
+    let (top, bottom) = if workspace.behavior || workspace.selected.is_none() {
+        (right, None)
+    } else {
+        let [top, bottom] = split(ui, &mut state.sizes, "overview-code", right, Part::Top, 0.42, 140.0..=f32::INFINITY);
+        (top, Some(bottom))
+    };
+    card(ui, "overview-details", top, |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 42.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add_space(12.);
+            segment(ui, &mut workspace.behavior, false, "Function", "The picked function, who uses it and what it uses", c);
+            segment(ui, &mut workspace.behavior, true, "Test runs", "Compare recorded test results from before and after", c);
+        });
+        rule(ui);
         egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.;
-            egui::ScrollArea::vertical()
-                .id_salt(("detail", workspace.behavior, workspace.browser.open, workspace.selected))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if workspace.behavior {
-                        runs(ui, &mut workspace.import, ids);
-                        return;
+            egui::ScrollArea::vertical().id_salt(("overview-detail", workspace.behavior, workspace.selected)).auto_shrink(false).show(ui, |ui| {
+                if workspace.behavior {
+                    runs(ui, &mut workspace.import, ids);
+                    return;
+                }
+                let Some(id) = workspace.selected else {
+                    ui.label(RichText::new("Pick a function to see who uses it.").color(c.fg_dim));
+                    return;
+                };
+                let item = &data.items[id];
+                let node = place(data, id);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&node.name).font(bold(17.)).color(c.fg));
+                    ui.label(RichText::new(tag(item)).color(c.accent_fg));
+                    if ui.link(format!("{}:{}", node.site.path, node.site.start + 1)).on_hover_text("Open it in Diff").clicked() {
+                        ops.push(Op::Source(node.site.clone()));
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong("Intent");
-                        if let Some((commit, _)) = state.review.commits.first()
-                            && ui
-                                .link(&commit.summary)
-                                .on_hover_text("Latest commit message · open commit")
-                                .clicked()
-                        {
-                            ops.push(Op::OpenCommit(commit.id));
-                        }
-                        ui.small(format!(
-                            "{} commit{} · {} files",
-                            state.review.total_commits,
-                            if state.review.total_commits == 1 { "" } else { "s" },
-                            state.review.files.len()
-                        ));
+                    ui.add_space(8.);
+                    // the move or refactoring it is part of
+                    let met = |l: &Location| views.map.changes.iter().filter(|m| m.kind != Kind::Move || item.movement == Some(m.id)).find(|m| {
+                        let s = [&m.old, &m.new][l.side];
+                        s.file == l.path && s.start < l.end && l.start < s.end
                     });
-                    ui.separator();
-                    let Some(id) = workspace.selected else {
-                        ui.label("No matching changes. All files remain available in Diff.");
-                        return;
-                    };
-                    let item = &data.items[id];
-                    if workspace.browser.open {
-                        if workspace.browser.item != Some(id) {
-                            workspace.browser.reset(&data.graph, id);
-                        }
-                        graph::show(ui, data, &mut workspace.browser, &views, c, ops, &workspace.import);
-                        return;
+                    if let Some(m) = item.spans.iter().find_map(met)
+                        && ui.button("Before and after").on_hover_text(format!("{}: compare its two versions in Code movement", m.kind.title())).clicked()
+                    {
+                        ops.push(Op::Move(m.id));
                     }
-                    ui.heading(&item.title);
-                    if let Some(action) = &item.refactoring {
-                        ui.strong(action);
+                    if ui
+                        .add_enabled(enabled && item.evidence().next().is_some(), egui::Button::new("✦ Explain this change"))
+                        .on_disabled_hover_text("Connect an assistant in Settings → AI Review")
+                        .on_hover_text("Ask in the AI Review chat. Sends excerpts of this code to your assistant")
+                        .clicked()
+                    {
+                        ops.push(Op::Explain(item.prompt(&views), item.evidence().cloned().collect()));
                     }
-                    if item.mechanical {
-                        ui.small("Matching text can behave differently in another scope. Check callers and bindings.");
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(c.accent_fg, item.kind);
-                        if !data.graph.roots[id].is_empty() && ui.button("Explore graph").clicked() {
-                            workspace.browser.open = true;
-                        }
-                        if item.test {
-                            let name = item.title.split("::").last().unwrap_or(&item.title);
-                            let related: Vec<_> = workspace
-                                .import
-                                .observations
-                                .iter()
-                                .filter(|o| o.test == item.title || o.test == name)
-                                .collect();
-                            if related.is_empty() {
-                                ui.label("Test source · result unknown");
-                            }
-                            for o in related {
-                                if ui.link(format!("Matching test name · {}", o.verdict)).clicked() {
-                                    workspace.behavior = true;
-                                }
-                            }
-                        }
-                        if let Some(idx) = item.movement {
-                            let m = &views.map.changes[idx];
-                            ui.small(format!("{:.2}% line similarity", 100. * m.similarity));
-                            let visible = state.settings.file_map_filters.keeps(m, views.map.is_edited(idx));
-                            if ui
-                                .add_enabled(visible, egui::Button::new("Compare move"))
-                                .on_disabled_hover_text("Hidden by Code movement filters. Both ends are linked below.")
-                                .clicked()
-                            {
-                                ops.push(Op::Move(idx));
-                            }
-                        }
-                        if ui
-                            .add_enabled(
-                                enabled && item.evidence().next().is_some(),
-                                egui::Button::new("Explain selection"),
-                            )
-                            .on_disabled_hover_text("Requires a source range and an available assistant in Settings")
-                            .on_hover_text("Send source excerpts and the review context to your configured assistant")
-                            .clicked()
-                        {
-                            ops.push(Op::Explain(item.prompt(&views), item.evidence().cloned().collect()));
-                        }
-                    });
-                    ui.push_id(("prediction", id), |ui| {
-                        ui.collapsing("Check my understanding", |ui| {
-                            prediction(
-                                ui,
-                                data,
-                                id,
-                                workspace.predictions.entry(id).or_default(),
-                                &views,
-                                enabled,
-                                ops,
-                            );
-                        })
-                    });
-                    details(ui, item, &views, c, ops, &workspace.import);
                 });
+                ui.add_space(4.);
+                if workspace.browser.item != Some(id) {
+                    workspace.browser.reset(&data.graph, id);
+                }
+                rescan = graph::show(ui, data, &mut workspace.browser, c, ops);
+                seen(ui, item, &workspace.import, ops);
+                let b = &workspace.browser;
+                picked = Some(shown(data, b.steps[b.selected].node));
+                ui.add_space(4.);
+                ui.push_id(("prediction", id), |ui| {
+                    ui.collapsing("Check my understanding", |ui| {
+                        prediction(ui, data, id, workspace.predictions.entry(id).or_default(), &views, enabled, ops);
+                    })
+                });
+            });
         });
     });
     if let Some(wide) = rescan {
@@ -303,109 +226,139 @@ pub(super) fn show(state: &mut State, ui: &mut Ui, rect: egui::Rect, c: &Colors,
         }
         workspace.browser.item = None;
         workspace.job = start(wide);
+    } else if let (Some(rect), Some(s)) = (bottom, picked) {
+        code(state, ui, rect, s, ids, c, ops);
     }
 }
 
-fn details(ui: &mut Ui, item: &Item, views: &Views, c: &Colors, ops: &mut Vec<Op>, import: &behavior::Import) {
-    if item.signatures[0] != item.signatures[1] {
-        for (i, s) in item.signatures.iter().enumerate() {
-            if let Some(text) = s {
-                ui.label(RichText::new(text).monospace().color([c.deleted, c.added][i]));
-            }
-        }
+/// A group's heading: a file, or what its functions have in common.
+fn group_row(ui: &mut Ui, name: &str, file: bool, c: &Colors) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.), Sense::hover());
+    let p = ui.painter().with_clip_rect(r.shrink2(Vec2::new(12., 0.)).intersect(ui.clip_rect()));
+    let y = r.center().y + 2.;
+    if file {
+        let icon = file_icons::for_path(name, c.dark);
+        p.text(Pos2::new(r.left() + 22., y), Align2::CENTER_CENTER, icon.glyph.to_string(), file_icons::font(16.), icon.color.unwrap_or(c.fg));
+        crate::diff::view::file_title(&p, Pos2::new(r.left() + 34., y), name, 12.5, c.fg, c.fg_dim);
+    } else {
+        p.text(Pos2::new(r.left() + 16., y), Align2::LEFT_CENTER, name, bold(12.5), c.fg);
     }
-    if !item.residual.is_empty() {
-        ui.strong("Remaining edits");
-        ui.small("Compared after masking the function name. First 12 differing lines.");
-        for (loc, text) in &item.residual {
-            if ui.link(loc.label()).clicked() {
-                ops.push(Op::Source(loc.clone()));
-            }
-            ui.label(RichText::new(text).monospace().color([c.deleted, c.added][loc.side]));
-        }
+    resp.on_hover_text(name);
+}
+
+/// A changed function: its name, then what happened to it and how many use it.
+fn item_row(ui: &mut Ui, name: &str, tag: &str, uses: usize, selected: bool, c: &Colors) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), widgets::ROW_H), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, name));
+    let p = ui.painter_at(r);
+    if selected || resp.hovered() {
+        p.rect_filled(widgets::row_shape(r), 6., if selected { c.list_active } else { c.list_hover });
     }
-    if !item.related.is_empty() || !item.outside.is_empty() {
-        ui.separator();
-        ui.strong("Related definitions and calls");
-        ui.small("Syntax matches only. Duplicate targets are omitted. Calls through macros and dynamic dispatch may be missing.");
-        for (why, loc) in &item.related {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(why);
-                if ui.link(loc.label()).clicked() {
-                    ops.push(Op::Source(loc.clone()));
-                }
-            });
-        }
-        if !item.outside.is_empty() {
-            ui.collapsing(
-                format!("{} possible calls outside the diff", item.outside.len()),
-                |ui| {
-                    for line in &item.outside {
-                        ui.monospace(line);
-                    }
-                },
-            );
-        }
+    let y = r.center().y;
+    let small = FontId::proportional(11.5);
+    let dim = if selected { c.list_active_fg } else { c.fg_dim };
+    let mut x = r.right() - 16.;
+    if uses > 0 {
+        x = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, format!("used by {uses}"), small.clone(), dim).left() - 10.;
     }
-    ui.separator();
-    ui.strong("Source changes");
+    let left = p.text(Pos2::new(x, y), Align2::RIGHT_CENTER, tag, small, if selected { c.list_active_fg } else { c.accent_fg }).left() - 8.;
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), FontId::proportional(13.), if selected { c.list_active_fg } else { c.fg });
+    job.wrap = egui::text::TextWrapping { max_width: (left - r.left() - 34.).max(20.), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(Pos2::new(r.left() + 34., y - g.size().y / 2.), g, c.fg);
+    resp.on_hover_text(name)
+}
+
+/// What test runs saw on an item's changed lines.
+fn seen(ui: &mut Ui, item: &Item, import: &behavior::Import, ops: &mut Vec<Op>) {
     for loc in &item.spans {
-        if ui.link(loc.label()).clicked() {
-            ops.push(Op::Source(loc.clone()));
-        }
-        let Some(f) = views
-            .files
-            .iter()
-            .find(|f| [f.old_path.as_ref(), f.new_path.as_ref()][loc.side] == Some(&loc.path))
-        else {
-            continue;
-        };
-        let lines = [&f.old_lines, &f.new_lines][loc.side];
         for row in &import.observations {
-            if let Some(case) = &row.pair[loc.side] {
-                for probe in &case.probes {
-                    if probe.path == loc.path && probe.line > loc.start && probe.line <= loc.end {
-                        ui.small(format!(
-                            "L{} · {} = {} · {} · input {} · {}",
-                            probe.line,
-                            probe.name,
-                            probe.preview(),
-                            row.test,
-                            row.input,
-                            row.verdict
-                        ));
+            for probe in row.pair[loc.side].iter().flat_map(|case| &case.probes) {
+                if probe.path == loc.path && probe.line > loc.start && probe.line <= loc.end {
+                    let text = format!("L{} · {} = {} · {} · input {} · {}", probe.line, probe.name, probe.preview(), row.test, row.input, row.verdict);
+                    if ui.link(RichText::new(text).small()).on_hover_text("Open it in Diff").clicked() {
+                        ops.push(Op::Source(Location { path: loc.path.clone(), side: loc.side, start: probe.line - 1, end: probe.line }));
                     }
                 }
             }
         }
-        let count = loc.end - loc.start;
-        if count == 0 {
-            ui.small("File event · inspect in Diff");
-            continue;
-        }
-        let text = lines
-            .iter()
-            .take(loc.end)
-            .skip(loc.start)
-            .take(7)
-            .map(|row| row.iter().flat_map(|seg| seg.0.chars()).take(240).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        ui.label(RichText::new(text).monospace().color([c.deleted, c.added][loc.side]));
-        if count > 7 {
-            ui.small(format!("{} more lines in Diff", count - 7));
-        }
     }
+}
+
+/// The picked function's code, for the diff under the graph.
+struct Shown {
+    site: Location,
+    /// the line to scroll to, and its side
+    line: (usize, usize),
+    /// its file isn't in the branch's diff
+    outside: bool,
+}
+
+fn shown(d: &Overview, node: usize) -> Shown {
+    let node = &d.graph.nodes[node];
+    let site = node.site.clone();
+    // its first change: on this side, else what the other side has there
+    let spans = node.item.map_or(&[][..], |id| &d.items[id].spans);
+    let change = spans.iter().filter(|s| s.path == site.path && s.end > s.start).min_by_key(|s| (s.side != site.side, s.start));
+    let line = match change {
+        // near enough to have the function's first line in view too
+        Some(s) if s.side != site.side || s.start > site.start + 12 => (s.side, s.start),
+        _ => (site.side, site.start),
+    };
+    Shown { site, line, outside: node.outside }
+}
+
+/// The function's file in the same diff as everywhere else, at the function.
+fn code(state: &mut State, ui: &mut Ui, rect: egui::Rect, s: Shown, ids: [git2::Oid; 2], c: &Colors, ops: &mut Vec<Op>) {
+    let path = if s.outside {
+        s.site.path.clone()
+    } else {
+        let views = state.review.source().and_then(|source| state.analyses.ready(source));
+        let file = views.and_then(|v| v.files.iter().find(|f| [&f.old_path, &f.new_path][s.site.side].as_ref() == Some(&s.site.path)));
+        file.and_then(|f| f.new_path.clone().or_else(|| f.old_path.clone())).unwrap_or_else(|| s.site.path.clone())
+    };
+    let moved = state.review.overview.code.at.as_ref() != Some(&s.site);
+    if moved {
+        state.review.pending_line = Some(s.line);
+        if s.outside {
+            let text = state.repo.text_at(ids[s.site.side], &path).unwrap_or_default();
+            let views = std::sync::Arc::new(Views::unchanged(&path, &text));
+            state.review.overview.code.view = Some((path.clone(), DiffView::new(views, 0, DiffKind::Commit, None)));
+        }
+        state.review.overview.code.at = Some(s.site);
+        state.review.overview.code.file = Some(path.clone());
+    }
+    let status = state.review.files.iter().find(|f| f.path == path).map_or(' ', |f| f.status);
+    card(ui, "overview-code", rect, |ui| {
+        file_bar(ui, FileBar { path: &path, status, unsaved: false, at: None, of: 0 }, |ui| {
+            if s.outside {
+                ui.label(RichText::new("Not changed by this branch").small().color(c.fg_dim));
+            } else if ui.button("Open in Diff").clicked() {
+                let (side, start) = s.line;
+                let old = if side == 0 { state.review.files.iter().find(|f| f.path == path).and_then(|f| f.old_path.clone()) } else { None };
+                ops.push(Op::Source(Location { path: old.unwrap_or_else(|| path.clone()), side, start, end: start + 1 }));
+            }
+        });
+        swap(&mut state.review);
+        state.review_view(ui, c);
+        swap(&mut state.review);
+    });
+}
+
+/// Trades the Diff tab's file for Overview's, and back.
+fn swap(r: &mut crate::review::Review) {
+    std::mem::swap(&mut r.file, &mut r.overview.code.file);
+    std::mem::swap(&mut r.view, &mut r.overview.code.view);
 }
 
 fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {
-    ui.heading("Observed behavior");
-    ui.label("Paste two JSON test reports in base, head order. This compares recorded cases locally and never runs the checkout.");
+    ui.label(RichText::new("Compare test runs").font(bold(17.)));
+    ui.label("Paste two JSON test reports, the one from before the branch first. Graphite only compares them and never runs your code.");
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Copy JSON template").clicked() {
+        if ui.button("Copy a template").clicked() {
             ui.ctx().copy_text(behavior::example(ids));
         }
-        if ui.button("Compare reports").clicked() {
+        if ui.button("Compare").clicked() {
             import.compare(ids);
         }
         if ui.button("Clear").clicked() {
@@ -429,13 +382,13 @@ fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {
     }
     ui.label(&import.message);
     if !import.properties.is_empty() {
-        ui.heading("Observed properties");
-        ui.small("Matched passing cases only. These patterns may change on other inputs.");
+        ui.label(RichText::new("Values seen").font(bold(14.)));
+        ui.small("From cases that passed in both runs. Other inputs may give others.");
         for p in &import.properties {
             ui.strong(format!("{} · {}", p.test, p.name));
             ui.columns(2, |cols| {
                 for (i, col) in cols.iter_mut().enumerate() {
-                    col.small(["Merge base", "Branch head"][i]);
+                    col.small(["Before", "After"][i]);
                     col.label(&p.summaries[i]);
                 }
             });
@@ -447,7 +400,7 @@ fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {
         ui.monospace(format!("Input  {}", o.input));
         ui.columns(2, |cols| {
             for (i, col) in cols.iter_mut().enumerate() {
-                col.small(["Merge base", "Branch head"][i]);
+                col.small(["Before", "After"][i]);
                 if let Some(case) = &o.pair[i] {
                     col.label(format!("{} · {}", case.status, case.run));
                     col.monospace(&case.output);
@@ -470,7 +423,7 @@ fn runs(ui: &mut Ui, import: &mut behavior::Import, ids: [git2::Oid; 2]) {
 
 fn prediction(
     ui: &mut Ui,
-    d: &crate::review::overview::Overview,
+    d: &Overview,
     id: usize,
     answer: &mut crate::review::overview::Prediction,
     views: &Views,
@@ -481,13 +434,13 @@ fn prediction(
     let question = d.caller_question(id);
     if let Some((target, _, _)) = question {
         ui.label(format!(
-            "Name a direct caller of {} on the {}.",
+            "Name a function that calls {} on the {}.",
             target.name,
-            ["merge base", "branch head"][target.site.side]
+            ["target branch", "reviewed branch"][target.site.side]
         ));
         ui.add(
             egui::TextEdit::singleline(&mut answer.guess)
-                .hint_text("Qualified function name")
+                .hint_text("Function name, e.g. State::reload")
                 .char_limit(240),
         );
     }
@@ -498,15 +451,15 @@ fn prediction(
             .desired_rows(3)
             .char_limit(2000),
     );
-    if ui.button("Check against evidence").clicked() {
+    if ui.button("Check").clicked() {
         answer.revealed = true;
     }
     if answer.revealed {
         if let Some((target, caller, line)) = question {
             if d.matches_caller(target, &answer.guess) {
-                ui.strong("Matches a direct call in the scan.");
+                ui.strong("Right, it calls it.");
             } else {
-                ui.label("No direct match in the scan. The analyzer can miss callers.");
+                ui.label("Not found among its callers, though the scan can miss some.");
             }
             let site = Location {
                 start: line,
@@ -520,13 +473,13 @@ fn prediction(
                 ops.push(Op::Source(site));
             }
         }
-        ui.small("Trace the changed lines below and compare with Test runs. Source alone cannot verify the predicted result.");
+        ui.small("Compare your prediction with the changed code above, or with Test runs.");
         if ui
             .add_enabled(
                 enabled && !answer.answer.trim().is_empty() && item.evidence().next().is_some(),
-                egui::Button::new("Ask AI to challenge my prediction"),
+                egui::Button::new("✦ Ask AI to challenge it"),
             )
-            .on_hover_text("Send the prediction and source evidence to the configured assistant")
+            .on_hover_text("Ask in the AI Review chat. Sends your prediction and excerpts of this code to your assistant")
             .clicked()
         {
             let prompt = format!(

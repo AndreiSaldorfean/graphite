@@ -114,7 +114,7 @@ impl State {
         let tabs = [
             (CompareTab::Commits, format!("Commits  {}", self.compare_total), "The commits To has and From doesn't"),
             (CompareTab::Diff, format!("Diff  {}", self.compare_files.len()), "Every file that differs, side by side"),
-            (CompareTab::Moves, moves, "Where code moved between the two"),
+            (CompareTab::Moves, moves, "Where code moved between the two, and what was renamed, extracted or got another signature"),
             (CompareTab::Raw, "Raw diff".into(), "The whole difference as one patch, as git diff prints it"),
         ];
         for (tab, label, tip) in tabs {
@@ -180,19 +180,6 @@ impl State {
         let size = self.settings.editor_font_size;
         let Some(cmp) = &self.compare else { return };
         let command = format!("git diff {} {}", short(&cmp.old_name), short(&cmp.new_name));
-        // Offer the same operation list without changing a single byte of
-        // the patch or the clipboard payload.
-        let source = crate::diff::analysis::Source::Compare(cmp.old, cmp.new);
-        let ctx = ui.ctx().clone();
-        if let crate::diff::analysis::State::Ready(views) = self.analyses.get(source, move || ctx.request_repaint())
-            && let Some(raw) = &mut self.compare_raw
-            && let Some(j) = raw.raid.show(ui, views, None, true)
-        {
-            self.show_compare_tab(CompareTab::Diff);
-            self.open(crate::app::FileSel { source, path: j.path.clone() });
-            self.pending_goto = Some((j.path, j.side, j.line));
-            return;
-        }
         let patch = match self.compare_raw.as_mut().and_then(RawDiff::get) {
             None => {
                 ui.centered_and_justified(|ui| ui.spinner());

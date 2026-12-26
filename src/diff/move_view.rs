@@ -15,6 +15,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stro
 use super::model::Seg;
 
 use super::analysis::Views;
+use super::map::Kind;
 use super::moved::{ALIKE, Word, WordRange, likeness, pair_lines, plain, refine, tag_words, word_ops_exact};
 use super::view::{Palette, Words, hatch, seg_job_with};
 
@@ -56,6 +57,7 @@ pub struct MoveView {
     /// has it, highlighted (the header shows it)
     name_segs: Vec<Seg>,
     pub edited: bool,
+    kind: Kind,
     /// "link.c:14–25 → util.c:12–23" (the header draws it with icons)
     #[cfg_attr(not(test), allow(dead_code))]
     pub route: String,
@@ -244,6 +246,7 @@ impl MoveView {
             change,
             name_segs,
             edited: map.is_edited(change),
+            kind: c.kind,
             route: format!("{}:{} → {}:{}", o.file, lines_label(ob), n.file, lines_label(nb)),
             old_label: format!("{}:{} · {}", o.file, lines_label(ob), short(&views.old_label)),
             new_label: format!("{}:{} · {}", n.file, lines_label(nb), short(&views.new_label)),
@@ -658,12 +661,13 @@ impl MoveView {
         let cy = r.center().y;
         let chip_fg = if pal.dark { Color32::from_rgb(0xd8, 0xcc, 0xff) } else { pal.mov_border };
         let mut x = r.left() + 16.0;
-        let mut chips = vec!["⇄ Moved"];
-        if self.edited {
-            chips.push("+ edited");
+        let mut chips = vec![format!("⇄ {}", self.kind.title())];
+        // (the others say so by their name)
+        if self.edited && self.kind == Kind::Move {
+            chips.push("+ edited".into());
         }
         for chip in chips {
-            let g = p.layout_no_wrap(chip.to_string(), FontId::proportional(13.5), chip_fg);
+            let g = p.layout_no_wrap(chip, FontId::proportional(13.5), chip_fg);
             let cr = Rect::from_min_size(Pos2::new(x, cy - 13.0), Vec2::new(g.size().x + 16.0, 26.0));
             p.rect_filled(cr, 4.0, frame.gamma_multiply(0.2));
             p.rect_stroke(cr, 4.0, Stroke::new(1.0, frame.gamma_multiply(0.5)), StrokeKind::Inside);
@@ -672,7 +676,7 @@ impl MoveView {
         }
         // right: "Move 1 of 3 · ]m next", then what changed on the way
         let mut rx = r.right() - 16.0;
-        let navt = if nav.1 > 1 { format!("Move {} of {} · ]m next", nav.0, nav.1) } else { format!("Move {} of {}", nav.0, nav.1) };
+        let navt = if nav.1 > 1 { format!("{} of {} · ]m next", nav.0, nav.1) } else { format!("{} of {}", nav.0, nav.1) };
         let small = FontId::proportional(13.0);
         let t = p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, navt, small.clone(), pal.line_no);
         rx = t.left() - 20.0;

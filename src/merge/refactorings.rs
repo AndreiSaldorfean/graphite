@@ -1,23 +1,23 @@
-//! The conflict editor compares its immutable incoming/current inputs.
-//! No operation reads or writes the editable resolution.
+//! Functions renamed or given another signature on only one side of a
+//! conflict: a menu in the merge editor lists them and scrolls both sides
+//! there. It compares the two inputs and never touches the result.
 use crate::diff::{
     analysis::Views,
-    map::FileMap,
+    map::{FileMap, MapChange},
     model::{Block, FileView},
-    raid::{Index, Jump},
-    raid_ui::Panel,
 };
 use eframe::egui::Ui;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-pub(super) struct Inputs {
+pub(super) struct Between {
     pending: Option<Receiver<Views>>,
-    ready: Option<Views>,
-    panel: Panel,
+    found: Vec<MapChange>,
+    /// the lines to scroll to (incoming, current)
+    pub picked: Option<[usize; 2]>,
 }
 
-impl Inputs {
+impl Between {
     pub fn new(path: &str, incoming: Option<String>, current: Option<String>) -> Self {
         let path = path.to_owned();
         let pending = match (incoming, current) {
@@ -32,31 +32,41 @@ impl Inputs {
             }
             _ => None,
         };
-        Self {
-            pending,
-            ready: None,
-            panel: Default::default(),
-        }
+        Self { pending, found: Vec::new(), picked: None }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Option<Jump> {
+    /// "Refactorings 2 ▾", if there are any.
+    pub fn menu(&mut self, ui: &mut Ui) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(v) => self.ready = Some(v),
+                Ok(v) => self.found = v.map.changes,
                 Err(mpsc::TryRecvError::Empty) => {
                     ui.ctx().request_repaint_after(Duration::from_millis(40));
-                    return None;
+                    return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
             self.pending = None;
         }
-        let v = self.ready.as_ref()?;
-        if v.raid.changes.is_empty() {
-            return None;
+        if self.found.is_empty() {
+            return;
         }
-        self.panel.show(ui, v, None, true)
+        let button = ui.menu_button(format!("Refactorings {} ▾", self.found.len()), |ui| {
+            for c in &self.found {
+                if ui.button(label(c)).clicked() {
+                    self.picked = Some([c.old.start, c.new.start]);
+                    ui.close();
+                }
+            }
+        });
+        button.response.on_hover_text("Functions that have another name or signature in Incoming than in Current. Pick one to see it on both sides.");
     }
+}
+
+fn label(c: &MapChange) -> String {
+    let name = |n: &Option<String>| n.clone().unwrap_or_default();
+    let (a, b) = (name(&c.old_what), name(&c.what));
+    if a == b { format!("{}: {b}", c.kind.title()) } else { format!("{}: {a} → {b}", c.kind.title()) }
 }
 
 fn compare(path: String, incoming: &str, current: &str) -> Views {
@@ -98,19 +108,18 @@ fn compare(path: String, incoming: &str, current: &str) -> Views {
         new_label: "Current".into(),
         map: FileMap::of(&files, &[]),
         files,
-        raid: Index::default(),
+        marks: Default::default(),
     };
-    v.raid = Index::build(&v);
+    crate::diff::refactorings::find(&mut v);
     v
 }
 
 #[test]
-fn raid_compares_conflict_inputs_only() {
+fn compares_the_two_sides_of_a_conflict() {
     let v = compare(
         "main.rs".into(),
         "fn incoming(){ work(); }\n",
         "fn current(){ work(); }\n",
     );
-    assert_eq!(v.raid.changes[0].title, "Rename · incoming → current");
-    assert_eq!(v.raid.jump(&v, &v.raid.changes[0].pair[1]).unwrap().side, 1);
+    assert_eq!(v.map.changes.iter().map(label).collect::<Vec<_>>(), ["Renamed: incoming → current"]);
 }

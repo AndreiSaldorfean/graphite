@@ -215,7 +215,6 @@ pub enum MapRequest {
 }
 
 pub struct FileMapView {
-    raid: super::raid_ui::Panel,
     pub views: Arc<Views>,
     /// the selected move
     pub selected: Option<usize>,
@@ -282,7 +281,7 @@ impl FileMapView {
         let selected = map.moves().first().copied();
         let colour_of = map.moves().into_iter().enumerate().map(|(i, c)| (c, i)).collect();
         let map = views.map.clone();
-        Self { raid: Default::default(), trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false, focus_move: false }
+        Self { trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false, focus_move: false }
     }
 
     pub fn take_requests(&mut self) -> Vec<MapRequest> {
@@ -300,8 +299,12 @@ impl FileMapView {
         }
     }
 
-    /// Selects a move: the move view shows it.
+    /// Picks a move from elsewhere (its marker in a diff) and brings it into
+    /// view, whatever the filters.
     pub fn reveal_move(&mut self, change: usize) {
+        if self.views.map.change(change).is_some_and(|c| !self.filters.keeps(c, self.views.map.is_edited(change))) {
+            self.filters = Filters::default();
+        }
         if self.filters != self.applied {
             self.refilter();
         }
@@ -311,6 +314,7 @@ impl FileMapView {
         self.focus_move = true;
     }
 
+    /// Selects a move: the move view shows it.
     pub fn select(&mut self, change: usize) {
         if self.map.change(change).is_some() {
             self.selected = Some(change);
@@ -370,7 +374,7 @@ impl FileMapView {
             change: match (i, n) {
                 (_, 0) => "No moves".into(),
                 (0, n) => format!("{n} move{}", if n == 1 { "" } else { "s" }),
-                (i, n) => format!("Move {i} of {n}"),
+                (i, n) => format!("{i} of {n}"),
             },
             hints: if self.vim { "]m [m · t colours · f focus · Enter open · o old" } else { "F8 next move · t colours · f focus · Enter open" },
             blame: None,
@@ -448,9 +452,6 @@ impl FileMapView {
 
     /// `focused`: the tab has keyboard focus (keys go to it).
     pub fn ui(&mut self, ui: &mut Ui, focused: bool) {
-        if let Some(j) = self.raid.show(ui, &self.views, None, true) {
-            self.requests.push(MapRequest::Open { path: j.path, side: j.side, line: j.line });
-        }
         if focused {
             self.keys(ui);
         }
@@ -460,7 +461,7 @@ impl FileMapView {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, pal.bg);
         if self.views.map.changes.is_empty() {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "No code moved in this commit", FontId::proportional(13.0), pal.line_no);
+            painter.text(rect.center(), Align2::CENTER_CENTER, "No code moved here", FontId::proportional(13.0), pal.line_no);
             return;
         }
         if self.filters != self.applied {
@@ -678,6 +679,7 @@ impl FileMapView {
             ui.set_min_width(260.0);
             let f = &mut self.filters;
             ui.checkbox(&mut f.other_files_only, "Hide moves within a file").on_hover_text("Leave out code relocated inside its own file: only code that went to another file");
+            ui.checkbox(&mut f.moves_only, "Hide refactorings").on_hover_text("Leave out renames, changed signatures and the like: only code that changed place");
             ui.checkbox(&mut f.edited_only, "Only moves edited on the way").on_hover_text("Only code that changed as it moved: where surprises hide");
             ui.horizontal(|ui| {
                 let mut small = f.min_lines > 1;
@@ -697,8 +699,12 @@ impl FileMapView {
             ui.separator();
             let total = self.views.map.changes.len();
             let shown = total - self.map.hidden.len();
-            ui.label(egui::RichText::new(format!("Showing {shown} of {total} moves")).small().weak());
-            if ui.add_enabled(self.filters.active() > 0, egui::Button::new("Show All Moves")).clicked() {
+            ui.label(egui::RichText::new(format!("Showing {shown} of {total}: {}", self.views.map.summary())).small().weak());
+            let skipped = self.views.map.skipped;
+            if skipped > 0 {
+                ui.label(egui::RichText::new(format!("{skipped} file version{} could not be parsed: moves only", if skipped == 1 { "" } else { "s" })).small().weak()).on_hover_text("Too large, not valid text, or with syntax errors");
+            }
+            if ui.add_enabled(self.filters.active() > 0, egui::Button::new("Show All")).clicked() {
                 self.filters = Filters::default();
             }
         });
@@ -848,27 +854,11 @@ impl FileMapView {
                 let name = |k: CardKey| self.map.files.get(k.1).and_then(|f| if k.0 == Side::Old { f.old_path.clone() } else { f.new_path.clone() }).unwrap_or_default();
                 format!("Comparing {} with {}. Click an empty spot (or Esc) to see every file.", name(pair[0]), name(pair[1]))
             }
-            None => "Each moved block by its functions: from where it was (left) to where it went (right). Click one to see it, or a file to compare it.".to_string(),
+            None => format!("{}. Before on the left, after on the right. Click one to compare it.", self.views.map.summary()),
         };
-        let what = p.with_clip_rect(Rect::from_min_max(rect.min, Pos2::new(right - 8.0, rect.top() + TITLE_H)).intersect(p.clip_rect())).text(Pos2::new(title.right() + 10.0, y), Align2::LEFT_CENTER, what, FontId::proportional(12.0), if self.focus.is_some() { pal.fg } else { pal.line_no });
-        // "link.c → link.c, util.c": the files the moves leave and reach
-        let map = &self.map;
-        let (mut from, mut to): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
-        for c in map.changes.iter().filter(|c| !map.hidden.contains(&c.id)) {
-            if !from.contains(&c.old.file.as_str()) {
-                from.push(&c.old.file);
-            }
-            if !to.contains(&c.new.file.as_str()) {
-                to.push(&c.new.file);
-            }
-        }
-        if !from.is_empty() {
-            let text = format!("{} → {}", from.join(", "), to.join(", "));
-            if right - what.right() > 120.0 {
-                let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(what.right() + 16.0, rect.top()), Pos2::new(right, rect.top() + TITLE_H)));
-                clip.text(Pos2::new(right, y), Align2::RIGHT_CENTER, text, FontId::proportional(12.0), pal.line_no);
-            }
-        }
+        let clip = Rect::from_min_max(rect.min, Pos2::new(right - 8.0, rect.top() + TITLE_H));
+        let color = if self.focus.is_some() { pal.fg } else { pal.line_no };
+        p.with_clip_rect(clip.intersect(p.clip_rect())).text(Pos2::new(title.right() + 10.0, y), Align2::LEFT_CENTER, what, FontId::proportional(12.0), color);
     }
 
     fn draw_map(&self, p: &egui::Painter, lay: &MapLayout, origin: Pos2, pal: &Palette, width: f32) {
@@ -977,12 +967,22 @@ impl FileMapView {
                     // a bolder look for the selected name: draw it twice
                     clip.text(Pos2::new(x + 0.4, rr.center().y), Align2::LEFT_CENTER, &ent.name, code.clone(), fg);
                 }
-                // the destination of a move edited on the way
-                if card.side == Side::New && map.is_edited(row.change) {
-                    let g = clip.layout_no_wrap("edited".into(), FontId::proportional(10.5), edited_fg);
-                    let pill = Rect::from_min_size(Pos2::new(n.right() + 8.0, rr.center().y - 8.0), Vec2::new(g.size().x + 10.0, 16.0));
-                    clip.rect_filled(pill, 8.0, pal.rep_word.gamma_multiply(0.18 / (pal.rep_word.a() as f32 / 255.0).max(0.1)));
-                    clip.galley(Pos2::new(pill.left() + 5.0, pill.center().y - g.size().y / 2.0), g, edited_fg);
+                // at the new end, what else happened to it than its move
+                let kind = map.change(row.change).and_then(|c| c.kind.pill());
+                if card.side == Side::New
+                    && let Some(word) = kind.or(map.is_edited(row.change).then_some("edited"))
+                {
+                    let (fg, fill) = if kind.is_some() { (moved_fg, pal.mov_border.gamma_multiply(0.25)) } else { (edited_fg, pal.rep_word.gamma_multiply(0.18 / (pal.rep_word.a() as f32 / 255.0).max(0.1))) };
+                    let g = clip.layout_no_wrap(word.into(), FontId::proportional(10.5), fg);
+                    // always in sight: a long name goes under it
+                    let left = (n.right() + 8.0).min(rr.right() - num_w - g.size().x - 14.0);
+                    let pill = Rect::from_min_size(Pos2::new(left, rr.center().y - 8.0), Vec2::new(g.size().x + 10.0, 16.0));
+                    clip.rect_filled(pill.expand(3.0), 0.0, card_bg);
+                    if selected || hot(row.change) {
+                        clip.rect_filled(pill.expand(3.0), 0.0, if selected { pal.mov_border.gamma_multiply(0.18) } else { pal.button_hover });
+                    }
+                    clip.rect_filled(pill, 8.0, fill);
+                    clip.galley(Pos2::new(pill.left() + 5.0, pill.center().y - g.size().y / 2.0), g, fg);
                 }
                 if show_numbers {
                     p.text(Pos2::new(rr.right() - 12.0, rr.center().y), Align2::RIGHT_CENTER, span, small.clone(), pal.line_no);
@@ -1102,7 +1102,7 @@ mod tests {
     fn long_cards_are_capped_and_can_expand() {
         let row = |i: usize| MapRow { change: i, name: format!("block {i}"), line: i * 10 + 1, lines: 5 };
         let rows: Vec<MapRow> = (0..55).map(row).collect();
-        let map = FileMap { files: vec![MapFile { old_path: Some("a.c".into()), new_path: Some("a.c".into()), status: "modified", old_rows: rows.clone(), new_rows: rows }], changes: Vec::new(), hidden: Default::default() };
+        let map = FileMap { files: vec![MapFile { old_path: Some("a.c".into()), new_path: Some("a.c".into()), status: "modified", old_rows: rows.clone(), new_rows: rows }], ..Default::default() };
         let lay = layout(&map, 1200.0, &HashSet::new(), None, None);
         let old = lay.cards.iter().find(|c| c.side == Side::Old).unwrap();
         assert_eq!((old.rows.len(), old.hidden), (CAP, 15));
@@ -1117,7 +1117,7 @@ mod tests {
         let row = |change: usize| MapRow { change, name: format!("block {change}"), line: change * 10 + 1, lines: 5 };
         let file = |path: &str, old: Vec<MapRow>, new: Vec<MapRow>| MapFile { old_path: Some(path.into()), new_path: Some(path.into()), status: "modified", old_rows: old, new_rows: new };
         // before: x.c (3 moves out), y.c (1); after: z.c (y.c's move), w.c
-        let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("y.c", vec![row(3)], vec![]), file("z.c", vec![], vec![row(3)]), file("w.c", vec![], vec![row(0)])], changes: Vec::new(), hidden: Default::default() };
+        let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("y.c", vec![row(3)], vec![]), file("z.c", vec![], vec![row(3)]), file("w.c", vec![], vec![row(0)])], ..Default::default() };
         let top = |l: &MapLayout, k: CardKey| l.cards.iter().find(|c| c.key() == k).unwrap().rect.top();
         let (y, z, w) = ((Side::Old, 1), (Side::New, 2), (Side::New, 3));
         let plain = layout(&map, 1200.0, &HashSet::new(), None, None);
@@ -1146,7 +1146,7 @@ mod tests {
         let row = |change: usize| MapRow { change, name: format!("block {change}"), line: change * 10 + 1, lines: 5 };
         let file = |path: &str, old: Vec<MapRow>, new: Vec<MapRow>| MapFile { old_path: Some(path.into()), new_path: Some(path.into()), status: "modified", old_rows: old, new_rows: new };
         // x.c's third row goes to z.c's first: level, the cards' tops aren't
-        let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("z.c", vec![], vec![row(2), row(7)])], changes: Vec::new(), hidden: Default::default() };
+        let map = FileMap { files: vec![file("x.c", (0..3).map(row).collect(), vec![]), file("z.c", vec![], vec![row(2), row(7)])], ..Default::default() };
         let (x, z) = ((Side::Old, 0), (Side::New, 1));
         let lay = layout(&map, 1200.0, &HashSet::new(), Some([x, z]), Some(2));
         let r = |side| lay.cards.iter().filter(|c| c.side == side).flat_map(|c| &c.rows).find(|r| r.change == 2).unwrap().rect.top();

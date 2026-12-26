@@ -76,11 +76,12 @@ pub struct Saved {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sub {
-    Overview,
     Commits,
     Diff,
     /// where code moved, over the whole branch
     Moves,
+    /// what the changed functions affect
+    Overview,
     /// every comment and task, to jump to
     Notes,
 }

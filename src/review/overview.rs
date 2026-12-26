@@ -44,10 +44,10 @@ pub struct Item {
     pub signatures: [Option<String>; 2],
     pub test: bool,
     pub related: Vec<(String, Location)>,
-    pub outside: Vec<String>,
+    /// only its place or its name changed
     pub mechanical: bool,
-    pub refactoring: Option<String>,
-    pub residual: Vec<(Location, String)>,
+    /// Code movement has it as a refactoring
+    pub refactored: bool,
 }
 
 impl Item {
@@ -190,7 +190,7 @@ fn build(dir: &Path, ids: [Oid; 2], views: &Views, wide: bool, cancel: &AtomicBo
 
 /// Use the actual diff inputs here. Resolving HEAD or reading the worktree
 /// again would miss index-only changes and unsaved buffers.
-pub(crate) fn raid(views: &Views) -> (Vec<crate::diff::raid::Change>, usize) {
+pub(crate) fn refactorings(views: &Views) -> (Vec<crate::diff::map::Refactoring>, usize) {
     let mut result = Overview::default();
     if !views.files.iter().any(|f| f.language.is_some()) {
         return (vec![], 0);
@@ -198,7 +198,7 @@ pub(crate) fn raid(views: &Views) -> (Vec<crate::diff::raid::Change>, usize) {
     let mut budget = 32 * 1024 * 1024;
     let mut entries = 0;
     let sources = partition(views, &AtomicBool::new(false), &mut result, |fi, side, path| {
-        let text = crate::diff::raid::snapshot(&views.files[fi], side, MAX_BLOB.min(budget))?;
+        let text = crate::diff::refactorings::snapshot(&views.files[fi], side, MAX_BLOB.min(budget))?;
         budget -= text.len();
         if entries >= 250_000 {
             return None;
@@ -225,7 +225,7 @@ fn partition(
 ) -> anyhow::Result<Vec<Source>> {
     let mut sources = Vec::new();
 
-    for m in &views.map.changes {
+    for m in &views.map.changes[..views.map.from_git] {
         let kind = match m.identical {
             Some(true) => "Identical moved text",
             Some(false) => "Moved with edits",
@@ -274,7 +274,7 @@ fn partition(
             }
             let mut moved = vec![None; len];
             let rows = &views.map.files[fi];
-            for row in [&rows.old_rows, &rows.new_rows][side] {
+            for row in [&rows.old_rows, &rows.new_rows][side].iter().filter(|r| r.change < views.map.from_git) {
                 if let Some(range) = moved.get_mut(row.line - 1..row.line - 1 + row.lines) {
                     range.fill(Some(row.change));
                 }
@@ -559,14 +559,24 @@ impl Overview {
     }
 }
 
+/// The diff under the graph, apart from the Diff tab's so that each keeps
+/// its place.
+#[derive(Default)]
+pub struct Code {
+    /// the function it was scrolled to
+    pub at: Option<Location>,
+    pub file: Option<String>,
+    pub view: Option<(String, crate::diff::view::DiffView)>,
+}
+
 #[derive(Default)]
 pub struct Workspace {
+    pub code: Code,
     pub job: Job,
     pub selected: Option<usize>,
-    pub focus_move: Option<usize>,
     pub query: String,
-    pub flat: bool,
-    pub hide_mechanical: bool,
+    /// grouped by who calls whom, not by file
+    pub by_calls: bool,
     pub browser: graph::Browser,
     pub behavior: bool,
     pub import: super::behavior::Import,
@@ -630,7 +640,9 @@ mod tests {
                 .iter()
                 .any(|(s, l)| s.contains("Possible test") && l.path == "test.rs")
         );
-        assert!(f.outside.iter().any(|s| s.contains("untouched")));
+        let id = data.items.iter().position(|f| f.title == "send").unwrap();
+        let g = &data.graph;
+        assert!(g.roots[id].iter().flat_map(|&n| &g.nodes[n].dependents).any(|l| g.nodes[l.to].name == "untouched"));
         assert_eq!(data.groups.len(), 1);
         assert!(f.prompt(&views_of(&o, &n)).contains("E1 old  lib.rs:1"));
     }
@@ -665,6 +677,20 @@ mod tests {
         let x = d.items.iter().find(|i| i.title == "X::default").unwrap();
         assert_eq!(x.related.len(), 1);
         assert!(x.related[0].0.contains("bar"));
+    }
+
+    #[test]
+    fn calls_on_a_value_reach_methods_only() {
+        let d = analyze(
+            &[],
+            &[(
+                "x.rs",
+                "fn map(){}\nstruct X;\nimpl X { fn step(&self){} }\nfn a(v:Vec<u8>){ v.iter().map(f); }\nfn b(x:X){ x.step(); }\n",
+            )],
+            false,
+        );
+        let callers = |name: &str| d.graph.nodes.iter().find(|n| n.name == name).unwrap().dependents.len();
+        assert_eq!((callers("map"), callers("X::step")), (0, 1));
     }
 
     #[test]
@@ -714,11 +740,7 @@ mod tests {
             for name in ["before", "after"] {
                 let item = d.items.iter().find(|i| i.title == name).unwrap();
                 assert_eq!(item.mechanical, clean);
-                assert_eq!(item.residual.is_empty(), clean);
-                if !clean {
-                    assert!(item.residual.iter().any(|(l, t)| l.side == 1 && t.contains("n+2")));
-                }
-                assert!(item.refactoring.as_ref().unwrap().contains("before → after"));
+                assert!(item.refactored);
             }
             assert!(!d.items.iter().find(|i| i.title == "caller").unwrap().mechanical);
         }
@@ -731,7 +753,7 @@ mod tests {
             &[("a.c", "void third(){}\nvoid fourth(){}\n")],
             false,
         );
-        assert!(d.items.iter().all(|i| !i.mechanical && i.refactoring.is_none()));
+        assert!(d.items.iter().all(|i| !i.mechanical && !i.refactored));
     }
 
     #[test]
@@ -809,7 +831,7 @@ mod tests {
             ),
         ] {
             let d = analyze(&[(path, a)], &[(path, b)], false);
-            assert!(d.items[0].refactoring.as_deref().unwrap().contains("x → y"));
+            assert!(d.items[0].refactored && d.items[0].mechanical);
             let d = analyze(&[(path, a)], &[(path, &b.replace("+1", "+2"))], false);
             assert!(!d.items[0].mechanical);
         }
@@ -818,6 +840,6 @@ mod tests {
             &[("a.rs", "fn f(y:i32){emit(y,\"y\");}\n")],
             false,
         );
-        assert!(d.items[0].refactoring.is_none());
+        assert!(!d.items[0].refactored);
     }
 }

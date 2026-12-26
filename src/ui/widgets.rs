@@ -387,7 +387,7 @@ pub fn dir_row(ui: &mut Ui, name: &str, depth: usize, open: bool, accent: Option
 
 /// The entry for moved code above a list of files: icon, "Code movement", and a
 /// pill with how many moves it has (none without moves).
-pub fn file_map_row(ui: &mut Ui, moves: usize, selected: bool, focused: bool) -> Response {
+pub fn file_map_row(ui: &mut Ui, what: &str, selected: bool, focused: bool) -> Response {
     let c = Colors::of(ui);
     let pal = crate::diff::view::Palette::new(ui.visuals().dark_mode);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
@@ -401,13 +401,9 @@ pub fn file_map_row(ui: &mut Ui, moves: usize, selected: bool, focused: bool) ->
     paint_icon(&p, Rect::from_center_size(Pos2::new(x + 7.0, rect.center().y), Vec2::splat(15.0)), Icon::FileMap, pal.mov_border);
     let fg = if selected && focused { c.list_active_fg } else { c.fg };
     p.text(Pos2::new(x + 20.0, rect.center().y), Align2::LEFT_CENTER, "Code movement", egui::TextStyle::Body.resolve(ui.style()), fg);
-    // the pill: how many moves, if any
-    if moves == 0 {
-        return resp;
-    }
-    let text = format!("{moves} move{}", if moves == 1 { "" } else { "s" });
+    // the pill: how many moves and refactorings
     let pill_fg = if pal.dark { Color32::from_rgb(0xd8, 0xcc, 0xff) } else { pal.mov_border };
-    let g = p.layout_no_wrap(text, FontId::proportional(11.5), pill_fg);
+    let g = p.layout_no_wrap(what.to_string(), FontId::proportional(11.5), pill_fg);
     let pill = Rect::from_min_size(Pos2::new(rect.right() - 16.0 - g.size().x - 14.0, rect.center().y - 8.0), Vec2::new(g.size().x + 14.0, 16.0));
     p.rect_filled(pill, 8.0, pal.mov_border.gamma_multiply(0.25));
     p.galley(Pos2::new(pill.left() + 7.0, pill.center().y - g.size().y / 2.0), g, pill_fg);

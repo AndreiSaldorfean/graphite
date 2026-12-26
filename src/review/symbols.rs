@@ -10,10 +10,12 @@ pub struct Function {
     pub start: usize,
     pub end: usize,
     pub test: bool,
+    /// Rust: takes self, so `x.name()` can be a call to it
+    pub method: bool,
+    /// what it calls, and where; `.name` for a call on a value (`x.name()`)
     pub calls: Vec<(String, usize)>,
     pub global: bool,
     pub accesses: Vec<(String, usize, bool)>,
-    pub preview: String,
     // Preserve punctuation, comments and literal bytes when checking whether
     // changing the declaration name is the only edit on these lines.
     pub declaration: Option<(String, String)>,
@@ -92,7 +94,6 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
     } else {
         node.child_by_field_name("body")?
     };
-    let text = node.utf8_text(src).ok()?;
     let start = node.start_byte() - node.start_position().column;
     // Stop at the next non-whitespace byte on packed/minified lines.
     let declaration = if !global && src[start..node.start_byte()].iter().all(u8::is_ascii_whitespace) {
@@ -167,15 +168,13 @@ fn definition(node: Node<'_>, src: &[u8]) -> Option<Function> {
         start: node.start_position().row,
         end: node.end_position().row + 1,
         test,
+        method: node
+            .child_by_field_name("parameters")
+            .and_then(|p| p.named_child(0))
+            .is_some_and(|p| p.kind() == "self_parameter"),
         calls: vec![],
         global,
         accesses: vec![],
-        preview: text
-            .lines()
-            .take(6)
-            .map(|l| l.chars().take(180).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n"),
         declaration,
         body: if global {
             String::new()
@@ -232,7 +231,7 @@ impl Function {
         if old.get(i..)? != new.get(j..)? || unchanged.contains(x) || unchanged.contains(y) {
             return None;
         }
-        Some(format!("Possible binding rename · {x} → {y}"))
+        Some(format!("{} ({x} → {y})", self.qualified))
     }
 }
 
@@ -314,6 +313,9 @@ pub fn parse(path: &str, src: &[u8]) -> Option<Vec<Function>> {
                     owner.map_or_else(|| method.to_string(), |ty| format!("{ty}::{method}"))
                 } else if let Some(scope) = short.filter(|s| s.chars().next().is_some_and(char::is_uppercase)) {
                     format!("{scope}::{method}")
+                } else if callee.kind() == "field_expression" {
+                    // in Rust and C never a call to the free function `name`
+                    format!(".{method}")
                 } else {
                     method.to_string()
                 };

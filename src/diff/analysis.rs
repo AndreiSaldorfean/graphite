@@ -1,7 +1,6 @@
 //! Diffs changesets on background threads so the window stays responsive.
 //!
-//! RAID analyzes the same snapshot used for display and staging. Tree-sitter
-//! also colors hunks (see `highlight`). Moved code is git's
+//! Tree-sitter colours the hunks (see `highlight`). Moved code is git's
 //! `--color-moved`, across the whole changeset at once (that is how moves
 //! between files are found), see `map`. The views of all its files are kept, so switching files is
 //! instant. Commits never change; local changes are re-analysed on request
@@ -35,12 +34,34 @@ pub struct Views {
     pub new_label: String,
     /// each file's line diff, highlighted (changeset order)
     pub files: Vec<FileView>,
-    /// the code that moved (the File map and its move view)
+    /// the code that moved, and what `refactorings` adds to it
     pub map: super::map::FileMap,
-    pub raid: super::raid::Index,
+    /// the lines where a refactoring starts
+    pub marks: super::refactorings::Marks,
 }
 
 impl Views {
+    /// A file that didn't change, as a diff of itself.
+    pub fn unchanged(path: &str, text: &str) -> Self {
+        let lines = || -> Vec<Vec<Seg>> { crate::syntax::highlight(path, text).into_iter().map(|l| l.into_iter().map(|(t, class)| (t, "eq", class)).collect()).collect() };
+        let (old_lines, new_lines) = (lines(), lines());
+        let all = Some([0, new_lines.len()]);
+        let cr: Vec<bool> = text.split_inclusive('\n').map(|l| l.ends_with("\r\n")).collect();
+        let file = FileView {
+            old_path: Some(path.to_owned()),
+            new_path: Some(path.to_owned()),
+            status: "modified",
+            language: crate::syntax::language(path),
+            blocks: vec![Block { k: "eq", o: all, n: all, change: None }],
+            old_lines,
+            new_lines,
+            annotations: vec![],
+            no_lf: [!text.is_empty() && !text.ends_with('\n'); 2],
+            cr: [cr.clone(), cr],
+        };
+        Self { old_label: String::new(), new_label: String::new(), files: vec![file], map: Default::default(), marks: vec![Default::default()] }
+    }
+
     /// How many moves the File map lists.
     pub fn move_count(&self) -> usize {
         self.map.moves().len()
@@ -228,8 +249,8 @@ pub fn build(old_label: String, new_label: String, cs: Changeset) -> Views {
             diff
         })
         .collect();
-    let mut views = Views { old_label, new_label, files, map, raid: Default::default() };
-    views.raid = super::raid::Index::build(&views);
+    let mut views = Views { old_label, new_label, files, map, marks: Default::default() };
+    super::refactorings::find(&mut views);
     views
 }
 
@@ -531,19 +552,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn raid_uses_each_snapshot_including_unsaved_and_stashed_text() {
+    fn refactorings_follow_each_snapshot_including_unsaved_and_stashed_text() {
         let file = |name: &str| format!("fn {name}() -> i32 {{ 123 }}\n");
         let (dir, a, b) = repo_of(&[("a.rs", &file("initial"))], &[("a.rs", &file("committed"))]);
         let git_dir = dir.join(".git");
         let check = |source, edits, from: &str, to: &str| {
             let v = run(&git_dir, source, edits).unwrap();
-            assert_eq!(v.raid.changes.len(), 1);
-            let op = &v.raid.changes[0];
-            assert_eq!(op.title, format!("Rename · {from} → {to}"));
-            assert!(op.mechanical);
+            assert_eq!(v.map.changes.len(), 1);
+            let c = &v.map.changes[0];
+            assert_eq!(c.kind, crate::diff::map::Kind::Rename);
+            assert_eq!((c.old_what.as_deref(), c.what.as_deref()), (Some(from), Some(to)));
             for side in 0..2 {
-                assert_eq!(v.raid.markers[0][side].get(&0), Some(&0));
-                assert_eq!(v.raid.jump(&v, &op.pair[side]).unwrap().side, side);
+                assert_eq!(v.marks[0][side].get(&0), Some(&0));
             }
         };
         let head = Oid::from_str(&b).unwrap();

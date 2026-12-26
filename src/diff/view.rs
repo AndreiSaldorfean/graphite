@@ -35,7 +35,8 @@ const RULER: f32 = 14.0;
 const SCROLLOFF: f32 = 3.0;
 /// room at the left of the gutter for note markers (Branch Review)
 const NOTE_W: f32 = 18.0;
-const RAID_W: f32 = 20.0;
+/// and for refactoring markers, in a file that has any
+const MARK_W: f32 = 20.0;
 
 /// What the two sides are, which decides what can be edited or staged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +65,8 @@ pub enum Request {
     AddNote { side: usize, line: usize, task: bool },
     /// show / hide the notes on a line
     ToggleNotes { side: usize, line: usize },
-    /// Jump within the same snapshot, including the other end of a move.
-    RaidSource { path: String, side: usize, line: usize },
+    /// show this refactoring in Code movement (its marker was clicked)
+    ShowInMap(usize),
     /// show whitespace and special characters, or stop (the ¶ button)
     ToggleSpecial,
 }
@@ -101,6 +102,8 @@ struct Hunk {
 pub struct DiffView {
     /// scroll this row to the middle on the next frame
     center_row: Option<usize>,
+    /// scroll this row near the top on the next frame
+    top_row: Option<usize>,
     /// who last changed each line of the analysed text, per side
     pub blame: [Option<crate::blame::FileBlame>; 2],
     /// what to blame per side, once worked out (reset with the analysis)
@@ -110,7 +113,6 @@ pub struct DiffView {
     hovered_blame: Option<(usize, usize)>,
     /// where the cursor line's blame was drawn, per side (for its tooltip)
     blame_rect: [Option<(Rect, usize)>; 2],
-    raid: super::raid_ui::Panel,
     views: Arc<Views>,
     idx: usize,
     path: String,
@@ -228,12 +230,12 @@ impl DiffView {
         let new = worktree.unwrap_or_else(|| Buffer::read_only(lines_of(&view.new_lines)));
         let mut v = Self {
             center_row: None,
+            top_row: None,
             blame: [None, None],
             blame_keys: None,
             show_blame: false,
             hovered_blame: None,
             blame_rect: [None, None],
-            raid: Default::default(),
             views: views.clone(),
             idx,
             path,
@@ -285,7 +287,7 @@ impl DiffView {
     }
 
     fn view(&self) -> &FileView {
-        // RAID operations refer to these original Git rows.
+        // the diff without moves (Code movement shows those)
         &self.views.files[self.idx]
     }
 
@@ -329,7 +331,6 @@ impl DiffView {
             // blame follows the analysed text
             self.blame_keys = None;
         }
-        self.raid.reset();
         self.views = views;
         self.idx = idx;
         self.analysed = matches;
@@ -474,6 +475,13 @@ impl DiffView {
         self.center_row = Some(row);
     }
 
+    /// Puts the cursor on a line and scrolls it near the top, with the
+    /// keyboard left where it is (it may be typing in a filter).
+    pub fn show_line(&mut self, side: usize, line: usize) {
+        self.goto_line(side, line);
+        self.top_row = self.center_row.take();
+    }
+
     /// Selects `n` lines from the cursor's (screenshots).
     pub fn select_lines(&mut self, n: usize) {
         let side = self.side;
@@ -530,9 +538,6 @@ impl DiffView {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        if let Some(j) = self.raid.show(ui, &self.views, Some(self.idx), self.analysed) {
-            self.requests.push(Request::RaidSource { path: j.path, side: j.side, line: j.line });
-        }
         let rect = ui.available_rect_before_wrap();
         let id = ui.scope_id().with("diff-view");
         let resp = ui.interact(rect, id, Sense::click_and_drag());
@@ -560,7 +565,7 @@ impl DiffView {
         let m = Metrics {
             pane_w: ((body.width() - GAP) / 2.0).max(50.0),
             gutter: (self.digits() as f32 + 1.0) * cw + 24.0 + if self.commentable { NOTE_W } else { 0.0 }
-                + if self.raid_active() { RAID_W } else { 0.0 },
+                + if self.has_marks() { MARK_W } else { 0.0 },
             font,
             cw,
             rh,
@@ -574,6 +579,10 @@ impl DiffView {
             self.top = (row as f32 * rh - body.height() / 2.0).max(0.0);
             self.follow_cursor = false;
             resp.request_focus();
+        }
+        if let Some(row) = self.top_row.take() {
+            self.top = (row as f32 - SCROLLOFF) * rh;
+            self.follow_cursor = false;
         }
         if !self.queued.is_empty() {
             resp.request_focus();
@@ -628,11 +637,16 @@ impl DiffView {
             Some((h, b)) => self.actions().get(b).map(|&(label, _)| self.action_label(label, self.hunks.get(h)).trim_end_matches('…').to_string()),
             None => self.hovered_blame.and_then(|(side, line)| self.blame_of(side, line)).map(|o| crate::blame::details(&o, now_secs())),
         } };
-        let raid_tip = resp.hover_pos().and_then(|p| self.raid_at(p, &m)).map(|i| {
+        let mark_tip = resp.hover_pos().and_then(|p| self.mark_at(p, &m)).map(|i| {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            self.views.raid.changes[i].title.clone()
+            let c = &self.views.map.changes[i];
+            let what = match (&c.old_what, &c.what) {
+                (Some(a), Some(b)) if a != b => format!("{a} → {b}"),
+                (a, b) => b.as_ref().or(a.as_ref()).cloned().unwrap_or_default(),
+            };
+            format!("{}: {what}\nClick to compare before and after in Code movement", c.kind.title())
         });
-        if let Some(tip) = raid_tip.or(tip) {
+        if let Some(tip) = mark_tip.or(tip) {
             resp.on_hover_text_at_pointer(tip);
         }
     }
@@ -733,19 +747,21 @@ impl DiffView {
         Some((side, if side == OLD { r.o } else { r.n }?))
     }
 
-    fn raid_active(&self) -> bool {
-        self.analysed && !self.raid.plain && self.views.raid.markers[self.idx].iter().any(|m| !m.is_empty())
+    /// Whether refactorings are marked in this file.
+    fn has_marks(&self) -> bool {
+        self.analysed && self.views.marks[self.idx].iter().any(|m| !m.is_empty())
     }
 
-    fn raid_x(&self, side: usize, m: &Metrics) -> f32 {
+    fn mark_x(&self, side: usize, m: &Metrics) -> f32 {
         m.pane_x(side) + if self.commentable { NOTE_W } else { 0.0 }
     }
 
-    fn raid_at(&self, p: Pos2, m: &Metrics) -> Option<usize> {
-        if !self.raid_active() { return None; }
+    /// The refactoring whose marker is under `p`.
+    fn mark_at(&self, p: Pos2, m: &Metrics) -> Option<usize> {
+        if !self.has_marks() { return None; }
         let (side, line) = self.gutter_line_at(p, m)?;
-        if !(0.0..RAID_W).contains(&(p.x - self.raid_x(side, m))) { return None; }
-        self.views.raid.markers[self.idx][side].get(&line).copied()
+        if !(0.0..MARK_W).contains(&(p.x - self.mark_x(side, m))) { return None; }
+        self.views.marks[self.idx][side].get(&line).copied()
     }
 
     /// The note button at the left of the gutter under `p`.
@@ -1112,8 +1128,8 @@ impl DiffView {
     /// Clicks a gap button, or puts the cursor where clicked. Returns
     /// whether the cursor was placed.
     fn click(&mut self, p: Pos2, m: &Metrics) -> bool {
-        if let Some(i) = self.raid_at(p, m) {
-            self.raid.select(i);
+        if let Some(i) = self.mark_at(p, m) {
+            self.requests.push(Request::ShowInMap(i));
             return false;
         }
         if let Some((side, line)) = self.add_at(p, m) {
@@ -1412,9 +1428,7 @@ impl DiffView {
 
                 let line = line.unwrap();
                 let Some(text) = buf.lines.get(line) else { continue };
-                let mechanical = self.raid_active() && r.k.changed() && self.views.raid.mechanical(self.idx, side, line);
                 let (tint, sign) = match (r.k, side) {
-                    _ if mechanical => (Some(pal.mov_border.gamma_multiply(0.13)), if side == OLD { "−" } else { "+" }),
                     (Kind::Chg, OLD) => (Some(pal.del_line), "−"),
                     (Kind::Chg, _) => (Some(pal.ins_line), "+"),
                     (Kind::Fmt, _) => (Some(pal.fmt_line), "≈"),
@@ -1439,13 +1453,12 @@ impl DiffView {
                 }
                 gutter(&pp, m, row_rect, &(line + 1).to_string(), sign, if is_cursor_line { pal.fg } else { pal.line_no }, pal);
 
-                if self.raid_active() && let Some(&id) = self.views.raid.markers[self.idx][side].get(&line) {
-                    let center = Pos2::new(self.raid_x(side, m) + RAID_W / 2.0, row_rect.center().y);
+                if self.has_marks() && self.views.marks[self.idx][side].contains_key(&line) {
+                    let center = Pos2::new(self.mark_x(side, m) + MARK_W / 2.0, row_rect.center().y);
                     let badge = Rect::from_center_size(center, Vec2::new(16., (m.rh - 2.).min(17.)));
-                    let color = if self.views.raid.changes[id].mechanical { pal.mov_border } else { pal.anno };
-                    pp.rect_filled(badge, 4., color.gamma_multiply(0.20));
-                    pp.rect_stroke(badge, 4., Stroke::new(1., color), StrokeKind::Inside);
-                    pp.text(center, Align2::CENTER_CENTER, "R", FontId::proportional(11.), pal.fg);
+                    pp.rect_filled(badge, 4., pal.mov_border.gamma_multiply(0.20));
+                    pp.rect_stroke(badge, 4., Stroke::new(1., pal.mov_border), StrokeKind::Inside);
+                    pp.text(center, Align2::CENTER_CENTER, "⇄", FontId::proportional(11.), pal.fg);
                 }
 
                 // the analysed highlighting while the line is as analysed, plain text once edited
@@ -2237,7 +2250,7 @@ mod tests {
     }
 
     #[test]
-    fn raid_markers_open_the_paired_diff_without_changing_edit_coordinates() {
+    fn refactoring_markers_lead_to_code_movement() {
         let v = Arc::new(crate::diff::analysis::tests::views_of(
             &[("a.rs", "fn original(x:i32)->i32 { x + 1 }\n")],
             &[("a.rs", "fn renamed(x:i32)->i32 { x + 1 }\n")],
@@ -2258,42 +2271,30 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         let buttons = render(&mut d, vec![]);
-        assert!(buttons.iter().any(|(t, _)| t == "RAID"));
-        let markers: Vec<_> = buttons.iter().filter(|(t, _)| t == "R").collect();
+        let markers: Vec<_> = buttons.iter().filter(|(t, _)| t == "⇄").collect();
         assert_eq!(markers.len(), 2);
         let pos = markers[0].1 + Vec2::new(3., 5.);
-        let click = |d: &mut DiffView, pos| {
-            for pressed in [true, false] {
-                render(d, vec![Event::PointerMoved(pos), Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
-                }]);
-            }
-        };
-        click(&mut d, pos);
-        render(&mut d, vec![]);
-        let inspector = render(&mut d, vec![]);
-        assert!(inspector.iter().any(|(t, _)| t == "Edits only"), "{inspector:?}");
-        assert!(d.take_requests().is_empty());
-        let target = inspector.iter().find(|(t, _)| t == "new  a.rs:1").unwrap().1;
-        click(&mut d, target + Vec2::new(6., 6.));
-        assert_eq!(d.take_requests(), vec![Request::RaidSource { path: "a.rs".into(), side: NEW, line: 0 }]);
-        d.raid.plain = true;
-        assert!(!render(&mut d, vec![]).iter().any(|(t, _)| t == "R"));
+        for pressed in [true, false] {
+            render(&mut d, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(d.take_requests(), vec![Request::ShowInMap(0)]);
         assert_eq!(d.rows, rows::build(&v.files[0]));
         assert_eq!(d.hunks.len(), 1);
         assert_eq!(d.hunks[0].o, [0,1]);
         assert_eq!(d.hunks[0].n, [0,1]);
     }
 
-    /// The RAID index must leave the underlying line diff intact.
+    /// Functions reordered in a file: the diff is a line diff (no move
+    /// labels), every line of both sides on a row.
     #[test]
-    fn raid_preserves_the_original_rows_of_reordered_code() {
+    fn reordered_code_is_a_plain_line_diff() {
         let f = |n: &str| format!("int {n}(int a)\n{{\n    int {n}_x = a * 3;\n    return {n}_x + 1;\n}}\n\n");
         let old: String = ["one", "two", "three", "four"].iter().map(|n| f(n)).collect();
         let new: String = ["four", "three", "two", "one"].iter().map(|n| f(n)).collect();
         let views = Arc::new(crate::diff::analysis::tests::views_of(&[("a.c", &old)], &[("a.c", &new)]));
         assert!(!views.map.moves().is_empty(), "Code movement has the moves");
-        assert!(!views.raid.changes.is_empty());
         let d = DiffView::new(views, 0, DiffKind::Commit, None);
         assert!(d.view().annotations.is_empty() && d.annos.iter().all(|m| m.is_empty()));
         assert_eq!(d.rows.iter().filter_map(|r| r.o).count(), d.view().old_lines.len());

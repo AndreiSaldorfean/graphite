@@ -1028,6 +1028,12 @@ impl Repo {
         entry_in(Some(&tree), path).map(|(b, _)| b)
     }
 
+    /// A file's text in a commit.
+    pub fn text_at(&self, id: Oid, path: &str) -> Option<String> {
+        let blob = self.git.find_blob(self.blob_at(id, path)?).ok()?;
+        Some(String::from_utf8_lossy(blob.content()).into_owned())
+    }
+
     /// A commit's message after its summary line (empty if there's none).
     pub fn body(&self, id: Oid) -> String {
         self.git.find_commit(id).ok().and_then(|c| c.body().ok().flatten().map(|b| b.trim().to_string())).unwrap_or_default()

@@ -1,130 +1,124 @@
+//! Who uses a function, or what it uses, as a graph that can be walked.
 use super::*;
-use crate::review::overview::{
-    Overview,
-    graph::{Browser, Graph},
-};
-use egui::{Align2, FontId, Rect, Sense, Stroke, StrokeKind, vec2};
+use crate::review::overview::graph::{Browser, Graph};
+use egui::{Rect, Stroke, StrokeKind, vec2};
 use std::collections::HashMap;
 
-pub(super) fn show(
-    ui: &mut Ui,
-    d: &Overview,
-    b: &mut Browser,
-    views: &Views,
-    c: &Colors,
-    ops: &mut Vec<Op>,
-    import: &behavior::Import,
-) {
+/// Returns whether to scan again: Some(true) to look in the whole repository.
+pub(super) fn show(ui: &mut Ui, d: &Overview, b: &mut Browser, c: &Colors, ops: &mut Vec<Op>) -> Option<bool> {
     let g = &d.graph;
-    let Some(&root) = b.history.last() else {
-        ui.label("Choose a parsed definition to explore its dependencies.");
-        return;
-    };
-    ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(b.history.len() > 1, egui::Button::new("Back")).clicked() {
-            b.history.pop();
-            b.focus(g, *b.history.last().unwrap());
-        }
-        for &idx in &g.roots[b.item.unwrap()] {
-            let n = &g.nodes[idx];
-            if ui
-                .selectable_label(idx == root, format!("{} · {}", ["Base", "Head"][n.site.side], n.name))
-                .on_hover_text(n.site.label())
-                .clicked()
-            {
-                b.focus(g, idx);
-            }
-        }
-    });
+    let &root = b.history.last()?;
+    let mut rescan = None;
     ui.horizontal_wrapped(|ui| {
         let old = b.dependencies;
-        ui.selectable_value(&mut b.dependencies, false, "Impact");
-        ui.selectable_value(&mut b.dependencies, true, "Dependencies");
+        segment(ui, &mut b.dependencies, false, "Who uses it", "What may notice this change", c);
+        segment(ui, &mut b.dependencies, true, "What it uses", "What this function relies on", c);
         if old != b.dependencies {
-            b.focus(g, *b.history.last().unwrap());
+            b.focus(g, root);
         }
-        let tests = b.steps.iter().skip(1).filter(|s| g.nodes[s.node].test).count();
-        ui.small(format!("{} reachable · {tests} tests", b.steps.len() - 1));
+        // the function on both sides of the diff
+        let roots = &g.roots[b.item.unwrap()];
+        if roots.len() > 1 {
+            ui.add_space(12.);
+            for &idx in roots {
+                let n = &g.nodes[idx];
+                let mut picked = root;
+                if segment(ui, &mut picked, idx, ["Before", "After"][n.site.side], &format!("{}, {}:{}", n.name, n.site.path, n.site.start + 1), c) {
+                    b.focus(g, idx);
+                }
+            }
+        }
+        ui.add_space(12.);
+        let mut wide = d.wide;
+        if ui.checkbox(&mut wide, "Look in the whole repository").on_hover_text("Also search the files this branch doesn't change").changed() {
+            rescan = Some(wide);
+        }
     });
-    ui.small(if b.dependencies {
-        "Follow calls, reads and shared value writers. Each node shows one shortest path."
-    } else {
-        "Follow possible callers and readers downstream of a change. Each node shows one shortest path."
-    });
-    if b.steps.len() == 1 {
-        ui.label(if d.wide {
-            "No unambiguous links found in the scan."
-        } else {
-            "No links in changed files. Enable Search unchanged callers for a wider scan."
-        });
-    } else {
-        canvas(ui, g, b, c);
+    let tests = b.steps.iter().skip(1).filter(|s| g.nodes[s.node].test).count();
+    let others = b.steps.len() - 1 - tests;
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let mut scope = if d.wide { format!("{} searched", count(d.scanned, "more file")) } else { "only changed files searched".to_owned() };
+    if d.limited {
+        scope += ", stopped at the limit";
     }
+    if d.skipped > 0 {
+        scope += &format!(", {} could not be parsed", d.skipped);
+    }
+    let found = format!("{} and {}, directly or through others · {scope}", count(others, "function"), count(tests, "test"));
+    ui.label(RichText::new(found).small().color(c.fg_dim)).on_hover_text(format!("Found by name. Calls through macros or dynamic dispatch can be missing, and {} that several functions share are left out.", count(d.ambiguous, "name")));
+    if b.steps.len() == 1 {
+        let text = match (b.dependencies, d.wide) {
+            (true, _) => "It uses nothing else that was found.",
+            (false, true) => "Nothing was found that uses it.",
+            (false, false) => "No changed file uses it. Look in the whole repository to find who does.",
+        };
+        ui.label(text);
+    } else {
+        steps(ui, g, b, c, ops);
+        canvas(ui, g, b, c);
+        links(ui, g, b);
+    }
+    rescan
+}
+
+/// The picked function of the graph: how it's linked, and the way on.
+fn steps(ui: &mut Ui, g: &Graph, b: &mut Browser, c: &Colors, ops: &mut Vec<Op>) {
+    let mut focus = None;
     ui.horizontal_wrapped(|ui| {
-        if ui.add_enabled(b.selected > 0, egui::Button::new("Previous")).clicked() {
-            b.selected -= 1;
+        ui.add_enabled_ui(b.selected > 0, |ui| {
+            if widgets::icon_button(ui, widgets::Icon::ChevronLeft, "Previous function").clicked() {
+                b.selected -= 1;
+            }
+        });
+        ui.label(RichText::new(format!("{} / {}", b.selected + 1, b.steps.len())).small().color(c.fg_dim));
+        ui.add_enabled_ui(b.selected + 1 < b.steps.len(), |ui| {
+            if widgets::icon_button(ui, widgets::Icon::ChevronRight, "Next function").clicked() {
+                b.selected += 1;
+            }
+        });
+        if b.selected != 0 && ui.button("Start from here").on_hover_text("Follow the links from this function instead").clicked() {
+            focus = Some(b.steps[b.selected].node);
         }
-        ui.label(format!("{} / {}", b.selected + 1, b.steps.len()));
-        if ui
-            .add_enabled(b.selected + 1 < b.steps.len(), egui::Button::new("Next"))
-            .clicked()
-        {
-            b.selected += 1;
+        if b.history.len() > 1 && ui.button("Back").clicked() {
+            b.history.pop();
+            focus = b.history.last().copied();
         }
-        if ui
-            .add_enabled(b.selected != 0, egui::Button::new("Focus here"))
-            .clicked()
-        {
-            b.focus(g, b.steps[b.selected].node);
-        }
-    });
-    let step = &b.steps[b.selected];
-    let node = &g.nodes[step.node];
-    ui.strong(&node.name);
-    ui.monospace(node.site.label());
-    if let Some((parent, link)) = step.parent {
-        let (a, z) = if b.dependencies {
-            (parent, step.node)
-        } else {
-            (step.node, parent)
-        };
+        let step = &b.steps[b.selected];
+        let Some((parent, link)) = step.parent else { return };
+        let (a, z) = if b.dependencies { (parent, step.node) } else { (step.node, parent) };
         let origin = if link.kind == "written by" { z } else { a };
-        let site = Location {
-            start: link.line,
-            end: link.line + 1,
-            ..g.nodes[origin].site.clone()
-        };
+        let site = Location { start: link.line, end: link.line + 1, ..g.nodes[origin].site.clone() };
         ui.label(format!("{} {} {}", g.nodes[a].name, link.kind, g.nodes[z].name));
+        let at = format!("{}:{}", site.path, site.start + 1);
         if g.nodes[origin].outside {
-            ui.small(site.label());
-        } else if ui.link(site.label()).clicked() {
+            ui.label(RichText::new(at).color(c.fg_dim));
+        } else if ui.link(at).on_hover_text("Open it in Diff").clicked() {
             ops.push(Op::Source(site));
         }
+    });
+    if let Some(id) = focus {
+        b.focus(g, id);
     }
-    let links = g.links(step.node, !b.dependencies);
+}
+
+/// Every direct link of the picked function: the graph shows one way to each.
+fn links(ui: &mut Ui, g: &Graph, b: &mut Browser) {
     let mut focus = None;
-    if !links.is_empty() {
-        ui.push_id(("links", step.node), |ui| {
-            ui.collapsing(format!("All direct links ({})", links.len()), |ui| {
+    let step = b.steps[b.selected].node;
+    let links = g.links(step, !b.dependencies);
+    if links.len() > 1 {
+        ui.push_id(("links", step), |ui| {
+            ui.collapsing(format!("All {} direct links of {}", links.len(), g.nodes[step].name), |ui| {
                 for l in links {
-                    let target = &g.nodes[l.to];
+                    let (node, target) = (&g.nodes[step], &g.nodes[l.to]);
                     let (a, z) = if b.dependencies { (node, target) } else { (target, node) };
-                    if ui
-                        .link(format!("{} {} {} · L{}", a.name, l.kind, z.name, l.line + 1))
-                        .on_hover_text(target.site.label())
-                        .clicked()
-                    {
+                    let text = format!("{} {} {}, line {}", a.name, l.kind, z.name, l.line + 1);
+                    if ui.link(text).on_hover_text(&target.site.path).clicked() {
                         focus = Some(l.to);
                     }
                 }
             })
         });
-    }
-    if let Some(id) = node.item {
-        super::details(ui, &d.items[id], views, c, ops, import);
-    } else {
-        ui.small("Definition preview · unchanged");
-        ui.monospace(&node.preview);
     }
     if let Some(id) = focus {
         b.focus(g, id);
@@ -136,7 +130,7 @@ fn canvas(ui: &mut Ui, g: &Graph, b: &mut Browser, c: &Colors) {
     // repositories. Focusing a node starts a new traversal from that point.
     let count = b.steps.len().min(120);
     if b.steps.len() > count {
-        ui.small("Showing the first 120 nodes. Next visits all results. Focus here opens a subtree.");
+        ui.small("Showing the first 120. Step through them for the rest.");
     }
     let mut rows = HashMap::new();
     let mut boxes = HashMap::new();
@@ -219,7 +213,7 @@ fn canvas(ui: &mut Ui, g: &Graph, b: &mut Browser, c: &Colors) {
                 pen.text(
                     r.min + vec2(9., 30.),
                     Align2::LEFT_TOP,
-                    format!("{tag} · L{}", n.site.start + 1),
+                    format!("{tag} · line {}", n.site.start + 1),
                     FontId::proportional(12.),
                     if n.item.is_some() { c.accent_fg } else { c.fg_dim },
                 );
@@ -242,7 +236,6 @@ mod tests {
                 start: 0,
                 end: 1,
             },
-            preview: String::new(),
             outside: false,
             item: None,
             test: false,

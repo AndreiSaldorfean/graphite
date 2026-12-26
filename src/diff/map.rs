@@ -31,15 +31,68 @@ pub struct MapRow {
     pub lines: usize,
 }
 
-/// A moved block.
+/// What happened to the code between its two ends. All but `Move` come from
+/// parsing the files (see `refactorings`), so they are likely, not certain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// the same lines somewhere else
+    Move,
+    /// a function under another name
+    Rename,
+    /// a parameter or local under another name
+    Variable,
+    /// other parameters or another return type
+    Signature,
+    /// lines of a function that became a function of their own
+    Extract,
+    /// a function whose lines went into its caller
+    Inline,
+    /// a method now in the parent class, or in a child class
+    PullUp,
+    PushDown,
+    /// a function gone and a similar one in its place
+    Rewrite,
+}
+
+impl Kind {
+    /// The pill beside its name. None for a plain move.
+    pub fn pill(self) -> Option<&'static str> {
+        Some(match self {
+            Kind::Move => return None,
+            Kind::Rename => "renamed",
+            Kind::Variable => "variable renamed",
+            Kind::Signature => "signature",
+            Kind::Extract => "extracted",
+            Kind::Inline => "inlined",
+            Kind::PullUp => "pulled up",
+            Kind::PushDown => "pushed down",
+            Kind::Rewrite => "rewritten",
+        })
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Kind::Move => "Moved",
+            Kind::Rename => "Renamed",
+            Kind::Variable => "Variable renamed",
+            Kind::Signature => "Signature changed",
+            Kind::Extract => "Possibly extracted",
+            Kind::Inline => "Possibly inlined",
+            Kind::PullUp => "Possibly pulled up",
+            Kind::PushDown => "Possibly pushed down",
+            Kind::Rewrite => "Possibly rewritten",
+        }
+    }
+}
+
+/// A moved block, or a refactoring in place.
 #[derive(Clone, Debug)]
 pub struct MapChange {
     pub id: usize,
+    pub kind: Kind,
     pub old: Span,
     pub new: Span,
-    /// share of the moved code that's the same at both ends
-    pub similarity: f64,
-    /// None when decoding the patch could have lost bytes.
+    /// Nothing changed but the place (or, renamed, the name). None when decoding the patch could have lost bytes.
     pub identical: Option<bool>,
     /// the functions, types… the block holds, by tree-sitter on the
     /// block's own lines ("link_send, link_stats"); None if it found none
@@ -65,6 +118,12 @@ pub struct FileMap {
     pub files: Vec<MapFile>,
     /// every move, filtered out or not (a move's id is its place here)
     pub changes: Vec<MapChange>,
+    /// how many of them git found: they come first, refactorings after
+    pub from_git: usize,
+    /// their ids in file order (old file, then line)
+    pub order: Vec<usize>,
+    /// files too large or not parsed: no refactorings looked for in them
+    pub skipped: usize,
     /// moves the filters leave out: no rows, not in `moves()`
     pub hidden: std::collections::HashSet<usize>,
 }
@@ -77,6 +136,8 @@ pub struct Filters {
     pub other_files_only: bool,
     /// only moves whose code changed on the way
     pub edited_only: bool,
+    /// leave out what only parsing found: renames, signatures…
+    pub moves_only: bool,
     /// leave out blocks shorter than this many lines (0 or 1: none)
     pub min_lines: usize,
     /// only moves whose files or block names contain this (any case)
@@ -86,7 +147,7 @@ pub struct Filters {
 impl Filters {
     /// How many filters are on.
     pub fn active(&self) -> usize {
-        [self.other_files_only, self.edited_only, self.min_lines > 1, !self.text.trim().is_empty()].into_iter().filter(|&b| b).count()
+        [self.other_files_only, self.edited_only, self.moves_only, self.min_lines > 1, !self.text.trim().is_empty()].into_iter().filter(|&b| b).count()
     }
 
     /// Whether the move `c` passes (`edited`: its code changed on the way).
@@ -96,6 +157,7 @@ impl Filters {
         let has = |s: &str| s.to_lowercase().contains(&text);
         !(self.other_files_only && c.old.file == c.new.file)
             && (!self.edited_only || edited)
+            && (!self.moves_only || c.kind == Kind::Move)
             && lines >= self.min_lines
             && (text.is_empty() || has(&c.old.file) || has(&c.new.file) || has(&c.old.name) || has(&c.new.name) || c.what.as_deref().is_some_and(has) || c.old_what.as_deref().is_some_and(has))
     }
@@ -133,6 +195,30 @@ fn what_of(path: &str, text: &[&str], from: usize, to: usize) -> Option<String> 
     }
 }
 
+impl MapChange {
+    /// Its row on a card: named by the functions in it, else its first
+    /// telling line, each end by its own (a renamed function shows its old
+    /// name at the old end).
+    fn row(&self, old: bool) -> MapRow {
+        let (s, what) = if old { (&self.old, self.old_what.as_ref().or(self.what.as_ref())) } else { (&self.new, self.what.as_ref()) };
+        MapRow { change: self.id, name: what.cloned().unwrap_or_else(|| s.name.clone()), line: s.start + 1, lines: s.end - s.start }
+    }
+}
+
+/// A refactoring found by parsing, to add to the map.
+#[derive(Clone, Debug)]
+pub struct Refactoring {
+    pub kind: Kind,
+    /// what it's called before and after
+    pub names: [String; 2],
+    pub old: Span,
+    pub new: Span,
+    /// nothing changed but the name or the place
+    pub clean: bool,
+    /// git's move of the same lines, if that's what it is about
+    pub movement: Option<usize>,
+}
+
 impl FileMap {
     /// The moves of a changeset: its files (each side's text) and the
     /// blocks git found moved between them.
@@ -166,9 +252,9 @@ impl FileMap {
                 let new_path = path(nf, false);
                 MapChange {
                     id,
+                    kind: Kind::Move,
                     old: Span { file: path(of, true), name: name_of(&ot, m.old[0], m.old[1]), start: m.old[0], end: m.old[1] },
                     new: Span { file: new_path.clone(), name: name_of(&nt, m.new[0], m.new[1]), start: m.new[0], end: m.new[1] },
-                    similarity: m.similarity,
                     identical: {
                         let a = &ot[m.old[0]..m.old[1]];
                         let b = &nt[m.new[0]..m.new[1]];
@@ -182,25 +268,70 @@ impl FileMap {
                 }
             })
             .collect();
-        // a card names a block by the functions in it, else its first
-        // telling line: each end by its own (a renamed function shows its
-        // old name at the old end)
-        let row = |c: &MapChange, s: &Span| {
-            let what = if std::ptr::eq(s, &c.old) { c.old_what.as_ref().or(c.what.as_ref()) } else { c.what.as_ref() };
-            MapRow { change: c.id, name: what.cloned().unwrap_or_else(|| s.name.clone()), line: s.start + 1, lines: s.end - s.start }
-        };
         let files = files
             .iter()
             .enumerate()
             .map(|(fi, f)| {
-                let mut old_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.old_file == fi).map(|(c, _)| row(c, &c.old)).collect();
-                let mut new_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.new_file == fi).map(|(c, _)| row(c, &c.new)).collect();
+                let mut old_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.old_file == fi).map(|(c, _)| c.row(true)).collect();
+                let mut new_rows: Vec<MapRow> = changes.iter().zip(&found).filter(|(_, m)| m.new_file == fi).map(|(c, _)| c.row(false)).collect();
                 old_rows.sort_by_key(|r| r.line);
                 new_rows.sort_by_key(|r| r.line);
                 MapFile { old_path: f.old_path.clone(), new_path: f.new_path.clone(), status: f.status, old_rows, new_rows }
             })
             .collect();
-        Self { files, changes, hidden: Default::default() }
+        let n = changes.len();
+        Self { files, changes, from_git: n, order: (0..n).collect(), skipped: 0, hidden: Default::default() }
+    }
+
+    /// Adds what `refactorings` found: a refactoring that git sees as a
+    /// move names that move, any other is an entry of its own.
+    pub fn add(&mut self, found: Vec<Refactoring>) {
+        let len = |s: &Span| s.end - s.start;
+        let meet = |a: &Span, b: &Span| a.file == b.file && a.start < b.end && b.start < a.end;
+        for f in found {
+            let same = f.movement.or_else(|| {
+                let m = self.changes[..self.from_git].iter().filter(|m| meet(&m.old, &f.old) && meet(&m.new, &f.new)).max_by_key(|m| len(&m.old))?;
+                // a few lines moved inside a long function aren't that
+                // function, nor is a function the whole block it moved with
+                let (a, b) = (len(&m.old), len(&f.old));
+                (f.kind == Kind::Move || a.max(b) <= 2 * a.min(b)).then_some(m.id)
+            });
+            if let Some(id) = same {
+                let c = &mut self.changes[id];
+                if c.kind == Kind::Move && f.kind != Kind::Move {
+                    c.kind = f.kind;
+                    match f.kind {
+                        // one end is a function, the other lines of one
+                        Kind::Extract => c.what = Some(f.names[1].clone()),
+                        Kind::Inline => c.old_what = Some(f.names[0].clone()),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            let id = self.changes.len();
+            let [old_what, what] = f.names.map(Some);
+            self.changes.push(MapChange { id, kind: f.kind, old: f.old, new: f.new, identical: Some(f.clean), what, old_what });
+        }
+        for f in &mut self.files {
+            for (old, path, rows) in [(true, &f.old_path, &mut f.old_rows), (false, &f.new_path, &mut f.new_rows)] {
+                *rows = self.changes.iter().filter(|c| path.as_ref() == Some(if old { &c.old.file } else { &c.new.file })).map(|c| c.row(old)).collect();
+                rows.sort_by_key(|r| (r.line, r.change));
+            }
+        }
+        let place: std::collections::HashMap<&str, usize> = self.files.iter().enumerate().filter_map(|(i, f)| Some((f.old_path.as_deref()?, i))).collect();
+        self.order = (0..self.changes.len()).collect();
+        self.order.sort_by_key(|&i| {
+            let c = &self.changes[i];
+            (place.get(c.old.file.as_str()).copied(), c.old.start, i)
+        });
+    }
+
+    /// "13 moves, 2 refactorings"
+    pub fn summary(&self) -> String {
+        let refactorings = self.changes.iter().filter(|c| c.kind != Kind::Move).count();
+        let count = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
+        [count(self.changes.len() - refactorings, "move"), count(refactorings, "refactoring")].into_iter().flatten().collect::<Vec<_>>().join(", ")
     }
 
     /// This map with only the moves `filters` keep: the others lose their
@@ -212,7 +343,7 @@ impl FileMap {
             f.old_rows.retain(|r| !hidden.contains(&r.change));
             f.new_rows.retain(|r| !hidden.contains(&r.change));
         }
-        FileMap { files, changes: self.changes.clone(), hidden }
+        FileMap { files, hidden, ..self.clone() }
     }
 
     /// The move with this id.
@@ -222,7 +353,7 @@ impl FileMap {
 
     /// The moves' ids, in file order (old file, then line).
     pub fn moves(&self) -> Vec<usize> {
-        (0..self.changes.len()).filter(|i| !self.hidden.contains(i)).collect()
+        self.order.iter().copied().filter(|i| !self.hidden.contains(i)).collect()
     }
 
     /// The code changed on the way (not only its place).

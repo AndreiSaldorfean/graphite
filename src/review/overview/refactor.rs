@@ -1,7 +1,7 @@
 //! Pair only unique candidates. The original source ranges remain separate
 //! so even a wrong hypothesis can be inspected or ignored.
 use super::{Location, Overview, Source, Views};
-use crate::diff::raid::Change;
+use crate::diff::map::{Kind, Refactoring, Span};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn classify(
@@ -9,10 +9,10 @@ pub(super) fn classify(
     views: &Views,
     result: &mut Overview,
     edges: &mut [Vec<usize>],
-) -> Vec<Change> {
+) -> Vec<Refactoring> {
     let mut operations = Vec::new();
     let items = &mut result.items;
-    for m in &views.map.changes {
+    for m in &views.map.changes[..views.map.from_git] {
         items[m.id].mechanical = m.identical == Some(true);
     }
     let mut exact = HashMap::<_, [Vec<_>; 2]>::new();
@@ -67,13 +67,14 @@ pub(super) fn classify(
             && graph.roots[x].len() == 2
             && let Some(label) = funcs[*a].binding_rename(funcs[*b])
         {
-            operations.push(Change::pair(
-                label.clone(),
+            operations.push(found(
+                Kind::Variable,
+                [&label, &label],
                 &graph.nodes[*a].site,
                 &graph.nodes[*b].site,
                 true,
             ));
-            items[x].refactoring = Some(label);
+            items[x].refactored = true;
             items[x].mechanical = true;
         }
         let unique = |node: usize, kind: &str| {
@@ -147,26 +148,19 @@ pub(super) fn classify(
         let (a, b) = (&graph.nodes[u], &graph.nodes[v]);
         let owner = |i: usize| funcs[i].qualified.rsplit("::").nth(1);
         let moved = a.site.path != b.site.path || owner(u) != owner(v);
-        let action = match (funcs[u].name != funcs[v].name, moved, clean) {
+        let kind = match (funcs[u].name != funcs[v].name, moved, clean) {
             (false, true, true) if owner(v).is_some() && funcs[u].superclass.as_deref() == owner(v) => {
-                "Possible pull up"
+                Kind::PullUp
             }
             (false, true, true) if owner(u).is_some() && funcs[v].superclass.as_deref() == owner(u) => {
-                "Possible push down"
+                Kind::PushDown
             }
-            (true, true, true) => "Move and rename",
-            (true, false, true) => "Rename",
-            (false, _, true) => "Move",
-            _ => "Possible replacement with edits",
+            (true, _, true) => Kind::Rename,
+            (false, _, true) => Kind::Move,
+            _ => Kind::Rewrite,
         };
-        let label = format!("{action} · {} → {}", a.name, b.name);
-        operations.push(Change::pair(label.clone(), &a.site, &b.site, clean));
+        operations.push(found(kind, [&a.name, &b.name], &a.site, &b.site, clean));
         let (Some(x), Some(y)) = (a.item, b.item) else { continue };
-        let changes = if clean {
-            Vec::new()
-        } else {
-            residual(funcs[u], funcs[v], &a.site, &b.site)
-        };
         for (id, other, site) in [(x, y, &b.site), (y, x, &a.site)] {
             let item = &mut items[id];
             if item.movement.is_none() {
@@ -176,8 +170,7 @@ pub(super) fn classify(
                         s.path == l.path && l.start >= s.start && l.end <= s.end
                     });
             }
-            item.refactoring = Some(label.clone());
-            item.residual = changes.clone();
+            item.refactored = true;
             if id != other {
                 item.related.push(("Paired definition".into(), site.clone()));
                 edges[id].push(other);
@@ -218,10 +211,10 @@ pub(super) fn classify(
                     && places
                         .get(&(crate::syntax::language(&target.site.path), &target.name))
                         .is_some_and(|p| p[1 - side].is_empty() && p[side].len() == 1));
-            if !introduced || items[t].refactoring.is_some() {
+            if !introduced || items[t].refactored {
                 continue;
             }
-            for m in &views.map.changes {
+            for m in &views.map.changes[..views.map.from_git] {
                 let (fragment, body) = if side == 1 { (&m.old, &m.new) } else { (&m.new, &m.old) };
                 if fragment.file != other.site.path
                     || fragment.start < other.site.start
@@ -238,15 +231,15 @@ pub(super) fn classify(
                 }
                 let kind = ["Possible inline", "Possible extraction"][side];
                 items[t].kind = kind;
-                let label = format!("{kind} · {} in {}", target.name, caller.name);
-                let mut op = if side == 1 {
-                    Change::pair(label.clone(), &other.site, &caller.site, false)
-                } else {
-                    Change::pair(label.clone(), &caller.site, &other.site, false)
-                };
-                op.companion = Some(target.site.clone());
-                operations.push(op);
-                items[t].refactoring = Some(label);
+                operations.push(Refactoring {
+                    kind: [Kind::Inline, Kind::Extract][side],
+                    names: [target.name.clone(), target.name.clone()],
+                    old: m.old.clone(),
+                    new: m.new.clone(),
+                    clean: false,
+                    movement: Some(m.id),
+                });
+                items[t].refactored = true;
                 items[t].related.push((
                     "Transferred fragment".into(),
                     Location {
@@ -263,16 +256,25 @@ pub(super) fn classify(
         }
     }
     for (i, item) in items.iter().enumerate() {
-        if item.kind != "Signature changed" || item.refactoring.is_some() {
+        if item.kind != "Signature changed" || item.refactored {
             continue;
         }
         let roots = &graph.roots[i];
         let site = |side| roots.iter().map(|&id| &graph.nodes[id].site).find(|s| s.side == side);
         if let (Some(old), Some(new)) = (site(0), site(1)) {
-            operations.push(Change::pair(
-                format!("Change signature · {}", item.title),
-                old,
-                new,
+            // the signature's own lines, not the function under it
+            let head = |s: &Location, side: usize| {
+                let lines = item.signatures[side].as_ref().map_or(1, |t| t.lines().count().max(1));
+                Location {
+                    end: s.end.min(s.start + lines),
+                    ..s.clone()
+                }
+            };
+            operations.push(found(
+                Kind::Signature,
+                [&item.title, &item.title],
+                &head(old, 0),
+                &head(new, 1),
                 false,
             ));
         }
@@ -280,36 +282,19 @@ pub(super) fn classify(
     operations
 }
 
-// Align definitions after masking only the function name. Keep the original
-// line on each side so every preview can navigate to the unmodified snapshot.
-fn residual(old: &super::Function, new: &super::Function, a: &Location, b: &Location) -> Vec<(Location, String)> {
-    let (Some((ap, asuf)), Some((bp, bsuf))) = (&old.declaration, &new.declaration) else {
-        return vec![];
+fn found(kind: Kind, names: [&str; 2], old: &Location, new: &Location, clean: bool) -> Refactoring {
+    let span = |l: &Location, name: &str| Span {
+        file: l.path.clone(),
+        name: name.to_owned(),
+        start: l.start,
+        end: l.end,
     };
-    let (left, right) = (format!("{ap}{}{asuf}", old.name), format!("{bp}{}{bsuf}", new.name));
-    let lines = [left.lines().collect::<Vec<_>>(), right.lines().collect::<Vec<_>>()];
-    let (lhs, rhs) = (format!("{ap}<name>{asuf}"), format!("{bp}<name>{bsuf}"));
-    let diff = similar::TextDiff::configure()
-        .timeout(std::time::Duration::from_millis(10))
-        .diff_lines(&lhs, &rhs);
-    diff.iter_all_changes()
-        .filter_map(|change| {
-            let (site, line) = match change.tag() {
-                similar::ChangeTag::Equal => return None,
-                similar::ChangeTag::Delete => (a, change.old_index()?),
-                similar::ChangeTag::Insert => (b, change.new_index()?),
-            };
-            let start = site.start + line;
-            let text = lines[site.side].get(line)?.chars().take(240).collect();
-            Some((
-                Location {
-                    start,
-                    end: start + 1,
-                    ..site.clone()
-                },
-                text,
-            ))
-        })
-        .take(12)
-        .collect()
+    Refactoring {
+        kind,
+        names: names.map(str::to_owned),
+        old: span(old, names[0]),
+        new: span(new, names[1]),
+        clean,
+        movement: None,
+    }
 }
