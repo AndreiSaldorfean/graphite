@@ -305,6 +305,9 @@ impl State {
         if icon_button(&mut tools, Icon::Copy, "Copy the commit hash").clicked() {
             ui.ctx().copy_text(id.to_string());
         }
+        if stash.is_some() && tools.add(egui::Button::new("Rename")).on_hover_text("Change the stash's message (F2, or double-click it in the list)").clicked() {
+            self.start_stash_rename(ui.ctx(), id);
+        }
         // the other pages have it over their files
         if self.page == Page::Search
             && let Some(n) = self.move_count().filter(|&n| n > 0)

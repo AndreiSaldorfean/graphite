@@ -251,6 +251,34 @@ impl Repo {
         Ok(out)
     }
 
+    /// Gives stash@{`index`} a new message. Git has no command for this, so
+    /// the stash reflog is written again with that entry's message changed:
+    /// unlike drop + store, the stash keeps its place in the list.
+    pub fn rename_stash(&self, index: usize, message: &str) -> Result<()> {
+        let message = message.trim();
+        if message.is_empty() {
+            bail!("a stash needs a message");
+        }
+        let mut log = self.git.reflog("refs/stash")?;
+        if index >= log.len() {
+            bail!("there is no stash@{{{index}}}");
+        }
+        // newest first, as the reflog lists them
+        let entries: Vec<(Oid, git2::Signature<'static>, String)> = log
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id_new(), e.committer().to_owned(), if i == index { message.to_owned() } else { String::from_utf8_lossy(e.message_bytes().unwrap_or_default()).into_owned() }))
+            .collect();
+        while !log.is_empty() {
+            log.remove(0, false)?;
+        }
+        for (id, who, msg) in entries.iter().rev() {
+            log.append(*id, who, Some(msg))?;
+        }
+        log.write()?;
+        Ok(())
+    }
+
     /// Files changed by a commit (against its first parent). For a stash
     /// commit this is the working-tree part of the stash.
     pub fn changed_files(&self, id: Oid) -> Result<Vec<ChangedFile>> {
@@ -1072,6 +1100,37 @@ mod tests {
     fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").status().unwrap().success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn a_renamed_stash_keeps_its_place() {
+        let dir = std::env::temp_dir().join(format!("graphite-stash-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "first"]);
+        for n in ["one", "two", "three"] {
+            fs::write(dir.join("a.txt"), format!("{n}\n")).unwrap();
+            git(&dir, &["stash", "push", "-qm", n]);
+        }
+        let mut repo = Repo::open(dir.to_str().unwrap()).unwrap();
+        let before: Vec<_> = repo.stashes().unwrap().iter().map(|s| s.id).collect();
+        repo.rename_stash(1, "  renamed two ").unwrap();
+        assert!(repo.rename_stash(1, "   ").is_err());
+        assert!(repo.rename_stash(3, "nope").is_err());
+
+        let after = repo.stashes().unwrap();
+        assert_eq!(after.iter().map(|s| s.id).collect::<Vec<_>>(), before);
+        let messages: Vec<&str> = after.iter().map(|s| s.message.as_str()).collect();
+        assert_eq!(messages, ["On master: three", "renamed two", "On master: one"].map(|m| m.replace("master", &repo.head_name())));
+        // and git itself agrees, down to applying it
+        let list = Command::new("git").args(["stash", "list", "--format=%gs"]).current_dir(&dir).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&list.stdout).lines().nth(1), Some("renamed two"));
+        git(&dir, &["stash", "pop", "-q", "stash@{1}"]);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1371,21 +1371,92 @@ impl State {
     // ------------------------------------------------------------ stashes
 
     pub fn stashes_ui(&mut self, ui: &mut Ui) {
-        pane_title(ui, &format!("Stashes  {}", self.stashes.len()), |_| {});
+        let c = Colors::of(ui);
+        let query = self.stash_query.trim().to_lowercase();
+        let shown: Vec<usize> = (0..self.stashes.len()).filter(|&i| stash_matches(&self.stashes[i], &query)).collect();
+        let count = if query.is_empty() { self.stashes.len().to_string() } else { format!("{} of {}", shown.len(), self.stashes.len()) };
+        pane_title(ui, &format!("Stashes  {count}"), |_| {});
+        egui::Frame::NONE.inner_margin(Margin { left: 12, right: 12, top: 0, bottom: 6 }).show(ui, |ui| {
+            let edit = ui.add(egui::TextEdit::singleline(&mut self.stash_query).id_salt("stash-filter").hint_text("Search stashes").desired_width(f32::INFINITY));
+            if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.stash_query.clear();
+            }
+        });
+
+        // F2 renames the open stash, as in a file manager
+        if self.stash_rename.is_none() && ui.ctx().memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::F2))
+            && let Some(id) = self.commit
+        {
+            self.start_stash_rename(ui.ctx(), id);
+        }
+
         let now = crate::review::now_secs();
-        let mut clicked = None;
+        let (mut clicked, mut rename, mut save, mut cancel) = (None, None, false, false);
         egui::ScrollArea::vertical().id_salt("stash-scroll").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for s in &self.stashes {
+            if shown.is_empty() && !query.is_empty() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| ui.label(RichText::new("No stash matches").color(c.fg_dim)));
+            }
+            for &i in &shown {
+                let s = &self.stashes[i];
+                if let Some((_, text)) = self.stash_rename.as_mut().filter(|(id, _)| *id == s.id) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), widgets::COMMIT_ROW_H), Sense::hover());
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(12.0, 3.0))).layout(Layout::top_down(Align::Min)));
+                    row.spacing_mut().item_spacing.y = 3.0;
+                    let edit = row.add(egui::TextEdit::singleline(text).id(rename_id()).hint_text("Stash message").desired_width(f32::INFINITY));
+                    row.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(format!("stash@{{{}}}  ·  Enter to rename, Esc to cancel", s.index)).small().color(c.fg_dim));
+                    });
+                    if edit.lost_focus() {
+                        if row.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            save = true;
+                        } else {
+                            cancel = true;
+                        }
+                    }
+                    continue;
+                }
                 let age = self.repo.commit(s.id).map_or_else(String::new, |c| widgets::format_time(c.time, now));
-                if widgets::stash_row(ui, s, &age, self.commit == Some(s.id)).clicked() {
+                let resp = widgets::stash_row(ui, s, &age, self.commit == Some(s.id));
+                if resp.clicked() {
                     clicked = Some(s.id);
                 }
+                if resp.double_clicked() {
+                    rename = Some(s.id);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Rename…").clicked() {
+                        rename = Some(s.id);
+                        ui.close();
+                    }
+                    if ui.button(format!("Copy stash@{{{}}}", s.index)).clicked() {
+                        ui.ctx().copy_text(format!("stash@{{{}}}", s.index));
+                        ui.close();
+                    }
+                });
             }
         });
         if let Some(id) = clicked {
             self.pick_commit(id);
         }
+        if save && let Some((id, text)) = self.stash_rename.take() {
+            self.rename_stash(id, &text);
+        } else if cancel {
+            self.stash_rename = None;
+        }
+        if let Some(id) = rename {
+            self.pick_commit(id);
+            self.start_stash_rename(ui.ctx(), id);
+        }
+    }
+
+    /// Opens stash `id`'s message for editing, in its row of the list.
+    pub fn start_stash_rename(&mut self, ctx: &egui::Context, id: git2::Oid) {
+        let Some(s) = self.stashes.iter().find(|s| s.id == id) else { return };
+        self.stash_rename = Some((id, s.message.clone()));
+        ctx.memory_mut(|m| m.request_focus(rename_id()));
     }
 
     // ------------------------------------------------------------ search
@@ -1931,6 +2002,17 @@ fn log_row(ui: &mut Ui, commit: &crate::repo::Commit, open: bool, now: i64, stri
     let clip = p.with_clip_rect(Rect::from_min_max(Pos2::new(h.right() + 8.0, rect.top()), Pos2::new(right.left() - 8.0, rect.bottom())));
     clip.text(Pos2::new(h.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, &commit.summary, body, c.fg);
     resp.on_hover_text(format!("{}\n{} · {}", commit.summary, commit.author, &commit.id.to_string()[..10]))
+}
+
+/// The stash message's edit box, while one is renamed.
+fn rename_id() -> Id {
+    Id::unique("stash-rename")
+}
+
+/// Whether a stash is one the search (already lower case) asks for: by its
+/// message or its name, stash@{n}.
+fn stash_matches(s: &crate::repo::Stash, query: &str) -> bool {
+    query.is_empty() || s.message.to_lowercase().contains(query) || format!("stash@{{{}}}", s.index).contains(query)
 }
 
 /// What a renamed file's row shows after its name: its folder, then where

@@ -188,6 +188,10 @@ pub struct State {
     /// the history search being typed, and the one running or shown
     pub search_query: crate::search::Query,
     pub search: Option<crate::search::Search>,
+    /// the Stashes page's filter text
+    pub stash_query: String,
+    /// the stash being renamed, and its new message as typed so far
+    pub stash_rename: Option<(Oid, String)>,
     /// result commits folded shut
     pub search_folded: HashSet<Oid>,
     /// put the cursor here once the diff of this file is open: (path, side, line)
@@ -324,6 +328,13 @@ impl App {
         state.refresh_local();
         let page = env("GRAPHITE_SHOW").and_then(|p| Page::named(&p));
         state.open_first_page(page);
+        // screenshots: the Stashes page searched, or its open stash renamed
+        if let Some(q) = env("GRAPHITE_STASH_QUERY") {
+            state.stash_query = q;
+        }
+        if let (Some(text), Some(id)) = (env("GRAPHITE_STASH_RENAME"), state.commit) {
+            state.stash_rename = Some((id, text));
+        }
         // screenshots: ask to remove these files from the shown commit
         if let (Some(paths), Some(id)) = (env("GRAPHITE_REMOVE"), state.commit) {
             state.confirm = Some(Confirm::RemoveFromCommit { target: id, removals: paths.split(',').map(|p| crate::repo::Removal::File(p.to_string())).collect() });
@@ -579,6 +590,8 @@ impl State {
             blames: crate::blame::Blames::new(repo_workdir),
             search_query: crate::search::Query { code: true, messages: true, all: true, ..Default::default() },
             search: None,
+            stash_query: String::new(),
+            stash_rename: None,
             search_folded: HashSet::new(),
             pending_goto: None,
             moves_filter: false,
@@ -718,6 +731,15 @@ impl State {
         self.close_commit();
         if let Some(s) = self.stashes.first() {
             self.pick_commit(s.id);
+        }
+    }
+
+    /// Gives stash `id` a new message; it stays where it is in the list.
+    pub fn rename_stash(&mut self, id: Oid, message: &str) {
+        let Some(index) = self.stashes.iter().find(|s| s.id == id).map(|s| s.index) else { return };
+        match self.repo.rename_stash(index, message) {
+            Ok(()) => self.reload(),
+            Err(e) => self.error = Some(format!("renaming stash@{{{index}}}: {e:#}")),
         }
     }
 

@@ -42,7 +42,7 @@ its task needs on one screen, and is as you left it when you come back:
 | **History** | the commit graph; pick a commit for its message, files and diff |
 | **Review** | this branch against the one it would merge into: commits, diff, code movement, notes, AI chat |
 | **Compare** | two branches, tags or commits: pick them at the top, see commits, files and diff |
-| **Stashes** | the stashes, each with its files and diff |
+| **Stashes** | the stashes, each with its files and diff; search them, and rename one (double-click, F2 or Rename) without moving it in the list |
 | **Search** | text in the history's changes and messages, each match in its commit |
 
 - Commit graph of all branches; click a commit or a stash to see its changes
