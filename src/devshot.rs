@@ -11,6 +11,7 @@
 //! [GRAPHITE_STASH_QUERY=text: the Stashes page searched; GRAPHITE_STASH_RENAME=text: its stash being renamed]
 //! [GRAPHITE_COMMIT_MESSAGE=text: typed in the Changes page's commit box, \n for a new line]
 //! [GRAPHITE_REWORD=1: the shown commit's message open for editing]
+//! [GRAPHITE_FORGE=http://…: take pull requests and pictures from this address, asked as GitHub or Bitbucket is]
 //! [GRAPHITE_DRAG=x1,y1>x2,y2: the mouse drags from one point to the other and holds;
 //!  GRAPHITE_DROP=1: then lets go]
 

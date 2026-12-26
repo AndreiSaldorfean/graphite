@@ -23,6 +23,8 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
+ureq = { version = "3.6.0", features = ["json", "platform-verifier"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [profile.release]
 lto = "thin"

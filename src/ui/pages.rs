@@ -239,7 +239,8 @@ impl State {
         let c = Colors::of(ui);
         let stash = self.stashes.iter().find(|s| s.id == id).map(|s| (s.index, s.message.clone()));
         let info = self.repo.commit(id);
-        let (author, time) = info.as_ref().map_or((String::new(), 0), |i| (i.author.clone(), i.time));
+        let (author, email, time) = info.as_ref().map_or_else(Default::default, |i| (i.author.clone(), i.email.clone(), i.time));
+        let pr = info.as_ref().filter(|_| stash.is_none()).and_then(|i| self.forge.link(id, &i.summary));
         let title = match (&stash, info) {
             (Some((_, message)), _) => message.clone(),
             (None, Some(i)) => i.summary,
@@ -251,7 +252,7 @@ impl State {
         let open = self.collapsed.contains(OPEN);
 
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
-        widgets::avatar(ui.painter(), Pos2::new(rect.left() + 32.0, rect.center().y), 16.0, &author);
+        widgets::avatar(ui.painter(), Pos2::new(rect.left() + 32.0, rect.center().y), 16.0, &author, &email);
         let mut tools = ui.new_child(egui::UiBuilder::new().id_salt("commit-tools").max_rect(rect.shrink2(Vec2::new(12.0, 0.0))).layout(Layout::right_to_left(Align::Center)));
         if matches!(self.page, Page::History | Page::Review | Page::Compare) {
             close = icon_button(&mut tools, Icon::Close, "Close, back to the whole list").clicked();
@@ -264,6 +265,11 @@ impl State {
         }
         if self.page == Page::History && stash.is_none() && self.can_rewrite(id) && tools.add(egui::Button::new("Edit message")).on_hover_text("Change the commit's message (R)").clicked() {
             self.reword = Some((id, self.repo.full_message(id)));
+        }
+        if let Some(pr) = &pr
+            && tools.add(egui::Button::new(RichText::new(format!("Pull request #{}", pr.number)).color(c.accent_fg))).on_hover_text(pr.hover_text()).clicked()
+        {
+            pr.open(tools.ctx());
         }
         if stash.is_some() && tools.add(egui::Button::new("Rename")).on_hover_text("Change the stash's message (F2, or double-click it in the list)").clicked() {
             self.start_stash_rename(ui.ctx(), id);

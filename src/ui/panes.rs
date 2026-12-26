@@ -1256,16 +1256,20 @@ impl State {
                     dp.galley(Pos2::new(r.left() + 5.0, meta_y - g.size().y / 2.0), g, purple);
                     tx = r.right() + 6.0;
                 }
+                let pr = self.forge.link(commit.id, &commit.summary);
+                if let Some(pr) = &pr {
+                    tx += widgets::pr_chip(ui, &dp, Pos2::new(tx, meta_y), pr, commit.id) + 6.0;
+                }
                 let small = FontId::proportional(12.0);
                 let age = widgets::format_time(commit.time, now);
                 if narrow {
                     dp.text(Pos2::new(desc_x, title_y), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
-                    widgets::avatar(&dp, Pos2::new(tx + 7.0, meta_y), 7.0, &commit.author);
+                    widgets::avatar(&dp, Pos2::new(tx + 7.0, meta_y), 7.0, &commit.author, &commit.email);
                     dp.text(Pos2::new(tx + 20.0, meta_y), Align2::LEFT_CENTER, format!("{}  ·  {age}", commit.author), FontId::proportional(11.5), dim);
                 } else {
                     dp.text(Pos2::new(tx, title_y), Align2::LEFT_CENTER, &commit.summary, body.clone(), fg);
                     let cell = |a: f32, b: f32| p.with_clip_rect(p.clip_rect().intersect(Rect::from_min_max(Pos2::new(a, top), Pos2::new(b - 8.0, bottom))));
-                    widgets::avatar(&p, Pos2::new(author_x + 10.0, mid), 10.0, &commit.author);
+                    widgets::avatar(&p, Pos2::new(author_x + 10.0, mid), 10.0, &commit.author, &commit.email);
                     cell(author_x, date_x).text(Pos2::new(author_x + 28.0, mid), Align2::LEFT_CENTER, &commit.author, small.clone(), dim);
                     cell(date_x, hash_x).text(Pos2::new(date_x, mid), Align2::LEFT_CENTER, age, small, dim);
                     p.text(Pos2::new(hash_x, mid), Align2::LEFT_CENTER, &commit.id.to_string()[..8], FontId::monospace(12.0), dim);
@@ -1280,6 +1284,13 @@ impl State {
                     if self.graph_focus.is_some() {
                         if ui.button("Show All Branches").clicked() {
                             pick = Some(None);
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
+                    if let Some(pr) = &pr {
+                        if ui.button(format!("Open Pull Request #{} on {}", pr.number, pr.site)).clicked() {
+                            pr.open(ui.ctx());
                             ui.close();
                         }
                         ui.separator();
@@ -1723,7 +1734,7 @@ impl State {
             ui.spacing_mut().item_spacing.y = 0.0;
             for r in &search.results {
                 let folded = self.search_folded.contains(&r.id);
-                let commit = crate::repo::Commit { id: r.id, summary: r.summary.clone(), author: r.author.clone(), time: r.time, parents: Vec::new() };
+                let commit = crate::repo::Commit { id: r.id, summary: r.summary.clone(), author: r.author.clone(), email: String::new(), time: r.time, parents: Vec::new() };
                 let stripe = r.in_message.then_some(c.accent);
                 let resp = log_row(ui, &commit, !folded, now, stripe);
                 if resp.clicked() {
@@ -1941,6 +1952,14 @@ impl State {
                         }
                     });
 
+                    group(ui, &c, "GitHub and Bitbucket");
+                    setting(ui, &c, "GitHub and Bitbucket", "Connect", "Ask the site the repository is on for its merged pull requests and the authors' pictures. Merge and squash commits then show the pull request they came from; click it to open it. Works with GitHub, Bitbucket Cloud and Bitbucket Data Center, and only reads.", |ui| {
+                        ui.checkbox(&mut s.connect, "Connect to the repository's site");
+                        if s.connect {
+                            forge_settings(ui, &c, &mut self.forge);
+                        }
+                    });
+
                     group(ui, &c, "Layout");
                     setting(ui, &c, "Layout", "Panel Sizes", "Drag the gap between two panels to resize them; double-click it to put that one back. Sizes are remembered for each page.", |ui| {
                         if ui.button("Reset All Panel Sizes").clicked() {
@@ -2069,6 +2088,44 @@ fn ref_badge(p: &egui::Painter, left_center: Pos2, name: &str, kind: RefKind, c:
     }
     p.galley(Pos2::new(r.left() + 7.0, r.center().y - g.size().y / 2.0), g, fg);
     w
+}
+
+/// How the connection is doing, and a token for when it needs one.
+fn forge_settings(ui: &mut Ui, c: &Colors, forge: &mut crate::forge::Forge) {
+    use crate::forge::{Kind, Status};
+    let Some(remote) = &forge.remote else {
+        ui.label(RichText::new("This repository has no remote on GitHub or Bitbucket.").color(c.fg_dim));
+        return;
+    };
+    let (name, site, kind) = (remote.name(), remote.kind.label(), remote.kind);
+    let (text, color) = match &forge.status {
+        Status::Idle | Status::Busy => (format!("Asking {site} about {name}…"), c.fg_dim),
+        Status::Connected(how) => (format!("● Connected to {name} on {site}, {how}."), c.added),
+        Status::Refused(why) | Status::Failed(why) => (format!("● Not connected. {why}"), c.deleted),
+    };
+    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+    ui.add_space(6.0);
+    if kind == Kind::BitbucketCloud {
+        ui.add(egui::TextEdit::singleline(&mut forge.account.user).hint_text("Atlassian email (empty for a repository access token)").desired_width(420.0));
+    }
+    ui.add(egui::TextEdit::singleline(&mut forge.account.token).password(true).hint_text(format!("Token for {} (optional)", remote.host)).desired_width(420.0));
+    let help = match kind {
+        Kind::GitHub => "Without a token here, the GitHub CLI's sign-in or git's saved password is used. A fine-grained token needs read access to Contents and Pull requests.",
+        Kind::BitbucketCloud => "Without a token here, git's saved password is used. An API token needs the scopes read:repository:bitbucket and read:pullrequest:bitbucket.",
+        Kind::BitbucketServer => "Without a token here, git's saved password is used. An HTTP access token needs Repository read.",
+    };
+    ui.add(egui::Label::new(RichText::new(help).small().color(c.fg_dim)).wrap());
+    let changed = forge.account_changed();
+    let (mut save, mut again) = (false, false);
+    ui.horizontal(|ui| {
+        save = ui.add_enabled(changed, egui::Button::new("Save Token")).clicked();
+        again = ui.add_enabled(!forge.busy() && !changed, egui::Button::new("Try Again")).clicked();
+    });
+    if save {
+        forge.save_account();
+    } else if again {
+        forge.refresh();
+    }
 }
 
 fn group(ui: &mut Ui, c: &Colors, title: &str) {

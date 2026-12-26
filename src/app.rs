@@ -240,6 +240,8 @@ pub struct State {
     pub move_scan: Option<(crate::moves::Scanner, Option<Oid>, usize)>,
     /// Branch Review: the branch against its target, notes, AI chat
     pub review: crate::review::Review,
+    /// GitHub or Bitbucket: the commits' pull requests, the authors' pictures
+    pub forge: crate::forge::Forge,
     /// the repositories to switch between (kept when the repository changes)
     pub repos: crate::repos::Explorer,
     /// they're listed beside the page
@@ -315,6 +317,10 @@ impl App {
                     _ => {}
                 }
             }
+        }
+        // screenshots: ask this address for pull requests and pictures
+        if ephemeral {
+            settings.connect = env("GRAPHITE_FORGE").is_some();
         }
         // screenshots: show whitespace and special characters
         if env("GRAPHITE_SPECIAL").is_some() {
@@ -588,6 +594,7 @@ impl State {
         let analyses = Analyses::new(repo.git_dir());
         let review = crate::review::Review::new(repo.git_dir());
         let repo_workdir = repo.workdir().unwrap_or_else(|| repo.git_dir());
+        let forge = crate::forge::Forge::new(&repo.remotes(), repo_workdir.clone());
         State {
             repo,
             branch: String::new(),
@@ -654,6 +661,7 @@ impl State {
             moves_min_lines: 3,
             move_scan: None,
             review,
+            forge,
             repos,
             repos_open: false,
             switch_repo: None,
@@ -1697,6 +1705,7 @@ impl State {
     }
 
     pub fn reload_all(&mut self) {
+        self.forge.refresh();
         self.review.stale = true;
         self.close_diff();
         self.analyses.clear();
@@ -1744,6 +1753,7 @@ impl eframe::App for App {
             s.on_window_focus();
         }
         s.window_focused = focused;
+        s.forge.update(&ctx, s.settings.connect, &s.commits);
         // F5, not a letter: letters belong to the diff view's Vim keys
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             s.reload_all();
@@ -1776,7 +1786,7 @@ impl eframe::App for App {
         let overview_busy = self.state.page == Page::Review
             && self.state.review.sub == crate::review::Sub::Overview
             && matches!(self.state.review.overview.job, crate::review::overview::Job::Running(..));
-        let busy = overview_busy || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
+        let busy = overview_busy || self.state.forge.busy() || self.state.analyses.busy() || self.state.compare_raw.as_ref().is_some_and(|r| r.busy());
         if let Some(shot) = &mut self.state.shot {
             shot.frame(&ctx, self.state.diff.as_mut().map(|(_, d)| d), busy);
         }

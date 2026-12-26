@@ -7,6 +7,7 @@ mod blame;
 mod buffer;
 mod devshot;
 mod diff;
+mod forge;
 mod graph;
 mod merge;
 mod moves;
