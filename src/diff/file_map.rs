@@ -215,6 +215,7 @@ pub enum MapRequest {
 }
 
 pub struct FileMapView {
+    raid: super::raid_ui::Panel,
     pub views: Arc<Views>,
     /// the selected move
     pub selected: Option<usize>,
@@ -281,7 +282,7 @@ impl FileMapView {
         let selected = map.moves().first().copied();
         let colour_of = map.moves().into_iter().enumerate().map(|(i, c)| (c, i)).collect();
         let map = views.map.clone();
-        Self { trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false, focus_move: false }
+        Self { raid: Default::default(), trace: false, filters: Filters::default(), applied: Filters::default(), map, colour_of, views, selected, hovered: None, hovered_file: None, expanded: HashSet::new(), cached: None, map_scroll: 0.0, requests: Vec::new(), move_view: None, focus: None, focus_row: None, map_h: 0.0, chooser: None, menu: None, font_size: 13.0, vim: true, pending: None, reveal: false, focus_selected: false, focus_move: false }
     }
 
     pub fn take_requests(&mut self) -> Vec<MapRequest> {
@@ -447,6 +448,9 @@ impl FileMapView {
 
     /// `focused`: the tab has keyboard focus (keys go to it).
     pub fn ui(&mut self, ui: &mut Ui, focused: bool) {
+        if let Some(j) = self.raid.show(ui, &self.views, None, true) {
+            self.requests.push(MapRequest::Open { path: j.path, side: j.side, line: j.line });
+        }
         if focused {
             self.keys(ui);
         }

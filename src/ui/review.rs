@@ -573,6 +573,11 @@ impl State {
         view.ui(ui);
         for req in view.take_requests() {
             match req {
+                Request::RaidSource { path, side, line } => {
+                    self.review.file = Some(path);
+                    self.review.pending_jump = None;
+                    self.review.pending_line = Some((side, line));
+                }
                 Request::ToggleSpecial => self.settings.special_chars = !self.settings.special_chars,
                 Request::AddNote { side, line, task } => {
                     self.review.draft = Some(Draft { path: path.clone(), side, line, kind: if task { NoteKind::Task } else { NoteKind::Comment }, text: String::new(), editing: None, fresh: true });

@@ -1379,6 +1379,11 @@ impl State {
         let sel_source = sel.source;
         for r in requests {
             let result = match r {
+                Request::RaidSource { path, side, line } => {
+                    self.open(FileSel { source: sel_source, path: path.clone() });
+                    self.pending_goto = Some((path, side, line));
+                    continue;
+                }
                 Request::Save => self.save(),
                 Request::ToggleSpecial => {
                     self.settings.special_chars = !self.settings.special_chars;
@@ -1963,6 +1968,55 @@ mod tests {
         // picking a file goes back to its diff
         s.open(FileSel { source: Source::Commit(head), path: "to.rs".into() });
         assert!(!s.shows_map());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn raid_is_the_default_on_each_diff_page() {
+        use std::time::Instant;
+        let (dir, mut s) = sample("raid-pages");
+        let ctx = egui::Context::default();
+        crate::settings::apply_fonts(&ctx, &s.settings);
+        let head = s.repo.resolve("HEAD").unwrap();
+        let show = |s: &mut State| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                s.analyses.poll();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440., 860.))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| s.window_ui(ui));
+                out.textures_delta.clear();
+                if out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "RAID")) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Missing RAID toolbar on {:?} {:?}", s.page, s.compare_tab);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        show(&mut s);
+        s.go(Page::History);
+        s.pick_commit(head);
+        show(&mut s);
+        s.go(Page::Stashes);
+        show(&mut s);
+        s.go(Page::Search);
+        s.search_query.pattern = "local".to_owned();
+        s.search = Some(crate::search::Search::start(dir.clone(), s.search_query.clone(), || {}));
+        s.open_at(head, "b.txt", 1, 0);
+        show(&mut s);
+        s.go(Page::Review);
+        s.review.saved.target = "old".into();
+        s.review.refresh(&s.repo);
+        s.review.sub = crate::review::Sub::Diff;
+        s.review.file = Some("a.txt".into());
+        show(&mut s);
+        s.compare_revs("old","main");
+        for tab in [CompareTab::Diff, CompareTab::Raw, CompareTab::Moves] {
+            s.show_compare_tab(tab);
+            show(&mut s);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

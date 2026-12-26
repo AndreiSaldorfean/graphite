@@ -36,6 +36,7 @@ pub enum MergeRequest {
 }
 
 pub struct MergeEditor {
+    raid: super::raid::Inputs,
     pub path: String,
     /// incoming, current
     sides: [Vec<String>; 2],
@@ -95,6 +96,7 @@ impl MergeEditor {
         let side_segs = [highlight(path, &incoming, changed(|c| c.incoming.clone()).into_iter()), highlight(path, &current, changed(|c| c.current.clone()).into_iter())];
         let buf = Buffer::new(Lines::split(worktree), false);
         let mut me = Self {
+            raid: super::raid::Inputs::new(path, versions[2].clone(), versions[1].clone()),
             path: path.to_string(),
             missing: [versions[2].is_none(), versions[1].is_none()],
             sides: [incoming, current],
@@ -245,6 +247,7 @@ impl MergeEditor {
     // ------------------------------------------------------------ ui
 
     pub fn ui(&mut self, ui: &mut Ui) {
+        let source = self.raid.show(ui);
         let rect = ui.available_rect_before_wrap();
         let pal = Palette::new(ui.visuals().dark_mode);
         let colors = SideColors::new(pal.dark);
@@ -379,6 +382,9 @@ impl MergeEditor {
                     self.top[side] = start as f32 * rh - frac * bodies[side].height();
                 }
             }
+        }
+        if let Some(j) = source {
+            self.top[j.side] = j.line as f32 * rh - bodies[j.side].height() * 0.3;
         }
         for s in 0..3 {
             let max = (max_lines[s] as f32 * rh - bodies[s].height() + SCROLLOFF * rh).max(0.0);

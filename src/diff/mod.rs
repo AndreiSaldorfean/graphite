@@ -9,6 +9,7 @@ pub mod model;
 pub mod move_view;
 pub mod moved;
 pub mod raid;
+pub mod raid_ui;
 pub mod raw;
 pub mod rows;
 pub mod view;

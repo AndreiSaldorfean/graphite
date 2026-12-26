@@ -2,6 +2,7 @@
 //! ours, incoming = theirs), shown like VS Code's merge editor.
 
 pub mod editor;
+mod raid;
 
 use std::ops::Range;
 
